@@ -13,6 +13,7 @@ mod layout;
 mod panel;
 mod select;
 mod shape;
+mod snipkey;
 mod switcher;
 mod taskkey;
 mod taskviewkey;
