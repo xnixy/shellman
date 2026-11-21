@@ -2202,10 +2202,12 @@ Left to do:
 - Terminal: cargo's progress bar left the end of an older, longer line behind ("Finished ... in
   1m 09sminal(bin)"), so a line rewritten after `\r` may not clear what it does not cover; check
   against Windows Terminal before calling it a bug.
-- Win+Shift+S and Print Screen open nothing while shellman is the shell (Explorer handled them);
-  Snipping Tool itself opens through its alias (`SnippingTool.exe`); PowerShell's
-  `Start-Process shell:AppsFolder\<id>` gave "Class not registered" (the dock's pins, which open
-  the same kind of path, were not tried).
+- Win+Shift+S and Print Screen (20 Nov, `apps/switcher/src/snipkey.rs`): the switcher's hook
+  opens Snipping Tool's overlay with `ms-screenclip:`. Print Screen only while
+  `PrintScreenKeyForSnippingEnabled` is on or absent. The link works only while the modern-app
+  host runs, so a press starts the host if it is not up (not when Windows apps is Never); with no
+  host, `SnippingTool.exe` opens its window. Left: press the real keys by hand. Keys sent by
+  SendInput opened the overlay, but the host was already up and the PC was locked.
 - Snap layouts: hovering a window's maximize button should show Windows' layouts. The buttons are
   drawn by shellman, and `window.rs` answers `HTCLIENT` there, so it needs `HTMAXBUTTON` over the
   button's rect and the non-client mouse messages handled.

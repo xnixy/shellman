@@ -2,9 +2,9 @@
 //!
 //! Windows opens Start when Win is pressed and released with no other key in between (with the
 //! modern-app host running, its Start menu is there to open). Win's press is never held back
-//! here, so every Win shortcut (Win+E, Win+R, Win+Shift+S, Win+arrows...) reaches Windows
-//! exactly as typed (shellman's own Win shortcuts, Win+N and Win+1 ... 9, are taken by their
-//! modules after this one has seen them); holding back the press would mean replaying it, in
+//! here, so every Win shortcut (Win+E, Win+R, Win+V, Win+arrows...) reaches Windows exactly as
+//! typed (shellman's own Win shortcuts, Win+N, Win+Tab, Win+Shift+S and Win+1 ... 9, are taken by
+//! their modules after this one has seen them); holding back the press would mean replaying it, in
 //! order, before whatever key follows. Only the release of a lone tap is changed: it is swallowed, and in its place the
 //! hook sends one press of an unused key (0xE8) and then the release. Windows saw "another key"
 //! while Win was down, so no Start menu; the launcher is summoned instead.
@@ -171,7 +171,8 @@ mod tests {
     #[test]
     fn shortcuts_pass_untouched() {
         assert_eq!(run(true, &[(VK_LWIN, true), (VK_E, true), (VK_E, false), (VK_LWIN, false)]), [Pass; 4]);
-        // Win+Shift+S, Win+Left, Win+D: every event through, Win's release too.
+        // Win+Shift+S, Win+Left, Win+D: every event through, Win's release too. (The S of
+        // Win+Shift+S is then taken by `snipkey`; this watch has seen it, so no tap.)
         let shift_s = [(VK_LWIN, true), (VK_LSHIFT, true), (VK_S, true), (VK_S, false), (VK_LSHIFT, false), (VK_LWIN, false)];
         assert_eq!(run(true, &shift_s), [Pass; 6]);
         assert_eq!(run(true, &[(VK_LWIN, true), (VK_LEFT, true), (VK_LEFT, false), (VK_LWIN, false)]), [Pass; 4]);
