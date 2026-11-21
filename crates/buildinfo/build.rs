@@ -12,9 +12,20 @@ fn git(args: &[&str]) -> Option<String> {
 fn main() {
     println!("cargo:rerun-if-env-changed=SHELLMAN_BUILD_STAMP");
     println!("cargo:rerun-if-changed=build.rs");
-    // HEAD of the checkout (a worktree's `.git` is a file, so ask git where it is).
-    if let Some(head) = git(&["rev-parse", "--git-path", "HEAD"]) {
-        println!("cargo:rerun-if-changed={head}");
+    // HEAD of the checkout (a worktree's `.git` is a file, so ask git where it is). On a branch,
+    // HEAD only names the branch, so a commit moves the branch's ref file (or `packed-refs`)
+    // and not HEAD: watch those too, or the stamp keeps an old commit. Only files that exist:
+    // a missing one would make Cargo rerun this on every build.
+    let mut watch = vec!["HEAD".to_string(), "packed-refs".to_string()];
+    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
+        watch.push(branch);
+    }
+    for path in watch {
+        if let Some(file) = git(&["rev-parse", "--git-path", &path]) {
+            if std::path::Path::new(&file).exists() {
+                println!("cargo:rerun-if-changed={file}");
+            }
+        }
     }
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
     let stamp = std::env::var("SHELLMAN_BUILD_STAMP").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
