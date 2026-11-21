@@ -1,11 +1,10 @@
 //! Appearance: the accent color, light or dark, how windows are drawn, the glass amount and the
 //! text font every shellman app shares, and the Islands look for Firefox (`firefox.rs`).
 //!
-//! The Window choice and the glass amount are two dials: the choice says where the glass is
-//! (under each island, one pane under the whole window, or none), the amount how much of it
-//! shows through its tint. So the amount applies to Invisible and Frosted alike, and is greyed
-//! out, saying why, when the window has no glass (No transparency, Remote Desktop, high contrast,
-//! transparency effects off).
+//! The Window choice and the glass amount are two dials: the choice says whether there is glass
+//! (one pane under the whole window, or none), the amount how much of it shows through its tint.
+//! So the amount applies to Frosted windows, and is greyed out, saying why, when the window has
+//! no glass (No transparency, Remote Desktop, high contrast, transparency effects off).
 
 use crate::page;
 use crate::state::State;
@@ -33,7 +32,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State) {
 
     page::group(ui, "Glass", |ui| {
         let detail = if shown.glass_applies {
-            "How much of the glass shows through its tint, in Invisible and Frosted windows."
+            "How much of the glass shows through its tint, in Frosted windows."
         } else {
             "Nothing to set: the window has no glass now."
         };
@@ -88,7 +87,7 @@ fn theme_group(ui: &mut egui::Ui, st: &mut State) {
     }
 }
 
-/// Invisible, Frosted or No transparency; forced to No transparency, and saying why, in high
+/// Frosted or No transparency; forced to No transparency, and saying why, in high
 /// contrast or with Windows' transparency effects off.
 fn window_group(ui: &mut egui::Ui, st: &mut State, shown: window_style::Shown) {
     let options: Vec<(WindowStyle, &str)> = WindowStyle::ALL.iter().map(|s| (*s, s.label())).collect();

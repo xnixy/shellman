@@ -13,9 +13,10 @@ const NAME: &str = "appearance";
 pub struct Appearance {
     pub accent: AccentChoice,
     /// How much of the window's acrylic shows through, from 0 (solid) to 1 (nearly clear).
-    /// Applies to the Invisible and Frosted windows alike; a solid window ignores it.
+    /// Applies to Frosted windows; a solid window ignores it.
     pub glass: f32,
-    /// How app windows are drawn: Invisible, Frosted or No transparency (`window_style`).
+    /// How app windows are drawn: Frosted or No transparency (`window_style`; a saved Invisible
+    /// reads as Frosted).
     pub window: WindowStyle,
     /// Light, dark, or Windows' mode.
     pub theme: ThemeChoice,

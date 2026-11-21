@@ -2199,8 +2199,6 @@ in the same palette. Window style is Frosted or No transparency (Invisible folde
 Left to do:
 - Look on Windows at the installer, and at light mode everywhere (Settings, Files, Task Manager,
   Terminal, the launcher and the control centre were seen in dark on 20 Nov, as the real shell).
-- Settings › Appearance › Glass amount still says "in Invisible and Frosted windows"; Invisible
-  is gone.
 - Terminal: cargo's progress bar left the end of an older, longer line behind ("Finished ... in
   1m 09sminal(bin)"), so a line rewritten after `\r` may not clear what it does not cover; check
   against Windows Terminal before calling it a bug.
