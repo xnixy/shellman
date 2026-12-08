@@ -10,12 +10,12 @@ use gpui::{
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use shellman_gpui::components::{
-    card, danger_button, divider, notice_banner, primary_button, progress_bar, secondary_button,
+    card, danger_button, divider, primary_button, progress_bar, secondary_button,
     section_heading, setting_row, toggle_switch,
 };
 use shellman_gpui::setup;
 use shellman_gpui::text_field::TextField;
-use shellman_gpui::theme::{Palette, Tone};
+use shellman_gpui::theme::Palette;
 use shellman_gpui::titlebar::TitlebarConfig;
 use shellman_setup::ops::UninstallPlan;
 use std::path::PathBuf;
@@ -55,10 +55,6 @@ struct InstallerView {
     wt: bool,
     plan: Option<UninstallPlan>,
     purge: bool,
-    firefox_here: bool,
-    ff_profiles: Vec<PathBuf>,
-    remove_firefox: bool,
-    ff_open: bool,
     blurman_here: bool,
     remove_blurman: bool,
     log: Vec<String>,
@@ -92,12 +88,7 @@ impl InstallerView {
             shell: was.shell,
             terminal: was.terminal,
             hook: was.hook,
-            firefox: false,
             blurman: matches!(mode, Mode::Install(_)) && !blurman_here,
-        };
-        let (firefox_here, ff_profiles) = match &mode {
-            Mode::Install(_) => (work::firefox_installed(), Vec::new()),
-            Mode::Uninstall => (false, work::firefox_profiles_with_look()),
         };
         let prefix_str = prefix.display().to_string();
         let prefix_field = cx.new(|cx| {
@@ -115,10 +106,6 @@ impl InstallerView {
             wt: work::windows_terminal_installed(),
             plan,
             purge: false,
-            firefox_here,
-            remove_firefox: !ff_profiles.is_empty(),
-            ff_profiles,
-            ff_open: false,
             blurman_here,
             remove_blurman: false,
             log: Vec::new(),
@@ -157,13 +144,7 @@ impl InstallerView {
                 work::install(p.clone(), self.choice.clone(), self.was.clone(), tx, wake);
             }
             Mode::Uninstall => {
-                let firefox = if self.remove_firefox { self.ff_profiles.clone() } else { Vec::new() };
-                self.ff_open = work::firefox_open(&firefox);
-                if self.ff_open {
-                    cx.notify();
-                    return;
-                }
-                work::uninstall(PathBuf::from(&self.prefix), self.purge, firefox, self.remove_blurman, tx, wake);
+                work::uninstall(PathBuf::from(&self.prefix), self.purge, self.remove_blurman, tx, wake);
             }
         }
         self.rx = Some(rx);
@@ -259,7 +240,6 @@ impl InstallerView {
         let terminal_enabled = self.wt || terminal;
         let term_detail = if self.wt { "Console programs open in shellman Terminal." } else { "Needs Windows Terminal, which isn't installed." };
         let shell = self.choice.shell;
-        let firefox = self.choice.firefox;
         let blurman = self.choice.blurman;
 
         let mut opts = card(p)
@@ -302,18 +282,6 @@ impl InstallerView {
                 })),
                 p,
             ));
-
-        if self.firefox_here {
-            opts = opts.child(divider(p)).child(setting_row(
-                "Also style Firefox",
-                "Glasshouse chrome in Firefox's default profile, with live-look scripts (loader asks for administrator rights once). Settings > Appearance > Firefox changes it.",
-                toggle_switch("opt-firefox", firefox, false, p, cx.listener(|this, _, _, cx| {
-                    this.choice.firefox = !this.choice.firefox;
-                    cx.notify();
-                })),
-                p,
-            ));
-        }
 
         if self.blurman_here {
             opts = opts.child(divider(p)).child(
@@ -392,30 +360,6 @@ impl InstallerView {
             })),
             p,
         ));
-
-        if !self.ff_profiles.is_empty() {
-            let n = self.ff_profiles.len();
-            let detail = if n == 1 {
-                "From your Firefox profile; what it replaced is put back.".to_string()
-            } else {
-                format!("From {n} Firefox profiles; what it replaced is put back.")
-            };
-            also_card = also_card.child(divider(p)).child(setting_row(
-                "Also remove the look from Firefox",
-                detail,
-                toggle_switch("un-ff", self.remove_firefox, false, p, cx.listener(|this, _, _, cx| {
-                    this.remove_firefox = !this.remove_firefox;
-                    this.ff_open = false;
-                    cx.notify();
-                })),
-                p,
-            ));
-            if self.ff_open {
-                also_card = also_card.child(divider(p)).child(
-                    div().p(px(12.)).child(notice_banner("Firefox is open. Close it, then press Uninstall again.", Tone::Danger, p)),
-                );
-            }
-        }
 
         if self.blurman_here {
             also_card = also_card.child(divider(p)).child(setting_row(

@@ -19,7 +19,7 @@ thread_local! {
 }
 
 /// Put glass under `hwnd`. True if Windows composes it (blur, rim and shadow); if not, the
-/// window must paint its own surface (`glass::content_frame`).
+/// window must paint its own surface (`glass::content_fill`).
 pub fn attach(hwnd: isize, style: Style) -> bool {
     let panel = GlassPanel::attach(hwnd, style);
     let composed = panel.composed();

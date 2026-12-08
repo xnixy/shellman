@@ -38,7 +38,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The header tab strip height in logical pixels.
-pub const TABS_H: f32 = 40.0;
+pub const TABS_H: f32 = shellman_gpui::titlebar::TITLEBAR_H;
 /// Space between the header's left edge and tabs.
 pub const TABS_GAP: f32 = 8.0;
 /// Space between the body's edge and a box around a pane, once there are several panes.
@@ -459,10 +459,13 @@ impl TerminalApp {
 
     fn track_system(&mut self, palette: &mut Palette) -> bool {
         if self.look_watch.poll().is_empty() {
-            return false;
+            // Windows' light or dark mode or accent, when the look follows them.
+            if !shellman_gpui::follow_system(&self.look) {
+                return false;
+            }
+        } else {
+            self.look = init_theme();
         }
-        let look = init_theme();
-        self.look = look;
         *palette = Palette::current();
         self.reload_config();
         self.slots.iter_mut().for_each(|s| {

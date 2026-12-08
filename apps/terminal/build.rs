@@ -2,9 +2,9 @@
 //! ConPTY (`third_party/conpty`: `conpty.dll` and the `OpenConsole.exe` it starts) next to the
 //! exe, where the terminal looks for it (`src/conpty.rs`).
 fn main() {
-    println!("cargo:rerun-if-changed=../../assets/icons/shellman.ico");
+    println!("cargo:rerun-if-changed=../../assets/icons/terminal.ico");
     let mut res = winresource::WindowsResource::new();
-    res.set_icon("../../assets/icons/shellman.ico");
+    res.set_icon("../../assets/icons/terminal.ico");
     shellman_buildinfo::apply(&mut res);
     shellman_buildinfo::apply_gpui_manifest(&mut res);
     res.compile().unwrap();

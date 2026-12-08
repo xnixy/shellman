@@ -330,7 +330,7 @@ mod tests {
     #[test]
     fn an_event_within_fifteen_minutes_comes_first() {
         let review = ev("Design review", NOW + 12 * 60, 60);
-        let s = run(&[review.clone()], Some(&song(true)), None, NOW).unwrap();
+        let s = run(std::slice::from_ref(&review), Some(&song(true)), None, NOW).unwrap();
         assert_eq!((s.kind, s.title.as_str(), s.detail.as_str()), (Kind::Event, "Design review", "in 12 min"));
         assert_eq!(s.color, Some([0x3A, 0x87, 0xAD]));
         // Sixteen minutes ahead: not yet, the song shows.
@@ -466,7 +466,7 @@ mod tests {
     #[test]
     fn other_apps_progress_is_named_by_the_app() {
         let edge = Task { progress: Progress::Normal, done: 0.4, ..task(7, "Edge") };
-        let s = with_tasks(&[], None, &[edge.clone()]).unwrap();
+        let s = with_tasks(&[], None, std::slice::from_ref(&edge)).unwrap();
         assert_eq!((s.title.as_str(), s.detail.as_str()), ("Edge", "40%"));
         let detail = |p| with_tasks(&[], None, &[Task { progress: p, ..edge.clone() }]).unwrap().detail;
         assert_eq!(detail(Progress::Indeterminate), "in progress");
@@ -505,15 +505,15 @@ mod tests {
         let m = song(true);
         let kind = |events: &[Instance], tasks: &[Task]| with_tasks(events, Some(&m), tasks).map(|s| (s.kind, s.title));
         // 1 over 2: an app waiting on you beats a meeting in five minutes.
-        assert_eq!(kind(&[soon.clone()], &[fresh.clone(), copy.clone()]), Some((Kind::Attention, "Teams".into())));
+        assert_eq!(kind(std::slice::from_ref(&soon), &[fresh.clone(), copy.clone()]), Some((Kind::Attention, "Teams".into())));
         // 2 over 3: the meeting about to start beats a copy.
-        assert_eq!(kind(&[soon.clone()], &[copy.clone()]), Some((Kind::Event, "Standup".into())));
+        assert_eq!(kind(std::slice::from_ref(&soon), std::slice::from_ref(&copy)), Some((Kind::Event, "Standup".into())));
         // 3 over 4: a copy beats a meeting already under way.
-        assert_eq!(kind(&[under_way.clone()], &[copy.clone()]), Some((Kind::Progress, "Copying".into())));
+        assert_eq!(kind(std::slice::from_ref(&under_way), std::slice::from_ref(&copy)), Some((Kind::Progress, "Copying".into())));
         // 4 over 5: the meeting under way beats an old call for attention.
-        assert_eq!(kind(&[under_way.clone()], &[old.clone()]), Some((Kind::Event, "Call".into())));
+        assert_eq!(kind(std::slice::from_ref(&under_way), std::slice::from_ref(&old)), Some((Kind::Event, "Call".into())));
         // 5 over 6: an old call for attention still beats the music.
-        assert_eq!(kind(&[], &[old.clone()]), Some((Kind::Attention, "Mail".into())));
+        assert_eq!(kind(&[], std::slice::from_ref(&old)), Some((Kind::Attention, "Mail".into())));
         // An old call steps below a copy, a fresh one above.
         assert_eq!(kind(&[], &[old, copy.clone()]).unwrap().0, Kind::Progress);
         assert_eq!(kind(&[], &[fresh, copy]).unwrap().0, Kind::Attention);

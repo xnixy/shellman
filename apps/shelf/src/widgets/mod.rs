@@ -9,127 +9,129 @@
 //! `desktop.json` live. Each widget gets one small window of its own per monitor (`view`), as
 //! big as the widget at its tallest, never the monitor.
 //!
-//! Idle costs nothing: frames run when data arrives (the feeds worker, the media session), when
-//! the pointer is over a widget, once a minute for the date and the "in 5 min" chips, and once a
-//! second while something plays (its time and progress line), never while a fullscreen app
-//! covers the monitor.
+//! Idle costs nothing: frames run when data arrives (the feeds worker and the media session wake
+//! [`Widgets`]), when the pointer is over a widget, once a minute for the date and the "in 5 min"
+//! chips, and once a second while something plays (its time and progress line), never while a
+//! fullscreen app covers the monitor.
 
 pub mod feeds;
-mod icons;
+pub mod icons;
 pub mod model;
 mod paint;
 pub mod place;
 mod view;
 
+use crate::app::wake_fn;
 use crate::arrange::{self, place as arrange_place, Item};
+use crate::geom::{pos2, Rect};
 use crate::{actions, displays, log, window};
 use feeds::{CalConfig, Config, Feeds, WeatherConfig};
-use icons::Icons;
+use gpui::{Context, RenderImage, WindowHandle};
 use shellman_core::calendar::system::SystemClock;
 use shellman_core::calendar::zone::Clock;
 use shellman_core::monitors::Monitor;
 use shellman_core::settings::desktop::DesktopSettings;
 use shellman_core::system::media::{MediaWatch, NowPlaying};
 use shellman_core::system::media_art::Art;
-use shellman_ui::glass::{self, GlassPanel, Island, Style};
-use std::cell::RefCell;
-use std::sync::{Arc, Mutex};
+use shellman_gpui::surface::{self, Backdrop, Layer, SurfaceOptions};
+use shellman_gpui::wake::{self, Waker};
+use std::sync::Arc;
 use std::time::Duration;
-use view::WidgetView;
+pub use view::WidgetView;
 
-thread_local! {
-    /// The widgets' state, on the window thread. Their windows are deferred viewports, which
-    /// eframe draws on this thread whenever one of them asks: the once-a-second tick of Now
-    /// playing and the minute tick of Today redraw that window alone, never the shelves (which an
-    /// immediate viewport would, being drawn only inside the shelf's own frame).
-    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+/// One widget's window on one monitor, as the widgets keep track of it.
+struct Slot {
+    device: String,
+    /// Today or Now playing.
+    kind: Item,
+    title: String,
+    hwnd: isize,
+    handle: WindowHandle<WidgetView>,
+    monitor: Monitor,
+    placed: Option<arrange_place::WidgetPlacement>,
+    shown: bool,
 }
 
-/// The state, if this is the window thread and it is not in use (it never is re-entered).
-fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
-    STATE.with(|s| s.try_borrow_mut().ok()?.as_mut().map(f))
-}
-
-/// The shelf's handle on the widgets; their state lives in `STATE`.
+/// The widgets' state: their windows, their data and where it comes from.
 pub struct Widgets {
-    /// Not Send: the state is on this thread.
-    _here: std::marker::PhantomData<*const ()>,
-}
-
-struct State {
-    views: Vec<WidgetView>,
-    /// The widget windows, for the feeds and the media session to ask for a frame of them
-    /// (from their own threads) without one of the shelves.
-    targets: Arc<Mutex<Vec<egui::ViewportId>>>,
+    preview: bool,
+    waker: Waker,
+    /// Wakes the shelf, whose windows and bar follow a widget being arranged.
+    pub shelf: Waker,
+    slots: Vec<Slot>,
+    /// The windows asked for and not made yet.
+    opening: Vec<(String, Item)>,
+    /// The monitors as last laid out.
+    monitors: Vec<Monitor>,
     feeds: Option<Feeds>,
     media: Option<MediaWatch>,
     data: feeds::State,
     playing: Option<NowPlaying>,
-    /// The art's texture, and the pixels it was made from.
-    art: Option<(Arc<Art>, egui::TextureHandle)>,
-    icons: Icons,
+    /// The art as an image, and the pixels it was made from.
+    art: Option<(Arc<Art>, Arc<RenderImage>)>,
     clock: SystemClock,
     h24: bool,
     settings: DesktopSettings,
-    /// The minute the frame last ran in (the clock and region are read again each minute).
+    /// The minute the clock and region were last read in.
     minute: i64,
+}
+
+/// What one widget window shows this time.
+pub struct Frame {
+    pub kind: Item,
+    /// The island, in the window's points.
+    pub island: Rect,
+    /// The island on its monitor (monitor points), for arrange mode's drags.
+    pub on_monitor: Rect,
+    pub key: String,
+    pub scale: f32,
+    pub arranging: bool,
+    pub selected: bool,
+    pub today: Option<model::TodayModel>,
+    pub playing: Option<model::NowModel>,
+    pub art: Option<Arc<RenderImage>>,
+}
+
+/// What a widget window does this time: what it shows (None: nothing), whether it needs another
+/// frame at once (placed at another scale, a drag on), and when it changes by itself next.
+pub struct Out {
+    pub frame: Option<Frame>,
+    pub again: bool,
+    pub tick: Option<Duration>,
 }
 
 fn now_utc() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// Ask for a frame of each widget window.
-fn repaint_all(ctx: &egui::Context, targets: &Mutex<Vec<egui::ViewportId>>) {
-    for id in targets.lock().map(|t| t.clone()).unwrap_or_default() {
-        ctx.request_repaint_of(id);
+/// The tallest a widget of `kind` grows.
+pub fn max_height(kind: Item) -> f32 {
+    match kind {
+        Item::Playing => place::playing_height(),
+        _ => place::today_max(),
     }
 }
 
 impl Widgets {
-    pub fn new() -> Self {
-        STATE.with(|s| *s.borrow_mut() = Some(State::new()));
-        Self { _here: std::marker::PhantomData }
-    }
-
-    /// See `State::apply`.
-    pub fn apply(&mut self, settings: &DesktopSettings, ctx: &egui::Context) -> bool {
-        with_state(|s| s.apply(settings, ctx)).unwrap_or(false)
-    }
-
-    /// See `State::lay_out`.
-    pub fn lay_out(&mut self, monitors: &[Monitor]) {
-        with_state(|s| s.lay_out(monitors));
-    }
-
-    /// In the shelf's frame: keep every widget window declared, and have it drawn again after
-    /// this frame (whatever made the shelf draw, the settings, the look or a fullscreen app, may
-    /// change it too). Their own ticks do not come through here.
-    pub fn frame(&mut self, ctx: &egui::Context) {
-        let views: Vec<(egui::ViewportId, egui::ViewportBuilder)> =
-            with_state(|s| s.views.iter().map(|v| (v.id, v.builder())).collect()).unwrap_or_default();
-        for (id, builder) in views {
-            ctx.show_viewport_deferred(id, builder, move |vctx, _| {
-                with_state(|s| s.frame_of(vctx, id));
-                shellman_ui::font_atlas::end_frame(vctx);
-                shellman_ui::access::publish(vctx);
-            });
-            ctx.request_repaint_of(id);
-        }
-    }
-}
-
-impl State {
-    fn new() -> Self {
+    pub fn new(cx: &mut Context<Self>, preview: bool, shelf: Waker) -> Self {
+        let waker = wake::waker(cx, |w: &mut Widgets, cx| {
+            if w.take_data() {
+                w.place_all();
+            }
+            cx.notify();
+        });
         Self {
-            views: Vec::new(),
-            targets: Arc::new(Mutex::new(Vec::new())),
+            preview,
+            waker,
+            shelf,
+            slots: Vec::new(),
+            opening: Vec::new(),
+            monitors: Vec::new(),
             feeds: None,
             media: None,
             data: feeds::State::default(),
             playing: None,
             art: None,
-            icons: Icons::default(),
             clock: SystemClock::new(),
             h24: shellman_core::system::region::read_intl().is_24h(),
             settings: DesktopSettings::default(),
@@ -139,7 +141,7 @@ impl State {
 
     /// Follow the settings: start or stop the feeds and the media watch, and tell the feeds what
     /// to read. True when the windows must be laid out again (which monitors, or on/off).
-    pub fn apply(&mut self, settings: &DesktopSettings, ctx: &egui::Context) -> bool {
+    pub fn apply(&mut self, settings: &DesktopSettings, cx: &mut Context<Self>) -> bool {
         let shown = settings.widgets_shown();
         let relayout = shown != self.settings.widgets_shown()
             || settings.widgets.on != self.settings.widgets.on
@@ -147,11 +149,8 @@ impl State {
             || settings.widgets.now_playing != self.settings.widgets.now_playing;
         let w = &settings.widgets;
         if shown && w.today {
-            let targets = self.targets.clone();
-            let feeds = self.feeds.get_or_insert_with(|| {
-                let ctx = ctx.clone();
-                Feeds::start(move || repaint_all(&ctx, &targets), |line| log::line(line))
-            });
+            let waker = self.waker.clone();
+            let feeds = self.feeds.get_or_insert_with(|| Feeds::start(wake_fn(&waker), |line| log::line(line)));
             let cal = &w.calendar;
             let fahrenheit = w.weather.units.fahrenheit(shellman_core::system::region::imperial());
             feeds.configure(Config {
@@ -168,78 +167,130 @@ impl State {
         }
         if shown && w.now_playing {
             if self.media.is_none() {
-                let (ctx, targets) = (ctx.clone(), self.targets.clone());
-                self.media = Some(MediaWatch::start(Arc::new(move || repaint_all(&ctx, &targets))));
+                self.media = Some(MediaWatch::start(Arc::new(wake_fn(&self.waker))));
             }
         } else if self.media.take().is_some() {
             self.playing = None;
             self.art = None;
         }
         self.settings = settings.clone();
+        cx.notify();
         relayout
     }
 
     /// The machine woke or the network came back: read again.
-    fn refresh(&self) {
+    pub fn refresh(&self) {
         if let Some(f) = &self.feeds {
             f.refresh();
         }
     }
 
     /// Bring the windows in line with the monitors and the settings.
-    pub fn lay_out(&mut self, monitors: &[Monitor]) {
+    pub fn lay_out(&mut self, monitors: &[Monitor], cx: &mut Context<Self>) {
+        self.monitors = monitors.to_vec();
         let want: Vec<Monitor> = if self.settings.widgets_shown() { displays::targets(self.settings.widgets.on, monitors) } else { Vec::new() };
         let names: Vec<&str> = want.iter().map(|m| m.device.as_str()).collect();
         log::line(format!("widgets on: {}", if names.is_empty() { "none".to_owned() } else { names.join(", ") }));
         let w = &self.settings.widgets;
         let kinds: Vec<Item> = [(w.today, Item::Today), (w.now_playing, Item::Playing)].into_iter().filter(|k| k.0).map(|k| k.1).collect();
-        self.views.retain(|v| kinds.contains(&v.kind) && want.iter().any(|m| m.device == v.device));
+        let (kept, gone): (Vec<Slot>, Vec<Slot>) =
+            std::mem::take(&mut self.slots).into_iter().partition(|s| kinds.contains(&s.kind) && want.iter().any(|m| m.device == s.device));
+        self.slots = kept;
+        for s in gone {
+            close(s, cx);
+        }
         for m in want {
             for kind in &kinds {
-                match self.views.iter_mut().find(|v| v.device == m.device && v.kind == *kind) {
-                    Some(v) => {
-                        v.monitor = m.clone();
-                        v.placed = None;
+                match self.slots.iter_mut().find(|s| s.device == m.device && s.kind == *kind) {
+                    Some(s) => {
+                        s.monitor = m.clone();
+                        s.placed = None;
                     }
-                    None => self.views.push(WidgetView::new(m.clone(), *kind)),
+                    None if self.opening.contains(&(m.device.clone(), *kind)) => {}
+                    None => self.open(m.clone(), *kind, cx),
                 }
             }
         }
-        if let Ok(mut t) = self.targets.lock() {
-            *t = self.views.iter().map(|v| v.id).collect();
-        }
+        self.place_all();
+        cx.notify();
     }
 
-    fn take_data(&mut self, ctx: &egui::Context) {
+    /// Opens a widget's window on its monitor (hidden until placed), with the shelf windows'
+    /// manners. The window is made once the widgets are out of their update (a new window draws
+    /// at once, and its frame reads them); they are laid out again when it is there.
+    fn open(&mut self, monitor: Monitor, kind: Item, cx: &mut Context<Self>) {
+        let device = monitor.device.clone();
+        self.opening.push((device.clone(), kind));
+        let name = if kind == Item::Playing { "playing" } else { "today" };
+        // Never the shelf's own title, which is how the desktop finds the shelf.
+        let title = format!("{} {name} {device}", shellman_core::desktop_menu::shelf_title());
+        let widgets = cx.entity();
+        let preview = self.preview;
+        cx.defer(move |cx| {
+            let s = if monitor.scale.is_finite() && monitor.scale > 0.0 { monitor.scale } else { 1.0 };
+            let px = |v: f32| (v * s).round() as i32;
+            let opts = SurfaceOptions {
+                title: &title,
+                // Made on its own monitor, so it never appears elsewhere first.
+                rect: [monitor.work.left, monitor.work.top, px(place::WIDTH + 2.0 * crate::geometry::SHADOW), px(max_height(kind) + 2.0 * crate::geometry::SHADOW)],
+                layer: if preview { Layer::Top } else { Layer::Bottom },
+                no_activate: true,
+                show: false,
+                backdrop: Backdrop::Transparent,
+            };
+            let view_widgets = widgets.clone();
+            let made = surface::open_surface(cx, opts, move |window, cx, hwnd| {
+                if !preview && hwnd != 0 {
+                    window::prepare_other(hwnd);
+                }
+                WidgetView::new(view_widgets, hwnd, kind, window, cx)
+            });
+            let slot = match made {
+                Ok(handle) => {
+                    let hwnd = handle.update(cx, |v, _, _| v.hwnd()).unwrap_or(0);
+                    log::line(format!("window for {title}"));
+                    Some(Slot { device: device.clone(), kind, title, hwnd, handle, monitor, placed: None, shown: false })
+                }
+                Err(e) => {
+                    log::line(format!("could not open {title}: {e}"));
+                    None
+                }
+            };
+            widgets.update(cx, |w, cx| {
+                w.opening.retain(|o| *o != (device.clone(), kind));
+                if let Some(slot) = slot {
+                    w.slots.push(slot);
+                    // Kept if still wanted, and placed.
+                    let monitors = w.monitors.clone();
+                    w.lay_out(&monitors, cx);
+                }
+            });
+        });
+    }
+
+    /// Take in what the feeds and the media session have; true when anything came.
+    fn take_data(&mut self) -> bool {
+        let mut any = false;
         if let Some(state) = self.feeds.as_mut().and_then(Feeds::take) {
             self.data = state;
+            any = true;
         }
         if let Some(now) = self.media.as_ref().and_then(MediaWatch::take) {
             match now.as_ref().and_then(|n| n.art.clone()) {
                 Some(a) if !self.art.as_ref().is_some_and(|(b, _)| Arc::ptr_eq(&a, b)) => {
-                    let side = a.side as usize;
-                    if a.rgba.len() == side * side * 4 && side > 0 {
-                        let image = egui::ColorImage::from_rgba_unmultiplied([side, side], &a.rgba);
-                        let tex = ctx.load_texture("widget-art", image, egui::TextureOptions::LINEAR);
-                        self.art = Some((a, tex));
-                    }
+                    self.art = art_image(&a).map(|img| (a, img));
                 }
                 Some(_) => {}
                 None => self.art = None,
             }
             self.playing = now;
+            any = true;
         }
+        any
     }
 
-    /// The frame of the widget window `id`, in its own viewport's `ctx`: take new data, draw it,
-    /// and ask for its next frame (its own, not the shelves') only when something on it will
-    /// change by itself.
-    fn frame_of(&mut self, ctx: &egui::Context, id: egui::ViewportId) {
-        if window::take_resumed() {
-            log::line("resumed: reading the widgets' data again");
-            self.refresh();
-        }
-        self.take_data(ctx);
+    /// What the widgets show now.
+    fn models(&mut self) -> (Option<model::TodayModel>, Option<model::NowModel>) {
         let now = now_utc();
         let minute = (now / 60.0) as i64;
         if minute != self.minute {
@@ -252,133 +303,169 @@ impl State {
         let offset = |t: i64| clock.local_offset(t);
         let today = w.today.then(|| model::today(&self.data, !w.calendar.username.trim().is_empty(), now as i64, &offset, self.h24));
         let playing = if w.now_playing { self.playing.as_ref().map(|n| model::now_playing(n, now)) } else { None };
-        let mut events = Vec::new();
-        let art = self.art.as_ref().map(|(_, t)| t.clone());
+        (today, playing)
+    }
+
+    /// Where both widgets of monitor `m` are now (monitor points): each window draws its own,
+    /// Now playing under Today needs Today's height, and neither may lie over the shelf. While
+    /// arranging, Now playing shows a stand-in when nothing plays, so it can be moved.
+    fn rects(&self, m: &Monitor, today: Option<&model::TodayModel>, playing: bool) -> (Option<Rect>, (Option<Rect>, Option<Rect>)) {
+        let key = arrange_place::key(m);
+        let work = arrange_place::work(m);
+        let today_h = today.map(|t| place::today_height(t.shape()));
+        let playing_h = (playing || (arrange::active() && self.settings.widgets.now_playing)).then(place::playing_height);
+        let a = arrange::arrangement(&self.settings, &key);
+        let edge = arrange::edge(&self.settings);
+        let shelf = arrange::shelf_on(&self.settings, m, edge, a.shelf);
+        (shelf, arrange_place::widgets(work, shelf, &a, today_h, playing_h))
+    }
+
+    /// Put slot `i`'s window where its widget is to be; shown the first time.
+    fn place_slot(&mut self, i: usize, want: Option<arrange_place::WidgetPlacement>) {
+        let preview = self.preview;
+        let s = &mut self.slots[i];
+        let Some(p) = want else {
+            s.placed = None;
+            return;
+        };
+        if s.placed == Some(p) {
+            return;
+        }
+        if s.hwnd != 0 {
+            window::place(s.hwnd, p.rect);
+        }
+        s.placed = Some(p);
+        if !s.shown && s.hwnd != 0 {
+            s.shown = true;
+            window::show(s.hwnd, preview);
+        }
+    }
+
+    /// Place every window for what its widget shows now (a hidden window draws no frames, so its
+    /// first placing cannot wait for one).
+    pub fn place_all(&mut self) {
+        let (today, playing) = self.models();
+        for i in 0..self.slots.len() {
+            let (m, kind) = (self.slots[i].monitor.clone(), self.slots[i].kind);
+            let (_, (t, p)) = self.rects(&m, today.as_ref(), playing.is_some());
+            let island = if kind == Item::Today { t } else { p };
+            let want = island.and_then(|r| arrange_place::widget_window(&m, r, max_height(kind)));
+            self.place_slot(i, want);
+        }
+    }
+
+    /// The frame of the widget window `hwnd` at `scale`: follow a drag of it, place it, and say
+    /// what it shows.
+    pub fn frame_of(&mut self, hwnd: isize, scale: f32) -> Out {
+        let none = Out { frame: None, again: false, tick: None };
+        let Some(i) = self.slots.iter().position(|s| s.hwnd == hwnd) else { return none };
+        let (today, playing) = self.models();
         let arranging = arrange::active();
-        let now_playing_on = w.now_playing;
-        let Some(view) = self.views.iter_mut().find(|v| v.id == id) else { return };
-        // Where both widgets of this monitor are now (each window draws its own; Now playing
-        // under Today needs Today's height, and neither may lie over the shelf).
-        let m = view.monitor.clone();
+        let (m, kind) = (self.slots[i].monitor.clone(), self.slots[i].kind);
         let key = arrange_place::key(&m);
         let work = arrange_place::work(&m);
-        let today_h = today.as_ref().map(|t| place::today_height(t.shape()));
-        // While arranging, Now playing shows a stand-in when nothing plays, so it can be moved.
-        let playing_h = (playing.is_some() || (arranging && now_playing_on)).then(place::playing_height);
-        let settings = &self.settings;
-        let rects = || {
-            let a = arrange::arrangement(settings, &key);
-            let edge = arrange::edge(settings);
-            let shelf = arrange::shelf_on(settings, &m, edge, a.shelf);
-            (shelf, arrange_place::widgets(work, shelf, &a, today_h, playing_h))
-        };
+        let mut again = false;
         if arranging {
-            if let Some(moved) = arrange::dragged(&key, view.kind) {
-                let (shelf, (t, p)) = rects();
-                let tied = arrange::arrangement(settings, &key).playing.is_none();
-                let others = arrange::targets(view.kind, shelf, t, p, tied);
-                arrange::store_widget(&key, view.kind, arrange_place::snap_widget(moved, work, &others), work);
-                ctx.request_repaint();
-                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            if let Some(moved) = arrange::dragged(&key, kind) {
+                let (shelf, (t, p)) = self.rects(&m, today.as_ref(), playing.is_some());
+                let tied = arrange::arrangement(&self.settings, &key).playing.is_none();
+                let others = arrange::targets(kind, shelf, t, p, tied);
+                arrange::store_widget(&key, kind, arrange_place::snap_widget(moved, work, &others), work);
+                again = true;
             }
+            again |= arrange::dragging();
         }
-        let (_, (t, p)) = rects();
-        let island = if view.kind == Item::Today { t } else { p };
+        let (_, (t, p)) = self.rects(&m, today.as_ref(), playing.is_some());
+        let island = if kind == Item::Today { t } else { p };
         if arranging {
             if let Some(r) = island {
-                arrange::report(arrange::Piece { key: key.clone(), item: view.kind, display: arrange_place::display_name(&m), rect: r, work });
+                arrange::report(arrange::Piece { key: key.clone(), item: kind, display: arrange_place::display_name(&m), rect: r, work });
             }
         }
-        let want = island.and_then(|r| arrange_place::widget_window(&m, r, view::max_height(view.kind)));
-        let draw = Draw { island, want, key: &key, arranging, today: today.as_ref(), playing: playing.as_ref(), art: art.as_ref() };
-        let visible = view_frame(ctx, view, &draw, &mut self.icons, &mut events);
-        if arranging {
-            events.clear();
+        let want = island.and_then(|r| arrange_place::widget_window(&m, r, max_height(kind)));
+        self.place_slot(i, want);
+        // Above the apps while arranging; at desktop level otherwise.
+        if !self.preview {
+            window::set_raised(hwnd, arranging);
         }
-        for e in events {
-            match e {
-                paint::Event::Media(a) => {
-                    if let Some(m) = &self.media {
-                        m.act(a);
-                    }
+        // Laid out only at the scale of the monitor it was placed on.
+        let placed = self.slots[i].placed.filter(|p| (p.scale - scale).abs() < 0.01);
+        again |= self.slots[i].placed.is_some() && placed.is_none();
+        let shown = placed.is_some() && island.is_some() && (arranging || !window::covered(hwnd));
+        let (Some(p), Some(on_monitor), true) = (placed, island, shown) else {
+            return Out { frame: None, again, tick: None };
+        };
+        let tick = if playing.as_ref().is_some_and(|p| p.playing) { Duration::from_secs(1) } else { shellman_core::system::clock::until_next_minute() };
+        let frame = Frame {
+            kind,
+            island: Rect::from_min_size(pos2(p.origin.x, p.origin.y), on_monitor.size()),
+            on_monitor,
+            selected: arranging && arrange::is_selected(&key, kind),
+            key,
+            scale: m.scale,
+            arranging,
+            today: if kind == Item::Today { today } else { None },
+            playing: if kind == Item::Playing { playing } else { None },
+            art: self.art.as_ref().map(|(_, img)| img.clone()),
+        };
+        Out { frame: Some(frame), again, tick: Some(tick) }
+    }
+
+    /// What the pointer asked for on a widget (nothing while arranging: the widgets are pieces
+    /// to drag then).
+    pub fn event(&mut self, e: paint::Event) {
+        if arrange::active() {
+            return;
+        }
+        match e {
+            paint::Event::Media(a) => {
+                if let Some(m) = &self.media {
+                    m.act(a);
                 }
-                paint::Event::Settings => actions::settings("desktop"),
             }
-        }
-        if visible {
-            let tick = if playing.as_ref().is_some_and(|p| p.playing) {
-                Duration::from_secs(1)
-            } else {
-                shellman_core::system::clock::until_next_minute()
-            };
-            ctx.request_repaint_after(tick);
+            paint::Event::Settings => actions::settings("desktop"),
         }
     }
 }
 
-/// What one widget window draws this time.
-struct Draw<'a> {
-    /// Its widget on the monitor (monitor points); None when it shows nothing.
-    island: Option<egui::Rect>,
-    /// Where its window should be for that.
-    want: Option<arrange_place::WidgetPlacement>,
-    key: &'a str,
-    arranging: bool,
-    today: Option<&'a model::TodayModel>,
-    playing: Option<&'a model::NowModel>,
-    art: Option<&'a egui::TextureHandle>,
+/// A window goes (its monitor or its widget did): its glass first, then its manners.
+fn close(s: Slot, cx: &mut Context<Widgets>) {
+    if s.hwnd != 0 {
+        window::forget(s.hwnd);
+    }
+    let _ = s.handle.update(cx, |v, window, _| {
+        v.close();
+        window.remove_window();
+    });
+    log::line(format!("closed {}", s.title));
 }
 
-/// One widget window's frame. True when it shows anything.
-fn view_frame(ctx: &egui::Context, view: &mut WidgetView, d: &Draw, icons: &mut Icons, events: &mut Vec<paint::Event>) -> bool {
-    crate::theme_for(ctx);
-    if !view.adopt() {
-        ctx.request_repaint();
-        return false;
+/// The media session's art (straight RGBA, square) as an image GPUI draws.
+fn art_image(a: &Art) -> Option<Arc<RenderImage>> {
+    let side = a.side as usize;
+    if side == 0 || a.rgba.len() != side * side * 4 {
+        return None;
     }
-    let Some(hwnd) = view.hwnd else { return false };
-    view.place(d.want);
-    // Above the apps while arranging; at desktop level otherwise.
-    window::set_raised(hwnd, d.arranging);
-    // Laid out only at the scale of the monitor it was placed on.
-    let placed = view.placed.filter(|p| (p.scale - ctx.pixels_per_point()).abs() < 0.01);
-    if view.placed.is_some() && placed.is_none() {
-        ctx.request_repaint();
+    let mut bgra = a.rgba.clone();
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
     }
-    let shown = placed.is_some() && d.island.is_some() && (d.arranging || !window::covered(hwnd));
-    let mut islands = Vec::new();
-    if let (true, Some(p), Some(on_monitor)) = (shown, placed, d.island) {
-        let r = egui::Rect::from_min_size(p.origin, on_monitor.size());
-        islands.push(Island::new(r, place::RADIUS));
-        let style = Style::from_theme(place::RADIUS);
-        let composed = view.panel.as_ref().is_some_and(GlassPanel::composed);
-        let kind = view.kind;
-        let (id, scale) = (view.id, view.monitor.scale);
-        egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| {
-            let under = ui.painter().add(egui::Shape::Noop);
-            match (kind, d.today, d.playing) {
-                (Item::Today, Some(m), _) => paint::today(ui, r, m, icons, events),
-                (Item::Playing, _, Some(m)) => paint::playing(ui, r, m, d.art, icons, events),
-                (Item::Playing, _, None) => paint::playing_stand_in(ui, r),
-                _ => {}
-            }
-            if d.arranging {
-                // A piece to drag, on top of its buttons (which do nothing now).
-                let resp = ui.interact(r, egui::Id::new("arrange widget").with(id), egui::Sense::drag()).on_hover_cursor(egui::CursorIcon::Grab);
-                if resp.drag_started() {
-                    arrange::start_drag(d.key, kind, on_monitor, scale);
-                }
-                arrange::ring(ui.painter(), r, place::RADIUS, arrange::is_selected(d.key, kind));
-            }
-            if !composed {
-                ui.painter().set(under, egui::Shape::Vec(glass::islands::solid_shapes(&islands, &style)));
-            }
-        });
+    let buffer = image::RgbaImage::from_raw(a.side, a.side, bgra)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn art_turns_into_an_image_only_when_whole() {
+        let a = Art { side: 2, rgba: vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 1, 2, 3, 4] };
+        let img = art_image(&a).expect("an image");
+        assert_eq!(img.size(0).width.0, 2);
+        // Blue and red trade places: GPUI's images are BGRA.
+        assert_eq!(&img.as_bytes(0).unwrap()[..4], &[0, 0, 255, 255]);
+        assert!(art_image(&Art { side: 3, rgba: vec![0; 8] }).is_none());
+        assert!(art_image(&Art { side: 0, rgba: vec![] }).is_none());
     }
-    if let Some(panel) = &view.panel {
-        panel.set_style(Style::from_theme(place::RADIUS));
-        // Only the islands show and take clicks; the rest lets the desktop through.
-        panel.set_islands_only(&islands, ctx.pixels_per_point(), None);
-    }
-    !islands.is_empty()
 }

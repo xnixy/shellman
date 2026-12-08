@@ -2,9 +2,12 @@
 name = "shellman-icons"
 version = "0.1.0"
 edition.workspace = true
-description = "Draws shellman's own app icons in any accent color, with no dependencies"
+description = "Draws shellman's own app icons in any accent color (SVG templates rasterised by resvg)"
 license.workspace = true
 publish = false
 
 [lib]
 name = "shellman_icons"
+
+[dependencies]
+resvg.workspace = true

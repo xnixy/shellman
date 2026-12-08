@@ -1,13 +1,18 @@
 //! The connectivity grid: Wi-Fi, Bluetooth, the network, and Focus where Windows offers it, in
 //! tiles two to a row. The chip turns a radio on or off; the rest of the tile (or a right click)
-//! opens the matching Settings page.
+//! opens the matching Settings page. What a click does is the panel's (`Control::click`), by the
+//! tile's place in `tiles`.
 
-use super::kit::{self, clipped_text, label_font, small_font, CHIP, GAP, TILE_INSET};
-use egui::{Align2, Pos2, Rect, Sense, Ui, Vec2};
+use super::kit::{
+    self, alpha, at, glyph_at, mix, text, Target, Ui, CARD_RADIUS, CHIP, GAP, LABEL, LABEL_H, R, SMALL, SMALL_H,
+    TILE_INSET,
+};
+use crate::app::Control;
+use gpui::{px, Context, InteractiveElement, MouseButton, ParentElement, StatefulInteractiveElement, Styled};
 use shellman_core::system::radios::{Connectivity, Kind, Switch};
 use shellman_core::system::status::Network;
-use shellman_ui::chips::soft_colors;
-use shellman_ui::theme::{self, colors, glyph, icon_font, shape, with_alpha};
+use shellman_gpui::access::Role;
+use shellman_ui::theme::glyph;
 
 const TILE_HEIGHT: f32 = 58.0;
 
@@ -23,25 +28,20 @@ pub enum Toggle {
     Focus(bool),
 }
 
-/// What the user asked for in the grid.
-pub enum Asked {
-    Toggle(Toggle),
-    Open(&'static str),
-}
-
 #[derive(Debug, PartialEq)]
-struct Tile {
+pub struct Tile {
     glyph: char,
     title: &'static str,
     detail: String,
     on: bool,
     /// What the chip does; None when it cannot be switched here.
-    toggle: Option<Toggle>,
-    page: &'static str,
+    pub toggle: Option<Toggle>,
+    /// The Settings page the tile opens.
+    pub page: &'static str,
 }
 
 /// The tiles for what this machine has. A missing radio has no tile.
-fn tiles(n: &Connectivity) -> Vec<Tile> {
+pub fn tiles(n: &Connectivity) -> Vec<Tile> {
     let mut list = Vec::new();
     if let Some(wifi) = n.wifi {
         let detail = match wifi {
@@ -103,98 +103,91 @@ fn radio_tile(g: char, title: &'static str, detail: String, s: Switch, kind: Kin
     }
 }
 
-/// Lay the grid out. Returns what was asked for.
-/// `links` is whether Settings can open: without it, a tile whose page has no classic fallback
-/// shows no chevron and its body does nothing (the chip still toggles).
-pub fn show(ui: &mut Ui, n: &Connectivity, links: bool) -> Option<Asked> {
+/// Lay the grid out. `links` is whether Settings can open: without it, a tile whose page has
+/// no classic fallback shows no chevron and its body does nothing (the chip still toggles).
+pub fn show(ui: &mut Ui, cx: &mut Context<Control>, n: &Connectivity, links: bool) {
     let list = tiles(n);
-    if list.is_empty() {
-        return None;
-    }
-    let width = ui.available_width();
+    let width = ui.width;
     let half = (width - GAP) / 2.0;
-    let mut asked = None;
-    for row in list.chunks(2) {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, TILE_HEIGHT), Sense::hover());
+    for (row_index, row) in list.chunks(2).enumerate() {
+        let rect = ui.alloc(TILE_HEIGHT);
         for (i, t) in row.iter().enumerate() {
             let w = if row.len() == 1 { width } else { half };
-            let r = Rect::from_min_size(Pos2::new(rect.left() + i as f32 * (half + GAP), rect.top()), Vec2::new(w, TILE_HEIGHT));
-            if let Some(a) = tile(ui, r, t, links) {
-                asked = Some(a);
-            }
+            let r = R::new(rect.x + i as f32 * (half + GAP), rect.y, w, TILE_HEIGHT);
+            tile(ui, cx, r, t, row_index * 2 + i, links);
         }
     }
-    asked
 }
 
-fn tile(ui: &mut Ui, rect: Rect, t: &Tile, links: bool) -> Option<Asked> {
+fn tile(ui: &mut Ui, cx: &mut Context<Control>, rect: R, t: &Tile, index: usize, links: bool) {
     let links = crate::settings_page::can_open(t.page, links);
-    let c = colors();
-    let id = egui::Id::new(("connect", t.title));
-    let body = ui.interact(rect, id, if links { Sense::click() } else { Sense::hover() });
-    // The tile opens its Settings page (a link-like button); without a page it is a label.
-    let role = if links { egui::WidgetType::Button } else { egui::WidgetType::Label };
-    theme::speak(&body, role, || tile_name(t, links));
-    let pill = shape::pill(rect);
-    theme::focus_ring(ui, &body, rect, TILE_HEIGHT / 2.0);
-    let chip_center = Pos2::new(rect.left() + TILE_INSET + CHIP / 2.0, rect.center().y);
-    let chip_rect = Rect::from_center_size(chip_center, Vec2::splat(CHIP));
-    let chip_sense = if t.toggle.is_some() { Sense::click() } else { Sense::hover() };
-    let chip_resp = ui.interact(chip_rect, id.with("chip"), chip_sense);
-    if t.toggle.is_some() {
-        // A switch: a checkbox stands in.
-        theme::speak_selected(&chip_resp, egui::WidgetType::Checkbox, t.on, || t.title.to_owned());
-        theme::focus_ring(ui, &chip_resp, chip_rect, CHIP / 2.0);
-    }
-    let chip_hover = chip_resp.hovered() && t.toggle.is_some();
-    // On: the accent fills the pill. Off: a soft pill with a hairline.
-    let (on_fill, on_fg) = kit::on_colors(&c);
-    let (soft, soft_hover, line) = soft_colors(c.light);
-    let body_hover = links && body.hovered() && !chip_resp.hovered();
-    let (fill, stroke, ink, detail) = if t.on {
+    let p = ui.p;
+    let (body_t, chip_t) = (Target::Tile(index), Target::Chip(index));
+    // On: the accent fills the tile. Off: a soft tile with a hairline.
+    let (on_fill, on_fg) = kit::on_colors(&p);
+    let (fill, hover_fill, ink, detail) = if t.on {
         // Hovered, the accent leans toward the text colour, which keeps its ink readable; high
         // contrast keeps Windows' highlight pair as it is.
-        let fill = if body_hover && !c.high_contrast { theme::mix(on_fill, c.text, 0.08) } else { on_fill };
-        (fill, egui::Stroke::NONE, on_fg, with_alpha(on_fg, 215))
+        let hover = if p.high_contrast { on_fill } else { mix(on_fill, p.text, 0.08) };
+        (on_fill, hover, on_fg, alpha(on_fg, 215))
     } else {
-        (if body_hover { soft_hover } else { soft }, line, c.text, c.muted)
+        (kit::field(&p, false), kit::field(&p, true), p.text, p.muted)
     };
-    ui.painter().rect(rect, pill, fill, stroke, egui::StrokeKind::Inside);
-    // The chip is a round well in the pill: a veil of the ink colour, stronger when hovered.
-    let veil = with_alpha(ink, match (t.on, chip_hover) {
-        (_, true) => 70,
-        (true, false) => 40,
-        (false, false) => 22,
-    });
-    if c.high_contrast {
-        ui.painter().circle_stroke(chip_center, CHIP / 2.0 - 0.5, egui::Stroke::new(if chip_hover { 2.0_f32 } else { 1.0 }, ink));
-    } else {
-        ui.painter().circle_filled(chip_center, CHIP / 2.0, veil);
+    let mut body = at(rect).id(("tile", index)).rounded(px(CARD_RADIUS)).bg(fill);
+    if !t.on {
+        body = body.border_1().border_color(kit::line(&p));
     }
-    if body_hover && !t.on {
-        theme::contrast_outline(ui, rect, TILE_HEIGHT / 2.0, true, false);
+    if links {
+        let text = p.text;
+        let hc_off = p.high_contrast && !t.on;
+        body = body
+            .hover(move |s| if hc_off { s.border_color(text) } else { s.bg(hover_fill) })
+            .on_click(kit::click(cx, body_t))
+            .on_mouse_down(MouseButton::Right, kit::secondary(cx, body_t));
     }
-    ui.painter().text(chip_center, Align2::CENTER_CENTER, t.glyph, icon_font(kit::GLYPH), ink);
+    ui.add(body);
+    ui.focusable(body_t, rect, CARD_RADIUS);
+    // The tile opens its Settings page (a link-like button); without a page it is a label.
+    let role = if links { Role::Button } else { Role::Label };
+    ui.speak(body_t, rect, role, || tile_name(t, links), |i| i);
+
+    let chip_rect = R::centered(rect.x + TILE_INSET + CHIP / 2.0, rect.cy(), CHIP, CHIP);
     let text_left = chip_rect.right() + 10.0;
     let text_right = if links { rect.right() - 28.0 } else { rect.right() - 12.0 };
     let text_width = (text_right - text_left).max(1.0);
-    clipped_text(ui, Pos2::new(text_left, rect.center().y - 1.0), Align2::LEFT_BOTTOM, t.title, label_font(), ink, text_width);
-    clipped_text(ui, Pos2::new(text_left, rect.center().y + 1.0), Align2::LEFT_TOP, &t.detail, small_font(), detail, text_width);
+    ui.add(text(R::new(text_left, rect.cy() - 1.0 - LABEL_H, text_width, LABEL_H), t.title, LABEL, ink));
+    ui.add(text(R::new(text_left, rect.cy() + 1.0, text_width, SMALL_H), t.detail.clone(), SMALL, detail));
     if links {
-        if t.toggle.is_some() && !c.high_contrast {
-            let split_x = rect.right() - 26.0;
-            ui.painter().vline(split_x, (rect.top() + 12.0)..=(rect.bottom() - 12.0), egui::Stroke::new(1.0_f32, with_alpha(ink, 45)));
+        if t.toggle.is_some() && !p.high_contrast {
+            ui.add(at(R::new(rect.right() - 26.0, rect.y + 12.0, 1.0, rect.h - 24.0)).bg(alpha(ink, 45)));
         }
-        let chevron = Pos2::new(rect.right() - 15.0, rect.center().y);
-        ui.painter().text(chevron, Align2::CENTER_CENTER, glyph::CHEVRON, icon_font(10.0), with_alpha(detail, 185));
+        ui.add(glyph_at(R::centered(rect.right() - 15.0, rect.cy(), 16.0, 16.0), glyph::CHEVRON, 10.0, alpha(detail, 185)));
     }
-    if chip_resp.clicked() {
-        return t.toggle.map(Asked::Toggle);
+
+    // The chip is a round well in the tile: a veil of the ink colour, stronger when hovered.
+    let veil = alpha(ink, if t.on { 40 } else { 22 });
+    let veil_hover = alpha(ink, 70);
+    let mut chip = at(chip_rect).rounded(px(kit::CONTROL_RADIUS)).text_color(ink).flex().items_center().justify_center();
+    chip = if p.high_contrast { chip.border_1().border_color(ink) } else { chip.bg(veil) };
+    let chip = chip.child(kit::glyph(t.glyph, kit::GLYPH));
+    if t.toggle.is_some() {
+        let hc = p.high_contrast;
+        let mut chip = chip
+            .id(("chip", index))
+            .occlude()
+            .hover(move |s| if hc { s.border_2() } else { s.bg(veil_hover) })
+            .on_click(kit::click(cx, chip_t));
+        if links {
+            chip = chip.on_mouse_down(MouseButton::Right, kit::secondary(cx, chip_t));
+        }
+        ui.add(chip);
+        ui.focusable(chip_t, chip_rect, kit::CONTROL_RADIUS);
+        // A switch: a checkbox stands in.
+        let on = t.on;
+        ui.speak(chip_t, chip_rect, Role::CheckBox, || t.title.to_owned(), |i| i.selected(on));
+    } else {
+        ui.add(chip);
     }
-    if links && (body.clicked() || body.secondary_clicked() || chip_resp.secondary_clicked()) {
-        return Some(Asked::Open(t.page));
-    }
-    None
 }
 
 /// What a screen reader reads for a tile's body: its title and state line, and that it opens

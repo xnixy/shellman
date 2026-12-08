@@ -297,6 +297,7 @@ mod tests {
         assert_eq!(safe_name("a/b:c"), "a_b_c");
         assert_eq!(safe_name(".."), "pack");
         assert_eq!(safe_name(" Papirus "), "Papirus");
-        assert_eq!(safe_name("islands"), "islands (folder)");
+        assert_eq!(safe_name("neon"), "neon (folder)");
+        assert_eq!(safe_name("Islands"), "Islands (folder)");
     }
 }

@@ -1,5 +1,5 @@
-//! Pure 2D geometry shim (`Pos2`, `Vec2`, `Rect`, `Rangef`) for terminal split layout, hit
-//! testing, and viewport math without `egui`.
+//! Plain 2D geometry (`Pos2`, `Vec2`, `Rect`, `Rangef`) for the terminal's split layout, hit
+//! testing, and viewport math.
 
 #![allow(dead_code)]
 

@@ -183,7 +183,7 @@ fn apply(n: Notify) -> bool {
     };
     match n.message {
         data::NIM_ADD | data::NIM_MODIFY => {
-            let pos = state.icons.iter().position(|i| key(i));
+            let pos = state.icons.iter().position(&key);
             if pos.is_none() && n.message == data::NIM_MODIFY {
                 return false;
             }
@@ -210,7 +210,7 @@ fn apply(n: Notify) -> bool {
                 icon.hidden = n.state & NIS_HIDDEN != 0;
             }
             if n.flags & NIF_ICON != 0 {
-                icon.image = super::icon::to_image(n.icon).map(Arc::new);
+                icon.image = super::icon::to_image(n.icon);
                 icon.rev += 1;
             }
             if n.flags & data::NIF_INFO != 0 && !(n.info.trim().is_empty() && n.info_title.trim().is_empty()) {

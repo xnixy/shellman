@@ -321,9 +321,8 @@ impl Facts {
     }
 }
 
-/// Whether the window has turned Windows' frame drawing off. Such a window draws its own shape
-/// (Firefox under the Islands theme is separate glass pieces): a border colour would put a
-/// rectangle round it, so it is left alone like a cloaked one.
+/// Whether the window has turned Windows' frame drawing off. Such a window draws its own shape:
+/// a border colour would put a rectangle round it, so it is left alone like a cloaked one.
 fn frame_off(hwnd: HWND) -> bool {
     use windows::Win32::Graphics::Dwm::DWMWA_NCRENDERING_ENABLED;
     let mut on = 1i32;

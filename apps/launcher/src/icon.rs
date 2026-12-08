@@ -1,72 +1,127 @@
 //! An app's icon from the shell, or a lettered plate until the shell's image arrives.
 //!
-//! The shell is asked for a 256 px image (see `Thumbs::icons`), already cropped to what is
-//! drawn. A real big icon is fitted into the box. A small old icon (the shell pads those to the
-//! size asked for) is drawn at its own pixel size, centred on a soft plate, rather than blown up.
+//! The shell is asked for a 256 px image (see `GpuiIcons`), already cropped to what is drawn. A
+//! real big icon is fitted into the box. A small old icon (the shell pads those to the size asked
+//! for) is drawn at its own pixel size, centred on a soft plate, rather than blown up.
 
-use egui::{Color32, Painter, Rect};
+use gpui::{div, img, px, AnyElement, Image, IntoElement, ParentElement, Rgba, Styled};
 use shellman_core::apps_index::App;
-use shellman_core::thumbs::Thumbs;
-use shellman_ui::theme::colors;
+use shellman_gpui::icons::GpuiIcons;
+use shellman_gpui::Palette;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Icons whose longest side is under this many pixels count as small ones.
 const SMALL_PX: f32 = 48.0;
 
-/// A faint rounded plate: Glasshouse's field fill as it shows over the glass, so it suits light
-/// and dark and shows glass through (the window colour in high contrast).
-pub fn plate(p: &Painter, rect: Rect) {
-    p.rect_filled(rect, rect.width() * 0.22, shellman_ui::chips::soft_colors(colors().light).0);
+/// What one icon needs from the window: its colours, its scale and the accent shellman's own
+/// icons are drawn in.
+pub struct Look {
+    pub palette: Palette,
+    pub scale: f32,
+    pub accent: [u8; 3],
 }
 
-/// Draw the app's icon in `rect`.
-pub fn paint(p: &Painter, rect: Rect, app: &App, thumbs: &mut Thumbs) {
-    let path = app.shell_path();
+impl Look {
+    pub fn new(palette: Palette, scale: f32, accent: [u8; 3]) -> Self {
+        Self { palette, scale, accent }
+    }
+}
+
+/// The faint fill of a plate or a key cap: Glasshouse's field wash as it shows over the glass, so
+/// it suits light and dark and shows glass through (the window colour in high contrast).
+pub fn soft(p: &Palette) -> Rgba {
+    if p.high_contrast {
+        p.bg
+    } else {
+        p.row_hover
+    }
+}
+
+/// A faint rounded plate `size` across, filling its box.
+fn plate(size: f32, p: &Palette) -> gpui::Div {
+    div()
+        .size_full()
+        .rounded(px(size * 0.22))
+        .bg(soft(p))
+        .flex()
+        .items_center()
+        .justify_center()
+}
+
+/// The plate with a glyph on it (the "Run" row's icon).
+pub fn glyph_plate(size: f32, glyph: char, p: &Palette) -> AnyElement {
+    plate(size, p)
+        .font_family("Segoe Fluent Icons")
+        .text_size(px(16.0))
+        .text_color(p.accent_text)
+        .child(glyph.to_string())
+        .into_any_element()
+}
+
+/// The app's image, asked for (and kept) in `icons`. None while it is on its way (the cache wakes
+/// the window when it arrives), or when there is none.
+pub fn image(app: &App, icons: &mut GpuiIcons, look: &Look) -> Option<Arc<Image>> {
     if app.own {
         // shellman's own apps: the icon pack's tile, else the app's icon in the accent.
-        let Some((id, _)) = shellman_ui::app_icon::get(p.ctx(), Path::new(&app.id), true, thumbs) else {
-            placeholder(p, rect, app);
-            return;
-        };
-        p.image(
-            id,
-            rect,
-            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
-        return;
-    }
-    let Some(texture) = thumbs.get_app(Some(Path::new(&path)), &app.id, &app.name, true) else {
-        placeholder(p, rect, app);
-        return;
-    };
-    let ppp = p.ctx().pixels_per_point();
-    let px = texture.size_vec2();
-    let shown = if px.max_elem() < SMALL_PX {
-        plate(p, rect);
-        // Whole-number scale up to a little over half the plate, so it stays sharp.
-        let k = (rect.width() * 0.62 * ppp / px.max_elem()).floor().max(1.0);
-        px * k / ppp
+        icons.get_exe(Path::new(&app.id), true, look.accent)
     } else {
-        px * (rect.width() / px.max_elem())
+        let path = app.shell_path();
+        icons.get_app(Some(Path::new(&path)), &app.id, &app.name, true, look.accent)
+    }
+}
+
+/// The app's icon, `size` across, filling its box; `image` from [`image`].
+pub fn element(app: &App, image: Option<Arc<Image>>, size: f32, look: &Look) -> AnyElement {
+    let p = &look.palette;
+    let Some(image) = image else {
+        return placeholder(app, size, p);
     };
-    p.image(
-        texture.id(),
-        Rect::from_center_size(rect.center(), shown),
-        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-        Color32::WHITE,
-    );
+    let Some((w, h)) = png_size(image.bytes()) else {
+        return img(image).size_full().into_any_element();
+    };
+    let (w, h) = (w as f32, h as f32);
+    let longest = w.max(h).max(1.0);
+    let scale = look.scale.max(0.5);
+    let small = longest < SMALL_PX;
+    let k = if small {
+        // Whole-number scale up to a little over half the plate, so it stays sharp.
+        (size * 0.62 * scale / longest).floor().max(1.0) / scale
+    } else {
+        size / longest
+    };
+    let picture = img(image).w(px(w * k)).h(px(h * k));
+    if small {
+        plate(size, p).child(picture).into_any_element()
+    } else {
+        div().size_full().flex().items_center().justify_center().child(picture).into_any_element()
+    }
 }
 
 /// The plate with the app's first letter, while the shell's image is on its way.
-fn placeholder(p: &Painter, rect: Rect, app: &App) {
-    plate(p, rect);
+fn placeholder(app: &App, size: f32, p: &Palette) -> AnyElement {
     let letter = app.name.chars().next().unwrap_or('?').to_uppercase().to_string();
-    p.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        letter,
-        egui::FontId::proportional(rect.width() * 0.42),
-        colors().muted,
-    );
+    plate(size, p).text_size(px(size * 0.42)).text_color(p.muted).child(letter).into_any_element()
+}
+
+/// A PNG's width and height, from its header.
+fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let word = |at: usize| u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    Some((word(16), word(20)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_png_header() {
+        let rgba = vec![0u8; 32 * 20 * 4];
+        let image = shellman_gpui::icons::image_from_rgba(32, 20, &rgba).unwrap();
+        assert_eq!(png_size(image.bytes()), Some((32, 20)));
+        assert_eq!(png_size(b"not a png at all, not at all"), None);
+    }
 }

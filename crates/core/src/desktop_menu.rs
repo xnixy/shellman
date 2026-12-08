@@ -1,6 +1,6 @@
 //! The wallpaper's right-click menu, between the two processes that make the desktop: the
 //! desktop process (plain Win32, the wallpaper windows) hears the click, and the shelf process
-//! (`shellman-shelf`, egui and glass) shows the menu.
+//! (`shellman-shelf`, GPUI on glass) shows the menu.
 //!
 //! The desktop finds the shelf's window by its title, lets the shelf's process take the
 //! foreground (the desktop got the click, so it may hand that right on), and posts it a

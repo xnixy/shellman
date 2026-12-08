@@ -1,14 +1,19 @@
-//! Painting the two widgets on their glass, as the design has them: Today (the date large, the
+//! Drawing the two widgets on their glass, as the design has them: Today (the date large, the
 //! weather beside it, then the next events or a note) and Now playing (art, title, artist and
 //! time, a thin progress line, previous / play-pause / next). The glass itself is the window's.
+//! Every piece is placed at its point of the window, as the design measures it.
 
-use super::icons::{Icons, Pic, SkyPic};
+use super::icons::{self, Pic, SkyPic};
 use super::model::{NowModel, TodayModel};
 use super::place::{self, ART, NOTE_H, PAD_TOP, PAD_X, PLAY_PAD, ROW_H, ROWS_GAP};
-use egui::{pos2, vec2, Align2, Color32, FontId, Rect, Sense, Stroke, Ui};
+use super::Widgets;
+use crate::geom::{pos2, vec2, Rect};
+use crate::ui::{at, centred, glyph_at, hline, line, measure, mix, rgba, right, wash};
+use gpui::{img, px, svg, AnyElement, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, RenderImage, Rgba, StatefulInteractiveElement, Styled, StyledImage, Window};
 use shellman_core::system::media::Action;
-use shellman_ui::theme::{self, colors, light_font, semibold_font};
-use shellman_ui::widgets::draw_text;
+use shellman_gpui::access::{self, Access, Item as AccessItem, Role};
+use shellman_ui::theme::{colors, glyph, shape, with_alpha, Color32};
+use std::sync::Arc;
 
 /// What the pointer asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,38 +29,57 @@ fn dim() -> Color32 {
     if c.high_contrast {
         return c.muted;
     }
-    theme::mix(c.muted, if c.light { Color32::WHITE } else { Color32::BLACK }, 0.22)
+    mix(c.muted, if c.light { Color32::WHITE } else { Color32::BLACK }, 0.22)
 }
 
-/// Glasshouse's hairline between rows (the theme's, already as it shows over the glass).
-fn hairline() -> Color32 {
-    colors().hairline
+/// What a widget is drawn with: its elements, what it tells a screen reader, and where clicks go.
+pub struct Paint<'a> {
+    pub window: &'a Window,
+    pub access: &'a mut Access,
+    pub widgets: Entity<Widgets>,
+    /// Arranging: nothing takes clicks or shows hover (the widget is a piece to drag).
+    pub arranging: bool,
+    pub out: Vec<AnyElement>,
 }
 
-/// One of Glasshouse's faint fills of the text colour (`row_hover`, `field`), already as it shows
-/// over the glass.
-fn wash(fill: Color32) -> Color32 {
-    if colors().high_contrast {
-        // No washes in high contrast (hovered buttons are outlined).
-        return Color32::TRANSPARENT;
+impl Paint<'_> {
+    fn add(&mut self, e: impl IntoElement) {
+        self.out.push(e.into_any_element());
     }
-    fill
+
+    /// Painted text a screen reader should read: a label over `r`.
+    fn label(&mut self, r: Rect, key: &str, text: impl FnOnce() -> String) {
+        if self.access.listening() {
+            self.access.item(AccessItem::new(access::id_of(("widget label", key)), r.ltwh(), Role::Label, text()));
+        }
+    }
+
+    /// A picture filling `r`, in `color`.
+    fn pic(&mut self, p: Pic, r: Rect, color: Rgba) {
+        self.add(at(r).child(svg().path(icons::path(p)).size_full().text_color(color)));
+    }
+
+    /// `e` takes a click (unless arranging) and sends `event`.
+    fn clickable(&self, e: gpui::Stateful<gpui::Div>, event: Event) -> gpui::Stateful<gpui::Div> {
+        if self.arranging {
+            return e;
+        }
+        let widgets = self.widgets.clone();
+        e.cursor_pointer().on_click(move |_, _, cx| widgets.update(cx, |w, cx| {
+            w.event(event);
+            cx.notify();
+        }))
+    }
 }
 
-/// Painted text a screen reader should read: a label node over `rect`.
-fn label(ui: &Ui, rect: Rect, id: impl std::hash::Hash, text: impl Fn() -> String) {
-    let resp = ui.interact(rect, ui.id().with(("label", id)), Sense::hover());
-    theme::speak(&resp, egui::WidgetType::Label, text);
-}
-
-pub fn today(ui: &mut Ui, rect: Rect, m: &TodayModel, icons: &mut Icons, events: &mut Vec<Event>) {
+pub fn today(d: &mut Paint, rect: Rect, m: &TodayModel) {
     let c = colors();
-    let p = ui.painter().clone();
-    let (left, right) = (rect.left() + PAD_X, rect.right() - PAD_X);
+    let (left, right_x) = (rect.left() + PAD_X, rect.right() - PAD_X);
     let top = rect.top() + PAD_TOP;
+    let width = right_x - left;
     // The date and weather block as one label: "Sunday, 15, November, 12°, Cloudy, 8° to 13°".
-    let head = Rect::from_min_max(pos2(left, top), pos2(right, top + place::HEADER_H));
-    label(ui, head, "today head", || {
+    let head = Rect::from_min_max(pos2(left, top), pos2(right_x, top + place::HEADER_H));
+    d.label(head, "today head", || {
         let mut parts = vec![m.weekday.as_str(), m.day.as_str(), m.month.as_str()];
         if let Some(w) = &m.weather {
             parts.extend([w.temp.as_str(), w.line.as_str(), w.range.as_str()]);
@@ -63,80 +87,80 @@ pub fn today(ui: &mut Ui, rect: Rect, m: &TodayModel, icons: &mut Icons, events:
         crate::text::spoken(&parts)
     });
     // The date.
-    p.text(pos2(left, top + 11.0), Align2::LEFT_CENTER, &m.weekday, FontId::proportional(14.0), c.muted);
-    p.text(pos2(left - 3.0, top + 26.0 + 32.0), Align2::LEFT_CENTER, &m.day, light_font(64.0), c.text);
-    p.text(pos2(left, top + 26.0 + 64.0 + 4.0 + 11.0), Align2::LEFT_CENTER, &m.month, semibold_font(14.0), c.text);
+    d.add(line(left, top + 11.0, width, m.weekday.clone(), 14.0, FontWeight::NORMAL, rgba(c.muted)));
+    d.add(line(left - 3.0, top + 26.0 + 32.0, width, m.day.clone(), 64.0, FontWeight::LIGHT, rgba(c.text)));
+    d.add(line(left, top + 26.0 + 64.0 + 4.0 + 11.0, width, m.month.clone(), 14.0, FontWeight::SEMIBOLD, rgba(c.text)));
     // The weather, right-aligned beside it.
     if let Some(w) = &m.weather {
-        let t = p.text(pos2(right, top + 17.0), Align2::RIGHT_CENTER, &w.temp, light_font(34.0), c.text);
-        let icon = Rect::from_center_size(pos2(t.left() - 8.0 - 13.0, top + 17.0), vec2(26.0, 26.0));
-        icons.paint(ui, Pic::Sky(SkyPic::from(w.sky)), icon, c.muted);
-        p.text(pos2(right, top + 34.0 + 6.0 + 9.0), Align2::RIGHT_CENTER, &w.line, FontId::proportional(12.0), dim());
-        p.text(pos2(right, top + 34.0 + 6.0 + 9.0 + 18.0), Align2::RIGHT_CENTER, &w.range, FontId::proportional(12.0), dim());
+        let temp_w = measure(d.window, &w.temp, 34.0, FontWeight::LIGHT);
+        d.add(right(right_x, top + 17.0, width / 2.0, w.temp.clone(), 34.0, FontWeight::LIGHT, rgba(c.text)));
+        let icon = Rect::from_center_size(pos2(right_x - temp_w - 8.0 - 13.0, top + 17.0), vec2(26.0, 26.0));
+        d.pic(Pic::Sky(SkyPic::from(w.sky)), icon, rgba(c.muted));
+        d.add(right(right_x, top + 34.0 + 6.0 + 9.0, width / 2.0, w.line.clone(), 12.0, FontWeight::NORMAL, rgba(dim())));
+        d.add(right(right_x, top + 34.0 + 6.0 + 9.0 + 18.0, width / 2.0, w.range.clone(), 12.0, FontWeight::NORMAL, rgba(dim())));
     }
     let mut y = top + place::HEADER_H + ROWS_GAP;
     if let Some(h) = &m.heading {
-        p.hline(left..=right, y, Stroke::new(1.0_f32, hairline()));
-        p.text(pos2(left, y + place::HEADING_H / 2.0 + 1.0), Align2::LEFT_CENTER, h, semibold_font(12.0), dim());
-        label(ui, Rect::from_min_max(pos2(left, y), pos2(right, y + place::HEADING_H)), "today heading", || h.clone());
+        d.add(hline(left, right_x, y, rgba(c.hairline)));
+        d.add(line(left, y + place::HEADING_H / 2.0 + 1.0, width, h.clone(), 12.0, FontWeight::SEMIBOLD, rgba(dim())));
+        d.label(Rect::from_min_max(pos2(left, y), pos2(right_x, y + place::HEADING_H)), "today heading", || h.clone());
         y += place::HEADING_H;
     }
     // The times' column: the design's 46 pt, wider for "10:05 PM" on a 12-hour clock.
-    let time_w = m
-        .rows
-        .iter()
-        .map(|r| ui.fonts(|f| f.layout_no_wrap(r.time.clone(), semibold_font(14.0), c.text).size().x))
-        .fold(46.0_f32, f32::max);
+    let time_w = m.rows.iter().map(|r| measure(d.window, &r.time, 14.0, FontWeight::SEMIBOLD)).fold(46.0_f32, f32::max);
     for (n, row) in m.rows.iter().enumerate() {
-        label(ui, Rect::from_min_max(pos2(left, y), pos2(right, y + ROW_H)), ("today row", n), || {
+        d.label(Rect::from_min_max(pos2(left, y), pos2(right_x, y + ROW_H)), &format!("today row {n}"), || {
             crate::text::spoken(&[&row.time, &row.title, row.chip.as_deref().unwrap_or(""), &row.detail])
         });
-        p.hline(left..=right, y, Stroke::new(1.0_f32, hairline()));
+        d.add(hline(left, right_x, y, rgba(c.hairline)));
         let line1 = y + 11.0 + 11.0;
         let line2 = y + 11.0 + 22.0 + 2.0 + 9.0;
-        p.text(pos2(left, line1), Align2::LEFT_CENTER, &row.time, semibold_font(14.0), c.text);
+        d.add(line(left, line1, time_w + 4.0, row.time.clone(), 14.0, FontWeight::SEMIBOLD, rgba(c.text)));
         let x = left + time_w + 14.0;
-        let mut room = right - x;
+        let mut room = right_x - x;
         if let Some(chip) = &row.chip {
-            let font = semibold_font(12.0);
-            let w = ui.fonts(|f| f.layout_no_wrap(chip.clone(), font.clone(), c.on_primary).size().x) + 22.0;
-            let r = Rect::from_min_size(pos2(right - w, y + 11.0), vec2(w, 26.0));
+            let w = measure(d.window, chip, 12.0, FontWeight::SEMIBOLD) + 22.0;
+            let r = Rect::from_min_size(pos2(right_x - w, y + 11.0), vec2(w, 26.0));
             // The one thing to look at ("Now", "in 5 min"): a pill in the main button's colours.
-            p.rect_filled(r, theme::shape::pill(r), c.primary);
-            p.text(r.center(), Align2::CENTER_CENTER, chip, font, c.on_primary);
+            d.add(at(r).rounded(px(13.0)).bg(rgba(c.primary)));
+            d.add(centred(r.center().x, r.center().y, w, chip.clone(), 12.0, FontWeight::SEMIBOLD, rgba(c.on_primary)));
             room -= w + 10.0;
         }
-        let title_font = if row.next { semibold_font(14.0) } else { FontId::proportional(14.0) };
-        draw_text(ui, Rect::from_min_size(pos2(x, line1 - 10.0), vec2(room, 20.0)), &row.title, title_font, c.text, false);
+        let weight = if row.next { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
+        d.add(line(x, line1, room, row.title.clone(), 14.0, weight, rgba(c.text)));
         let mut dx = x;
         if let Some(dot) = row.color {
-            p.circle_filled(pos2(x + 3.5, line2), 3.5, dot);
+            d.add(at(Rect::from_center_size(pos2(x + 3.5, line2), vec2(7.0, 7.0))).rounded_full().bg(rgba(dot)));
             dx += 12.0;
         }
-        draw_text(ui, Rect::from_min_size(pos2(dx, line2 - 9.0), vec2(right - dx, 18.0)), &row.detail, FontId::proportional(12.0), dim(), false);
+        d.add(line(dx, line2, right_x - dx, row.detail.clone(), 12.0, FontWeight::NORMAL, rgba(dim())));
         y += ROW_H;
     }
     if let Some(note) = &m.note {
         let h = if note.detail.is_some() { NOTE_H } else { place::NOTE_ONE_H };
         let r = Rect::from_min_max(pos2(rect.left(), y), pos2(rect.right(), y + h));
-        let resp = ui.interact(r, ui.id().with("today-note"), if note.settings { Sense::click() } else { Sense::hover() });
-        // A note that opens Settings is a button; otherwise a line to read.
-        let role = if note.settings { egui::WidgetType::Button } else { egui::WidgetType::Label };
-        theme::speak(&resp, role, || crate::text::spoken(&[&note.title, note.detail.as_deref().unwrap_or("")]));
-        theme::focus_ring(ui, &resp, r, theme::shape::MENU_ROW);
-        p.hline(left..=right, y, Stroke::new(1.0_f32, hairline()));
+        let spoken = crate::text::spoken(&[&note.title, note.detail.as_deref().unwrap_or("")]);
+        if note.settings {
+            // A note that opens Settings is a button; otherwise a line to read.
+            let hover = rgba(wash(c.row_hover));
+            let hc = c.high_contrast;
+            let text = rgba(c.text);
+            let area = at(r.shrink2(vec2(8.0, 2.0))).id("today note").rounded(px(shape::MENU_ROW)).hover(move |s| if hc { s.border(px(1.0)).border_color(text) } else { s.bg(hover) });
+            let area = d.clickable(area, Event::Settings);
+            d.add(area);
+            if d.access.listening() {
+                d.access.item(AccessItem::new(access::id_of("today note"), r.ltwh(), Role::Button, spoken));
+            }
+        } else {
+            d.label(r, "today note", || spoken);
+        }
+        d.add(hline(left, right_x, y, rgba(c.hairline)));
         let line1 = if note.detail.is_some() { y + 22.0 } else { y + h / 2.0 + 1.0 };
         let line2 = y + 11.0 + 22.0 + 2.0 + 9.0;
-        let font = if note.strong { semibold_font(14.0) } else { FontId::proportional(14.0) };
-        draw_text(ui, Rect::from_min_size(pos2(left, line1 - 10.0), vec2(right - left, 20.0)), &note.title, font, if note.strong { c.text } else { c.muted }, false);
-        if let Some(d) = &note.detail {
-            draw_text(ui, Rect::from_min_size(pos2(left, line2 - 9.0), vec2(right - left, 18.0)), d, FontId::proportional(12.0), dim(), false);
-        }
-        if note.settings && resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if note.settings && resp.clicked() {
-            events.push(Event::Settings);
+        let weight = if note.strong { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
+        d.add(line(left, line1, width, note.title.clone(), 14.0, weight, rgba(if note.strong { c.text } else { c.muted })));
+        if let Some(detail) = &note.detail {
+            d.add(line(left, line2, width, detail.clone(), 12.0, FontWeight::NORMAL, rgba(dim())));
         }
     }
 }
@@ -151,104 +175,118 @@ pub fn clock(secs: f64) -> String {
     }
 }
 
-/// A round button: a glyph, a hover wash, and a click. `name` is what a screen reader says.
-fn button(ui: &mut Ui, id: &str, name: &str, center: egui::Pos2, hit: f32, enabled: bool) -> egui::Response {
-    let r = Rect::from_center_size(center, vec2(hit, hit));
-    let resp = ui.interact(r, ui.id().with(id), if enabled { Sense::click() } else { Sense::hover() });
-    theme::speak(&resp, egui::WidgetType::Button, || name.to_owned());
-    theme::focus_ring(ui, &resp, r, hit / 2.0);
-    if enabled && resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        if colors().high_contrast {
-            ui.painter().circle_stroke(center, hit / 2.0 - 0.5, Stroke::new(1.0_f32, colors().text));
-        }
-    }
-    resp
+/// The art's place when there is no art: a faint tile with a note glyph.
+fn no_art(d: &mut Paint, r: Rect) {
+    let c = colors();
+    d.add(at(r).rounded(px(shape::TILE)).bg(rgba(wash(c.field))));
+    d.add(glyph_at(r.center().x, r.center().y, glyph::AUDIO, 22.0, rgba(c.muted)));
 }
 
 /// Now playing while arranging with nothing playing: where it will be, and what it is.
-pub fn playing_stand_in(ui: &mut Ui, rect: Rect) {
+pub fn playing_stand_in(d: &mut Paint, rect: Rect) {
     let c = colors();
-    let p = ui.painter().clone();
     let inner = rect.shrink(PLAY_PAD);
     let art_rect = Rect::from_min_size(inner.min, vec2(ART, ART));
-    p.rect_filled(art_rect, theme::shape::TILE, wash(c.field));
-    p.text(art_rect.center(), Align2::CENTER_CENTER, theme::glyph::AUDIO, theme::icon_font(22.0), c.muted);
+    no_art(d, art_rect);
     let x = art_rect.right() + 14.0;
-    p.text(pos2(x, inner.center().y - 10.0), Align2::LEFT_CENTER, "Now playing", theme::semibold_font(14.0), c.text);
-    p.text(pos2(x, inner.center().y + 11.0), Align2::LEFT_CENTER, "Shows when music or a video plays", egui::FontId::proportional(12.5), c.muted);
-    label(ui, inner, "now playing stand-in", || "Now playing, shows when music or a video plays".to_owned());
+    let room = inner.right() - x;
+    d.add(line(x, inner.center().y - 10.0, room, "Now playing", 14.0, FontWeight::SEMIBOLD, rgba(c.text)));
+    d.add(line(x, inner.center().y + 11.0, room, "Shows when music or a video plays", 12.5, FontWeight::NORMAL, rgba(c.muted)));
+    d.label(inner, "now playing stand-in", || "Now playing, shows when music or a video plays".to_owned());
 }
 
-pub fn playing(ui: &mut Ui, rect: Rect, m: &NowModel, art: Option<&egui::TextureHandle>, icons: &mut Icons, events: &mut Vec<Event>) {
+/// A round media button: a picture, a hover wash (an outline in high contrast) and a click.
+/// `name` is what a screen reader says.
+#[allow(clippy::too_many_arguments)]
+fn media_button(d: &mut Paint, id: &'static str, name: &str, center: crate::geom::Pos2, hit: f32, pic: Pic, side: f32, enabled: bool, event: Event) {
     let c = colors();
-    let p = ui.painter().clone();
+    let r = Rect::from_center_size(center, vec2(hit, hit));
+    let quiet = if enabled { rgba(c.muted) } else { rgba(with_alpha(c.muted, 90)) };
+    let (hover, text, hc) = (rgba(wash(c.row_hover)), rgba(c.text), c.high_contrast);
+    let mut el = at(r).id(id).group(id).rounded_full();
+    if enabled && !d.arranging {
+        el = el.hover(move |s| if hc { s.border(px(1.0)).border_color(text) } else { s.bg(hover) });
+        el = d.clickable(el, event);
+    }
+    let icon = Rect::from_center_size(pos2(hit / 2.0, hit / 2.0), vec2(side, side));
+    let mut picture = svg().path(icons::path(pic)).size_full().text_color(quiet);
+    if enabled && !d.arranging {
+        picture = picture.group_hover(id, move |s| s.text_color(text));
+    }
+    d.add(el.child(at(icon).child(picture)));
+    if d.access.listening() {
+        d.access.item(AccessItem::new(access::id_of(("media", id)), r.ltwh(), Role::Button, name).enabled(enabled));
+    }
+}
+
+pub fn playing(d: &mut Paint, rect: Rect, m: &NowModel, art: Option<Arc<RenderImage>>) {
+    let c = colors();
     let inner = rect.shrink(PLAY_PAD);
     let art_rect = Rect::from_min_size(inner.min, vec2(ART, ART));
     match art {
-        Some(t) => {
-            let shape = egui::epaint::RectShape::filled(art_rect, theme::shape::corner(theme::shape::TILE), Color32::WHITE)
-                .with_texture(t.id(), crate::cards::cover_uv(t.size_vec2()));
-            p.add(shape);
-        }
-        None => {
-            p.rect_filled(art_rect, theme::shape::TILE, wash(c.field));
-            p.text(art_rect.center(), Align2::CENTER_CENTER, theme::glyph::AUDIO, theme::icon_font(22.0), c.muted);
-        }
+        Some(image) => d.add(at(art_rect).child(img(image).size_full().object_fit(ObjectFit::Cover).rounded(px(shape::TILE)))),
+        None => no_art(d, art_rect),
     }
     // The buttons, right to left: next (4 pt from the edge), play/pause, previous, 14 pt apart.
-    let right = inner.right() - 4.0;
+    let right_x = inner.right() - 4.0;
     let cy = inner.center().y;
-    let next_c = pos2(right - 7.5, cy);
-    let play_c = pos2(right - 15.0 - 14.0 - 18.0, cy);
+    let next_c = pos2(right_x - 7.5, cy);
+    let play_c = pos2(right_x - 15.0 - 14.0 - 18.0, cy);
     let prev_c = pos2(play_c.x - 18.0 - 14.0 - 7.5, cy);
-    let quiet = |on: bool| if on { c.muted } else { theme::with_alpha(c.muted, 90) };
-    let r = button(ui, "prev", "Previous", prev_c, 28.0, m.can_previous);
-    if r.hovered() && m.can_previous {
-        p.circle_filled(prev_c, 14.0, wash(c.row_hover));
-    }
-    icons.paint(ui, Pic::Previous, Rect::from_center_size(prev_c, vec2(15.0, 15.0)), if r.hovered() && m.can_previous { c.text } else { quiet(m.can_previous) });
-    if r.clicked() {
-        events.push(Event::Media(Action::Previous));
-    }
-    let r = button(ui, "play", if m.playing { "Pause" } else { "Play" }, play_c, 36.0, m.can_toggle);
+    media_button(d, "prev", "Previous", prev_c, 28.0, Pic::Previous, 15.0, m.can_previous, Event::Media(Action::Previous));
     // Play / pause is the widget's main button: near-black on light, near-white on dark (in high
     // contrast the highlight, under highlight text).
-    let fill = if r.hovered() && m.can_toggle && !c.high_contrast { theme::mix(c.primary, c.bg, 0.12) } else { c.primary };
-    p.circle_filled(play_c, 18.0, if m.can_toggle { fill } else { theme::with_alpha(c.primary, 120) });
-    let glyph = if m.playing { Pic::Pause } else { Pic::Play };
-    let nudge = if m.playing { 0.0 } else { 1.0 };
-    icons.paint(ui, glyph, Rect::from_center_size(play_c + vec2(nudge, 0.0), vec2(14.0, 14.0)), c.on_primary);
-    if r.clicked() {
-        events.push(Event::Media(Action::PlayPause));
+    let r = Rect::from_center_size(play_c, vec2(36.0, 36.0));
+    let fill = if m.can_toggle { rgba(c.primary) } else { rgba(with_alpha(c.primary, 120)) };
+    let hover = rgba(mix(c.primary, c.bg, 0.12));
+    let mut play = at(r).id("play").rounded_full().bg(fill);
+    if m.can_toggle && !d.arranging {
+        let (hc, text) = (c.high_contrast, rgba(c.text));
+        play = play.hover(move |s| if hc { s.border(px(1.0)).border_color(text) } else { s.bg(hover) });
+        play = d.clickable(play, Event::Media(Action::PlayPause));
     }
-    let r = button(ui, "next", "Next", next_c, 28.0, m.can_next);
-    if r.hovered() && m.can_next {
-        p.circle_filled(next_c, 14.0, wash(c.row_hover));
+    let (pic, nudge) = if m.playing { (Pic::Pause, 0.0) } else { (Pic::Play, 1.0) };
+    let icon = Rect::from_center_size(pos2(18.0 + nudge, 18.0), vec2(14.0, 14.0));
+    d.add(play.child(at(icon).child(svg().path(icons::path(pic)).size_full().text_color(rgba(c.on_primary)))));
+    if d.access.listening() {
+        let name = if m.playing { "Pause" } else { "Play" };
+        d.access.item(AccessItem::new(access::id_of(("media", "play")), r.ltwh(), Role::Button, name).enabled(m.can_toggle));
     }
-    icons.paint(ui, Pic::Next, Rect::from_center_size(next_c, vec2(15.0, 15.0)), if r.hovered() && m.can_next { c.text } else { quiet(m.can_next) });
-    if r.clicked() {
-        events.push(Event::Media(Action::Next));
-    }
+    media_button(d, "next", "Next", next_c, 28.0, Pic::Next, 15.0, m.can_next, Event::Media(Action::Next));
     // Title, artist and time, the progress line.
     let x = art_rect.right() + 14.0;
     let room = (prev_c.x - 7.5 - 14.0 - x).max(10.0);
     let has_bar = m.duration > 0.0;
     let block = 20.0 + 3.0 + 18.0 + if has_bar { 9.0 + 4.0 } else { 0.0 };
     let y0 = cy - block / 2.0;
-    draw_text(ui, Rect::from_min_size(pos2(x, y0), vec2(room, 20.0)), &m.title, semibold_font(14.0), c.text, false);
-    label(ui, Rect::from_min_size(pos2(x, y0), vec2(room, block)), "now playing", || crate::text::spoken(&["Now playing", &m.title, &m.line]));
-    draw_text(ui, Rect::from_min_size(pos2(x, y0 + 23.0), vec2(room, 18.0)), &m.line, FontId::proportional(12.0), c.muted, false);
+    d.add(line(x, y0 + 10.0, room, m.title.clone(), 14.0, FontWeight::SEMIBOLD, rgba(c.text)));
+    d.label(Rect::from_min_size(pos2(x, y0), vec2(room, block)), "now playing", || crate::text::spoken(&["Now playing", &m.title, &m.line]));
+    d.add(line(x, y0 + 23.0 + 9.0, room, m.line.clone(), 12.0, FontWeight::NORMAL, rgba(c.muted)));
     if has_bar {
         let bar = Rect::from_min_size(pos2(x, y0 + 20.0 + 3.0 + 18.0 + 9.0), vec2(room, 4.0));
         // Progress, so the accent on the track (grey and the highlight in high contrast).
-        p.rect_filled(bar, theme::shape::pill(bar), c.track);
+        d.add(at(bar).rounded(px(2.0)).bg(rgba(c.track)));
         let f = (m.position / m.duration).clamp(0.0, 1.0) as f32;
         if f > 0.0 {
             let done = Rect::from_min_size(bar.min, vec2((bar.width() * f).max(4.0), 4.0));
-            p.rect_filled(done, theme::shape::pill(done), c.accent_fill);
+            d.add(at(done).rounded(px(2.0)).bg(rgba(c.accent_fill)));
         }
     }
+}
+
+/// Arrange mode's cover over a widget: takes the press that starts its drag, and wears the
+/// accent ring (heavier when the widget is the chosen piece).
+pub fn arrange_cover(r: Rect, radius: f32, selected: bool, on_down: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static) -> AnyElement {
+    let accent = shellman_gpui::theme::Palette::current().accent;
+    at(r)
+        .id("arrange widget")
+        .occlude()
+        .rounded(px(radius))
+        .border(px(crate::arrange::ring_width(selected)))
+        .border_color(accent)
+        .cursor(gpui::CursorStyle::OpenHand)
+        .on_mouse_down(MouseButton::Left, on_down)
+        .into_any_element()
 }
 
 #[cfg(test)]

@@ -3,9 +3,9 @@
 //!     cargo run --manifest-path tools/icongen/Cargo.toml
 //!
 //! The drawing lives in `crates/icons` (the apps use it too, to follow the accent at run time).
-//! This writes `assets/icons/{shellman,files,settings}.ico` in the default accent, plus two
-//! pictures for a quick look: `preview.png` (default accent, dark and light backgrounds) and
-//! `preview-accents.png` (the same icons in several accents).
+//! This writes `assets/icons/<app>.ico` for every icon in the default accent, plus two pictures
+//! for a quick look: `preview.png` (default accent, dark and light backgrounds; true size, then
+//! 16 and 24 px blown up 4x) and `preview-accents.png` (the icons in several accents).
 
 mod ico;
 
@@ -13,7 +13,6 @@ use shellman_icons::{render, Kind, DEFAULT_ACCENT};
 use std::{fs, path::Path};
 
 const SIZES: [u32; 8] = [16, 20, 24, 32, 40, 48, 64, 256];
-const KINDS: [(&str, Kind); 3] = [("shellman", Kind::Shellman), ("files", Kind::Files), ("settings", Kind::Settings)];
 const ACCENTS: [[u8; 3]; 12] = [
     DEFAULT_ACCENT,
     [0, 103, 192],
@@ -32,9 +31,9 @@ const ACCENTS: [[u8; 3]; 12] = [
 fn main() {
     let dir = Path::new("assets/icons");
     fs::create_dir_all(dir).unwrap();
-    for (name, kind) in KINDS {
+    for kind in Kind::ALL {
         let images: Vec<_> = SIZES.iter().map(|&s| (s, render(kind, s, DEFAULT_ACCENT))).collect();
-        fs::write(dir.join(format!("{name}.ico")), ico::write(&images)).unwrap();
+        fs::write(dir.join(format!("{}.ico", kind.name())), ico::write(&images)).unwrap();
     }
     write_preview(&dir.join("preview.png"));
     write_accents(&dir.join("preview-accents.png"));
@@ -89,44 +88,55 @@ impl Sheet {
 const DARK: [u8; 3] = [32, 32, 32];
 const LIGHT: [u8; 3] = [243, 243, 243];
 
-/// Per icon and background: 256, 48, 32, 16 px at true size, then 16 and 32 blown up 4x.
+/// Per background, one column per icon: 96 px; then 48, 32, 24 and 16 px; then 16 and 24 px
+/// blown up 4x. All at true size but the last row.
 fn write_preview(path: &Path) {
-    const BAND: u32 = 280;
-    const VIEWS: [(u32, u32); 6] = [(256, 1), (48, 1), (32, 1), (16, 1), (16, 4), (32, 4)];
-    let w = 16 + VIEWS.iter().map(|(s, z)| s * z + 16).sum::<u32>();
-    let mut sheet = Sheet::new(w, BAND * 6);
-    let mut row = 0;
-    for (_, kind) in KINDS {
-        for bg in [DARK, LIGHT] {
-            sheet.fill(0, row * BAND, w, BAND, bg);
-            let mut x = 16;
-            for (size, zoom) in VIEWS {
-                let img = render(kind, size, DEFAULT_ACCENT);
-                sheet.put(x, row * BAND + (BAND - size * zoom) / 2, &img, size, zoom, bg);
-                x += size * zoom + 16;
+    const COL: u32 = 184;
+    const ROWS: [u32; 3] = [112, 64, 112];
+    let band: u32 = ROWS.iter().sum();
+    let w = 16 + COL * Kind::ALL.len() as u32;
+    let mut sheet = Sheet::new(w, band * 2);
+    for (half, bg) in [DARK, LIGHT].into_iter().enumerate() {
+        let top = half as u32 * band;
+        sheet.fill(0, top, w, band, bg);
+        for (i, kind) in Kind::ALL.into_iter().enumerate() {
+            let x0 = 16 + i as u32 * COL;
+            let img = render(kind, 96, DEFAULT_ACCENT);
+            sheet.put(x0, top + 8, &img, 96, 1, bg);
+            let mut x = x0;
+            for size in [48, 32, 24, 16] {
+                sheet.put(x, top + ROWS[0] + (ROWS[1] - size) / 2, &render(kind, size, DEFAULT_ACCENT), size, 1, bg);
+                x += size + 8;
             }
-            row += 1;
+            let mut x = x0;
+            for size in [16, 24] {
+                let y = top + ROWS[0] + ROWS[1] + (ROWS[2] - size * 4) / 2;
+                sheet.put(x, y, &render(kind, size, DEFAULT_ACCENT), size, 4, bg);
+                x += size * 4 + 8;
+            }
         }
     }
     sheet.save(path);
 }
 
-/// One row per accent; each icon at 96, 32 and 16 px, on dark (left) and light (right).
+/// One row per accent; each icon at 48, 24 and 16 px, on dark (left) and light (right).
 fn write_accents(path: &Path) {
-    const BAND: u32 = 112;
-    let half = 16 + 3 * (96 + 32 + 16 + 4 * 16);
+    const BAND: u32 = 64;
+    const SHOWN: [u32; 3] = [48, 24, 16];
+    let cell = SHOWN.iter().map(|s| s + 6).sum::<u32>() + 10;
+    let half = 16 + cell * Kind::ALL.len() as u32;
     let mut sheet = Sheet::new(half * 2, BAND * ACCENTS.len() as u32);
     for (row, accent) in ACCENTS.iter().enumerate() {
         for (side, bg) in [DARK, LIGHT].into_iter().enumerate() {
             let mut x = side as u32 * half + 16;
             sheet.fill(side as u32 * half, row as u32 * BAND, half, BAND, bg);
-            for (_, kind) in KINDS {
-                for size in [96, 32, 16] {
+            for kind in Kind::ALL {
+                for size in SHOWN {
                     let img = render(kind, size, *accent);
                     sheet.put(x, row as u32 * BAND + (BAND - size) / 2, &img, size, 1, bg);
-                    x += size + 16;
+                    x += size + 6;
                 }
-                x += 16;
+                x += 10;
             }
         }
     }

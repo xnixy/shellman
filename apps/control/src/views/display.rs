@@ -1,9 +1,10 @@
 //! Display: a brightness slider for each screen that answers, named when there are several.
 
-use super::kit::{self, label_font, small_font, GAP};
-use egui::{Ui, Vec2};
+use super::kit::{self, text, Target, Ui, LABEL, LABEL_H, SMALL, SMALL_H};
+use crate::app::Control;
+use gpui::Context;
 use shellman_core::system::brightness::{BrightnessWatch, Kind, Screen};
-use shellman_ui::theme::{colors, glyph};
+use shellman_ui::theme::glyph;
 
 /// The last known screens, kept while the panel is hidden, and the one being dragged.
 #[derive(Default)]
@@ -19,47 +20,65 @@ impl DisplayView {
         }
     }
 
-    /// True when the "Display settings" link was clicked.
-    pub fn show(&mut self, ui: &mut Ui, watch: Option<&BrightnessWatch>) -> bool {
-        if self.screens.is_empty() {
-            return false;
+    /// The level screen `i`'s slider shows: the one being dragged to, else its reading.
+    pub fn shown(&self, i: usize) -> f32 {
+        let Some(screen) = self.screens.get(i) else {
+            return 0.0;
+        };
+        let dragged = self.dragging.as_ref().filter(|(id, _)| *id == screen.id).map(|(_, p)| *p);
+        dragged.unwrap_or(screen.percent) as f32 / 100.0
+    }
+
+    /// Screen `i`'s slider moved to `v`.
+    pub fn slide(&mut self, i: usize, v: f32, watch: Option<&BrightnessWatch>) {
+        let Some(screen) = self.screens.get(i) else {
+            return;
+        };
+        let percent = (v * 100.0).round() as u8;
+        let dragged = self.dragging.as_ref().filter(|(id, _)| *id == screen.id).map(|(_, p)| *p);
+        if dragged != Some(percent) {
+            self.dragging = Some((screen.id.clone(), percent));
+            if let Some(w) = watch {
+                w.set(&screen.id, percent);
+            }
         }
-        let mut open_settings = false;
-        let c = colors();
+    }
+
+    /// The slider was let go: its screen keeps the level until the next reading. True when one
+    /// had been moved.
+    pub fn release(&mut self) -> bool {
+        let Some((id, percent)) = self.dragging.take() else {
+            return false;
+        };
+        if let Some(screen) = self.screens.iter_mut().find(|s| s.id == id) {
+            screen.percent = percent;
+        }
+        true
+    }
+
+    /// A brightness slider for each screen, named when there are several, and the "Display
+    /// settings" link.
+    pub fn show(&self, ui: &mut Ui, cx: &mut Context<Control>) {
+        if self.screens.is_empty() {
+            return;
+        }
+        let p = ui.p;
         let names = labels(&self.screens);
-        kit::tile(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(GAP, 8.0);
-            ui.label(egui::RichText::new("Display").font(label_font()).color(c.text));
-            let mut still_dragging = false;
-            for (screen, name) in self.screens.iter_mut().zip(&names) {
-                if let Some(name) = name {
-                    ui.add_space(-2.0);
-                    ui.label(egui::RichText::new(name).font(small_font()).color(c.muted));
-                }
-                let dragged = self.dragging.as_ref().filter(|(id, _)| *id == screen.id).map(|(_, p)| *p);
-                let shown = dragged.unwrap_or(screen.percent) as f32 / 100.0;
-                let label = name.as_ref().map_or_else(|| "Brightness".to_owned(), |n| format!("Brightness, {n}"));
-                let out = kit::slider(ui, egui::Id::new(("brightness", &screen.id)), shown, glyph::BRIGHTNESS, &label, None);
-                if let Some(v) = out.value {
-                    let percent = (v * 100.0).round() as u8;
-                    still_dragging = true;
-                    if dragged != Some(percent) {
-                        self.dragging = Some((screen.id.clone(), percent));
-                        if let Some(w) = watch {
-                            w.set(&screen.id, percent);
-                        }
-                    }
-                } else if let Some(percent) = dragged {
-                    screen.percent = percent;
-                }
+        let scope = ui.scope(8.0);
+        let r = ui.alloc(LABEL_H);
+        ui.add(text(r, "Display", LABEL, p.text));
+        for (i, name) in names.iter().enumerate() {
+            if let Some(name) = name {
+                ui.space(-2.0);
+                let r = ui.alloc(SMALL_H);
+                ui.add(text(r, name.clone(), SMALL, p.muted));
             }
-            if !still_dragging {
-                self.dragging = None;
-            }
-            ui.add_space(2.0);
-            open_settings = super::sound::settings_link(ui, "Display settings");
-        });
-        open_settings
+            let label = name.as_ref().map_or_else(|| "Brightness".to_owned(), |n| format!("Brightness, {n}"));
+            kit::slider(ui, cx, Target::Brightness(i), self.shown(i), glyph::BRIGHTNESS, &label, None);
+        }
+        ui.space(2.0);
+        kit::link(ui, cx, Target::DisplayLink, "Display settings");
+        ui.end(scope);
     }
 }
 
@@ -97,6 +116,17 @@ mod tests {
         assert_eq!(labels(std::slice::from_ref(&one)), vec![Some("Brightness (HDR)".into())]);
         let s = [one, screen(r"\\.\DISPLAY2", "XG32")];
         assert_eq!(labels(&s), vec![Some("XG32 · 1 (HDR)".into()), Some("XG32 · 2".into())]);
+    }
+
+    #[test]
+    fn a_drag_holds_its_level_until_released() {
+        let mut v = DisplayView { screens: vec![screen("a", "A"), screen("b", "B")], ..Default::default() };
+        v.slide(1, 0.8, None);
+        assert_eq!(v.shown(1), 0.8);
+        assert_eq!(v.shown(0), 0.5);
+        assert!(v.release());
+        assert_eq!(v.screens[1].percent, 80);
+        assert!(!v.release());
     }
 
     #[test]

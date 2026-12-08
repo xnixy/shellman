@@ -10,7 +10,6 @@ publish = false
 flate2 = "1"
 gpui.workspace = true
 shellman-buildinfo.workspace = true
-shellman-core.workspace = true
 shellman-gpui.workspace = true
 shellman-setup = { path = "../setup" }
 shellman-ui.workspace = true

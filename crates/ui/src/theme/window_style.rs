@@ -1,8 +1,7 @@
 //! The user's Window and Theme choices (Settings › Appearance), and what a window actually
 //! looks like once Windows has had its say.
 //!
-//! - **Window**: Frosted (the default: the window is one sheet of real glass, see
-//!   `crate::sheet`) or No transparency (a solid window). Before app windows became one sheet
+//! - **Window**: Frosted (the default: the window is one sheet of real glass) or No transparency (a solid window). Before app windows became one sheet
 //!   there was a third, Invisible (each island on its own glass, the desktop between them); a
 //!   saved "invisible" now reads as Frosted, which draws the same way.
 //! - **Theme**: Windows' light or dark mode, or always light, or always dark.
@@ -70,21 +69,6 @@ impl ThemeChoice {
             ThemeChoice::Light => "Light",
             ThemeChoice::Dark => "Dark",
             ThemeChoice::Custom => "Custom",
-        }
-    }
-
-    pub fn preference(self) -> egui::ThemePreference {
-        match self {
-            ThemeChoice::Windows => egui::ThemePreference::System,
-            ThemeChoice::Light => egui::ThemePreference::Light,
-            ThemeChoice::Dark => egui::ThemePreference::Dark,
-            ThemeChoice::Custom => {
-                if super::custom_theme().is_dark() {
-                    egui::ThemePreference::Dark
-                } else {
-                    egui::ThemePreference::Light
-                }
-            }
         }
     }
 }

@@ -3,11 +3,16 @@
 //! compositor on top of the window, so the close button sits in the title row, beside them.
 
 use super::layout::Layout;
-use egui::{Context, TextureId, Vec2};
+use crate::geom::{pos2, Pos2, Rect, Vec2};
+use crate::ui::paint::{image_px, mix, opaque, rgba, theme, with_alpha};
+use crate::ui::widgets::contrast_outline;
+use crate::ui::{islands, Isle, Sense, Ui};
+use gpui::Image;
 use shellman_core::winlist::AppWindow;
-use shellman_ui::theme::{colors, glyph, icon_font, mix, shape, with_alpha};
-use shellman_ui::widgets::draw_text;
+use shellman_gpui::access::Role;
+use shellman_ui::theme::{glyph, shape};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Glasshouse's grid tile, for the hover wash.
 const TILE_RADIUS: f32 = shape::TILE;
@@ -17,7 +22,7 @@ const BIG_ICON: f32 = 48.0;
 const SMALL_ICON: f32 = 18.0;
 
 /// Loads an app's icon: None until it has arrived.
-pub type Icons<'a> = &'a mut dyn FnMut(&Context, &Path) -> Option<(TextureId, Vec2)>;
+pub type Icons<'a> = &'a mut dyn FnMut(&Path) -> Option<Arc<Image>>;
 
 pub struct View<'a> {
     pub windows: &'a [AppWindow],
@@ -38,96 +43,88 @@ pub enum Action {
     Close(isize),
 }
 
-pub fn draw(ctx: &Context, view: &View, icons: Icons) -> Option<Action> {
-    let at = |r: egui::Rect| egui::Rect::from_min_max(r.min * view.k, r.max * view.k);
+/// What a screen reader calls a window's tile: its title, or "Untitled window" for one without
+/// (never an unnamed item).
+fn window_name(title: &str) -> String {
+    let title = title.trim();
+    if title.is_empty() { "Untitled window".to_owned() } else { title.to_owned() }
+}
+
+pub fn draw(ui: &mut Ui, view: &View, icons: Icons) -> Option<Action> {
+    let at = |r: Rect| Rect::from_min_max(pos2(r.min.x * view.k, r.min.y * view.k), pos2(r.max.x * view.k, r.max.y * view.k));
     let mut action = None;
-    egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| {
-        let c = colors();
-        let full = ui.max_rect();
-        if !view.composed {
-            // As the other bar windows paint theirs: high contrast, solid and Remote Desktop
-            // each get their own fill and outline.
-            let style = super::style();
-            let island = shellman_ui::glass::Island::new(full, style.radius);
-            ui.painter().extend(shellman_ui::glass::islands::solid_shapes(&[island], &style));
+    let c = theme();
+    let full = ui.max_rect();
+    let style = super::style();
+    // As the other bar windows paint theirs: high contrast, solid and Remote Desktop each get
+    // their own fill and outline. Over composed glass the panel paints nothing under its tiles.
+    if !view.composed {
+        islands::paint_solid(ui, &[Isle::new(full, style.radius)], &style);
+    }
+    // Nearly opaque shades of the glass's own tint: Windows blends the window over its glass in
+    // linear light, where a faint translucent white comes out far brighter than drawn.
+    let base = opaque(rgba(style.tint));
+    let shade = |t: f32, a: u8| with_alpha(mix(base, c.text, t), a);
+    let (hover, plate, pressable) = (shade(0.10, 200), shade(0.07, 220), shade(0.2, 230));
+    // High contrast: the icon plate is the window colour (outlined where it is painted).
+    let plate = if c.high_contrast { c.bg } else { plate };
+    let pointer = ui.pointer();
+    for (i, (window, tile)) in view.windows.iter().zip(&view.layout.tiles).enumerate() {
+        let outer = at(tile.outer);
+        let over = pointer.is_some_and(|p| outer.contains(p));
+        let resp = ui.interact(outer, ("preview tile", window.hwnd), Sense::Click);
+        ui.speak(&resp, Role::Button, || window_name(&window.title));
+        if over && !c.high_contrast {
+            ui.fill(outer, TILE_RADIUS, hover);
         }
-        let tile_radius = shape::corner(TILE_RADIUS);
-        // Nearly opaque shades of the glass's own tint: Windows blends the window over its glass
-        // in linear light, where a faint translucent white comes out far brighter than drawn.
-        let base = super::style().tint.to_opaque();
-        let shade = |t: f32, a: u8| with_alpha(mix(base, c.text, t), a);
-        let (hover, plate, pressable) = (shade(0.10, 200), shade(0.07, 220), shade(0.2, 230));
-        // High contrast: the icon plate is the window colour (outlined where it is painted).
-        let plate = if c.high_contrast { c.bg } else { plate };
-        for (i, (window, tile)) in view.windows.iter().zip(&view.layout.tiles).enumerate() {
-            let outer = at(tile.outer);
-            let over = ui.rect_contains_pointer(outer);
-            let resp = ui.interact(outer, egui::Id::new(("preview tile", window.hwnd)), egui::Sense::click());
-            shellman_ui::theme::speak(&resp, egui::WidgetType::Button, || shellman_ui::widgets::window_name(&window.title));
-            shellman_ui::theme::focus_ring(ui, &resp, outer, TILE_RADIUS);
-            if over && !c.high_contrast {
-                ui.painter().rect_filled(outer, tile_radius, hover);
+        contrast_outline(ui, outer, TILE_RADIUS, over);
+        let icon = window.icon_source().and_then(|p| icons(&p));
+        let picture = at(tile.preview);
+        if !view.live.get(i).copied().unwrap_or(false) {
+            // Minimized, or one the compositor won't show: the app's icon on a plate.
+            ui.fill(picture, PLATE_RADIUS, plate);
+            if c.high_contrast {
+                ui.stroke(picture, PLATE_RADIUS, 1.0, c.muted);
             }
-            shellman_ui::theme::contrast_outline(ui, outer, TILE_RADIUS, over, false);
-            let icon = window.icon_source().and_then(|p| icons(ui.ctx(), &p));
-            let picture = at(tile.preview);
-            if !view.live.get(i).copied().unwrap_or(false) {
-                // Minimized, or one the compositor won't show: the app's icon on a plate.
-                ui.painter().rect_filled(picture, shape::corner(PLATE_RADIUS), plate);
+            paint_icon(ui, icon.clone(), picture.center(), BIG_ICON.min(picture.height() * 0.6));
+        }
+        let label = at(tile.label);
+        paint_icon(ui, icon, pos2(label.left() + SMALL_ICON / 2.0, label.center().y), SMALL_ICON);
+        let close = at(tile.close);
+        let text = Rect::from_min_max(pos2(label.left() + SMALL_ICON + 6.0, label.top()), pos2(close.left() - 4.0, label.bottom()));
+        ui.text_in(text, &window.title, crate::ui::Font::new(12.5), c.text, false);
+        // Added after the tile, so it takes the clicks over its own area.
+        let mut close_clicked = false;
+        if over {
+            let button = ui.interact(close, ("preview close", window.hwnd), Sense::Click);
+            ui.speak(&button, Role::Button, || format!("Close {}", window_name(&window.title)));
+            if button.hovered() {
                 if c.high_contrast {
-                    ui.painter().rect_stroke(picture, PLATE_RADIUS, egui::Stroke::new(1.0_f32, c.muted), egui::StrokeKind::Inside);
+                    ui.circle_stroke(close.center(), close.width() / 2.0 - 0.5, 1.0, c.text);
+                } else {
+                    ui.circle(close.center(), close.width() / 2.0, pressable);
                 }
-                paint_icon(ui, icon, picture.center(), BIG_ICON.min(picture.height() * 0.6));
             }
-            let label = at(tile.label);
-            paint_icon(ui, icon, egui::pos2(label.left() + SMALL_ICON / 2.0, label.center().y), SMALL_ICON);
-            let close = at(tile.close);
-            let text = egui::Rect::from_min_max(
-                egui::pos2(label.left() + SMALL_ICON + 6.0, label.top()),
-                egui::pos2(close.left() - 4.0, label.bottom()),
-            );
-            draw_text(ui, text, &window.title, egui::FontId::proportional(12.5), c.text, false);
-            // Added after the tile, so it takes the clicks over its own area.
-            let mut close_clicked = false;
-            if over {
-                let button = ui.interact(close, egui::Id::new(("preview close", window.hwnd)), egui::Sense::click());
-                shellman_ui::theme::speak(&button, egui::WidgetType::Button, || format!("Close {}", shellman_ui::widgets::window_name(&window.title)));
-                if button.hovered() {
-                    if c.high_contrast {
-                        ui.painter().circle_stroke(close.center(), close.width() / 2.0 - 0.5, egui::Stroke::new(1.0_f32, c.text));
-                    } else {
-                        ui.painter().circle_filled(close.center(), close.width() / 2.0, pressable);
-                    }
-                }
-                ui.painter().text(
-                    close.center(),
-                    egui::Align2::CENTER_CENTER,
-                    glyph::CLOSE,
-                    icon_font(10.0),
-                    if button.hovered() { c.text } else { c.muted },
-                );
-                close_clicked = button.clicked();
-            }
-            if close_clicked || resp.middle_clicked() {
-                action = Some(Action::Close(window.hwnd));
-            } else if resp.clicked() {
-                action = Some(Action::Show(window.hwnd));
-            }
+            ui.glyph(close.center(), glyph::CLOSE, 10.0, if button.hovered() { c.text } else { c.muted });
+            close_clicked = button.clicked();
         }
-    });
+        if close_clicked || resp.middle_clicked() {
+            action = Some(Action::Close(window.hwnd));
+        } else if resp.clicked() {
+            action = Some(Action::Show(window.hwnd));
+        }
+    }
     action
 }
 
 /// An app icon of `size` points centred on `center`, or a generic glyph while it loads.
-fn paint_icon(ui: &egui::Ui, icon: Option<(TextureId, Vec2)>, center: egui::Pos2, size: f32) {
+fn paint_icon(ui: &mut Ui, icon: Option<Arc<Image>>, center: Pos2, size: f32) {
     match icon {
-        Some((id, px)) => {
-            let scale = (size / px.x).min(size / px.y);
-            egui::Image::from_texture((id, px)).paint_at(ui, egui::Rect::from_center_size(center, px * scale));
+        Some(image) => {
+            let (w, h) = image_px(&image).map_or((1.0, 1.0), |(w, h)| (w.max(1) as f32, h.max(1) as f32));
+            let scale = (size / w).min(size / h);
+            ui.image(Rect::from_center_size(center, Vec2::new(w * scale, h * scale)), image, 0.0);
         }
-        None => {
-            let c = colors();
-            ui.painter().text(center, egui::Align2::CENTER_CENTER, glyph::APP, icon_font(size * 0.6), c.muted);
-        }
+        None => ui.glyph(center, glyph::APP, size * 0.6, theme().muted),
     }
 }

@@ -1,4 +1,4 @@
-//! Icon packs (Appearance): choose Windows icons, built-in Islands, or an imported pack,
+//! Icon packs (Appearance): choose Windows icons, built-in Neon, or an imported pack,
 //! import a pack from a folder, or remove an imported pack.
 
 use crate::app::SettingsView;
@@ -441,7 +441,7 @@ pub fn group(
         .into_any_element(),
     );
     rows.push(page::muted_row(
-        "Islands comes with shellman. Apps the pack has no icon for keep their own.",
+        "Neon comes with shellman. Apps the pack has no icon for keep their own.",
         &p,
     ));
 

@@ -1,23 +1,12 @@
-//! Shellman's shared look: theme, window chrome, and generic widgets for every shell app.
+//! Shellman's shared look: the theme (colours, glyphs, shapes, window style), the saved
+//! appearance, floating glass, and the shared layout metrics every shell app uses.
 
-pub mod access;
-pub mod app_icon;
 pub mod appearance;
 pub mod chips;
-pub mod font_atlas;
-pub mod font_picker;
 pub mod fonts;
 pub mod glass;
-pub mod hover;
-pub mod look_controls;
-pub mod menu;
-pub mod nav;
 pub mod park;
 pub mod rail;
 pub mod sheet;
-pub mod slider;
 pub mod tab_strip;
 pub mod theme;
-pub mod timing;
-pub mod widgets;
-pub mod window;

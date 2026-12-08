@@ -3,7 +3,7 @@
 use super::row::{self, COLUMNS};
 use crate::app::{State, TasksView};
 use gpui::{
-    div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    div, list, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled,
 };
 use shellman_core::procs::sort::Column;
@@ -68,22 +68,22 @@ pub fn render(st: &mut State, cx: &mut Context<TasksView>) -> AnyElement {
         header = header.child(col_hdr(idx + 1, c.column, c.title, Some(c.width), right));
     }
 
-    let mut body = div()
-        .id("process-scroll")
-        .flex_1()
-        .min_h(px(0.))
-        .w_full()
-        .overflow_y_scroll()
-        .px(px(6.))
-        .py(px(6.))
-        .flex()
-        .flex_col()
-        .gap(px(1.));
-
-    let lines = st.list.lines.clone();
-    for (idx, line) in lines.into_iter().enumerate() {
-        body = body.child(row::render(line, idx, st, cx));
+    // Only the rows on screen are built: hundreds of processes each second made every frame (and
+    // dragging the window) slow. Told about new lines only when they changed, so the scroll stays.
+    if st.proc_lines != st.list.lines {
+        let old = st.proc_rows.item_count();
+        st.proc_rows.splice(0..old, st.list.lines.len());
+        st.proc_lines = st.list.lines.clone();
     }
+    let rows = list(
+        st.proc_rows.clone(),
+        cx.processor(|this, ix: usize, _window, cx| match this.st.proc_lines.get(ix).copied() {
+            Some(line) => div().w_full().pb(px(1.)).child(row::render(line, ix, &mut this.st, cx)).into_any_element(),
+            None => div().into_any_element(),
+        }),
+    )
+    .size_full();
+    let body = div().id("process-scroll").flex_1().min_h(px(0.)).w_full().px(px(6.)).py(px(6.)).child(rows);
 
     card(&p)
         .id("process-card")

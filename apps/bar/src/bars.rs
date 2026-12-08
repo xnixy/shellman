@@ -2,9 +2,9 @@
 //! them matched to the monitors as those come, go and change, reserves each monitor's space, and
 //! places the windows in that monitor's pixels.
 //!
-//! Each bar window is an egui viewport, opened and closed by the host's frames (`app.rs`). A new
-//! window starts hidden; once it exists it is found by its title, given its looks, placed, and
-//! only then shown, so it never flashes in the wrong place or at the wrong scale.
+//! Each bar window is a GPUI surface, opened and closed by the shell (`app.rs`) to match the views
+//! listed here. A new window starts hidden; once it exists it is given its looks, placed, and only
+//! then shown (by `fullscreen`), so it never flashes in the wrong place or at the wrong scale.
 
 use crate::monitors::layout::{self, Sizes, Slot};
 use crate::reserve::{Mode, Reservation};
@@ -46,7 +46,6 @@ pub enum Kind {
 
 /// One bar window.
 pub struct View {
-    pub id: egui::ViewportId,
     pub kind: Kind,
     pub title: String,
     pub hwnd: Option<isize>,
@@ -59,7 +58,6 @@ impl View {
             Kind::Dock => "dock",
         };
         Self {
-            id: egui::ViewportId::from_hash_of((name, device)),
             kind,
             title: format!("shellman {name} {device}"),
             hwnd: None,
@@ -196,31 +194,29 @@ impl Bars {
         self.sets.iter().find(|s| s.slot.device == device)?.dock.as_ref()?.hwnd
     }
 
-    /// Find windows that were just created and give them their looks: glass under each, the
-    /// dock's in `dock_style`. True when every bar window exists.
-    pub fn adopt(&mut self, dock_style: glass::Style) -> bool {
+    /// The bar windows still to be made: their kind, monitor and title.
+    pub fn missing(&self) -> Vec<(Kind, String, String)> {
+        self.views().filter(|(v, _, _)| v.hwnd.is_none()).map(|(v, d, _)| (v.kind, d.to_owned(), v.title.clone())).collect()
+    }
+
+    /// A bar window was just made: give it its looks (glass under it, the dock's in
+    /// `dock_style`) and remember it. False if no such view is wanted any more.
+    pub fn adopt(&mut self, kind: Kind, device: &str, hwnd: isize, dock_style: glass::Style) -> bool {
         surface::prune();
-        let mut all = true;
-        for set in &mut self.sets {
-            for view in std::iter::once(&mut set.top).chain(set.dock.as_mut()) {
-                if view.hwnd.is_some() {
-                    continue;
-                }
-                let Some(hwnd) = shape::own_window(&view.title) else {
-                    all = false;
-                    continue;
-                };
-                view.hwnd = Some(hwnd);
-                shape::never_activate(hwnd);
-                shape::see_through(hwnd);
-                let style = match view.kind {
-                    Kind::Top => top_style(),
-                    Kind::Dock => dock_style,
-                };
-                surface::attach(hwnd, style);
-            }
-        }
-        all
+        let Some(set) = self.sets.iter_mut().find(|s| s.slot.device == device) else { return false };
+        let view = match kind {
+            Kind::Top => Some(&mut set.top),
+            Kind::Dock => set.dock.as_mut(),
+        };
+        let Some(view) = view.filter(|v| v.hwnd.is_none()) else { return false };
+        view.hwnd = Some(hwnd);
+        shape::never_activate(hwnd);
+        let style = match kind {
+            Kind::Top => top_style(),
+            Kind::Dock => dock_style,
+        };
+        surface::attach(hwnd, style);
+        true
     }
 
     /// Reserve space and place windows where that is still to do, then show what is ready

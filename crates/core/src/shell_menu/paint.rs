@@ -34,7 +34,7 @@ pub(super) fn bitmap(hbmp: HBITMAP) -> Option<Icon> {
         return None;
     }
     let img = unsafe { crate::thumbs::to_color_image(hbmp) }?;
-    let rgba: Vec<u8> = img.pixels.iter().flat_map(|p| p.to_array()).collect();
+    let rgba: Vec<u8> = img.pixels.concat();
     Some(Icon::new(img.size, rgba))
 }
 

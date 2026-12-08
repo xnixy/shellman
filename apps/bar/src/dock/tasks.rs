@@ -16,7 +16,7 @@
 use super::status::Window;
 use shellman_core::taskbar_list::{self as tl, Message, Progress};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -73,7 +73,7 @@ pub fn on_message(msg: u32, wparam: usize, lparam: isize) -> Option<LRESULT> {
     let m = tl::decode(msg, wparam, lparam)?;
     // An overlay's icon is valid only while the call lasts: copy its pixels now.
     let picture = match m {
-        Message::Overlay { icon, .. } if icon != 0 => crate::tray::icon::to_image(icon).map(Arc::new),
+        Message::Overlay { icon, .. } if icon != 0 => crate::tray::icon::to_image(icon),
         _ => None,
     };
     {

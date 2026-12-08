@@ -1,5 +1,5 @@
-//! The clipboard's text, for a right-click paste (egui only hands over the clipboard on its own
-//! paste keys), and following a link a program printed (Ctrl+click).
+//! The clipboard's text, read straight from Windows, for a paste (right click or the paste keys),
+//! and following a link a program printed (Ctrl+click).
 
 use std::path::PathBuf;
 use windows::core::HSTRING;

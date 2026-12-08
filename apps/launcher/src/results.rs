@@ -1,14 +1,20 @@
 //! The ranked result list shown while typing: icon and name per row, the selected row (the top
-//! hit at first) marked with the field fill and an "Enter" hint, and a "Run" row last.
+//! hit at first) marked with the accent wash and an "Enter" hint, and a "Run" row last.
 
 use crate::fade::Fade;
-use egui::text::{LayoutJob, TextFormat};
-use egui::{Color32, Painter, Rect};
+use crate::icon::Look;
+use gpui::{
+    div, px, AnyElement, HighlightStyle, Image, IntoElement, ParentElement, Rgba, SharedString,
+    Styled, StyledText, TextRun, Window,
+};
 use shellman_core::apps_index::App;
-use shellman_core::thumbs::Thumbs;
-use shellman_ui::chips::soft_colors;
-use shellman_ui::theme::{colors, glyph, icon_font, shape};
+use shellman_gpui::access::{id_of, Access, Item as AccessItem, Role};
+use shellman_gpui::icons::GpuiIcons;
+use shellman_ui::theme::{glyph, shape};
+use std::sync::Arc;
 
+/// The launcher's text font.
+pub const FONT: &str = "Segoe UI";
 /// A row's height; the results island is as tall as its rows.
 pub const ROW_H: f32 = 58.0;
 const ICON: f32 = 32.0;
@@ -33,172 +39,165 @@ pub fn items(ranked: impl Iterator<Item = usize>, query_is_empty: bool) -> Vec<I
     items
 }
 
-#[derive(Default)]
-pub struct Outcome {
-    pub launch: Option<usize>,
-    pub hover: Option<usize>,
-    /// A row was right-clicked (which, and where the pointer was).
-    pub menu: Option<(usize, egui::Pos2)>,
+/// What one frame of the list shows: where it is, how far it is scrolled, what is selected and
+/// under the pointer, and whether Ctrl and Shift are held (Enter then runs as administrator).
+pub struct View<'a> {
+    /// The list's top-left in the window, for the screen reader.
+    pub origin: (f32, f32),
+    pub width: f32,
+    pub height: f32,
+    pub scroll: f32,
+    pub query: &'a str,
+    pub selected: usize,
+    pub hovered: Option<usize>,
+    pub admin: bool,
+    pub fade: Fade,
 }
 
-/// Draw the rows in view. `reveal` scrolls the selected row into view (after arrow keys).
-#[allow(clippy::too_many_arguments)]
+/// The row at `y` (from the list's top) of a list of `len` rows.
+pub fn row_at(y: f32, len: usize) -> Option<usize> {
+    (y >= 0.0).then(|| (y / ROW_H) as usize).filter(|&i| i < len)
+}
+
+/// The list's full height: its rows, and a little room at the end so the last row can scroll
+/// clear of the fade.
+pub fn height(len: usize) -> f32 {
+    ROW_H * len as f32 + 16.0
+}
+
+/// Draw the rows in view, and describe them to a screen reader.
 pub fn show(
-    ui: &mut egui::Ui,
     items: &[Item],
     apps: &[App],
-    query: &str,
-    selected: usize,
-    admin: bool,
-    thumbs: &mut Thumbs,
-    fade: Fade,
-    reveal: bool,
-) -> Outcome {
-    let mut out = Outcome::default();
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-        .show_viewport(ui, |ui, view| {
-            let width = ui.available_width();
-            let origin = ui.cursor().min;
-            // A little room at the end, so the last row can scroll clear of the fade.
-            ui.allocate_space(egui::vec2(width, ROW_H * items.len() as f32 + 16.0));
-            let moved = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
-            let first = (view.min.y / ROW_H).floor().max(0.0) as usize;
-            let last = ((view.max.y / ROW_H).ceil() as usize).min(items.len());
-            for (i, item) in items.iter().enumerate().take(last).skip(first) {
-                let rect = Rect::from_min_size(
-                    origin + egui::vec2(0.0, i as f32 * ROW_H),
-                    egui::vec2(width, ROW_H),
-                );
-                let resp = ui.interact(rect, egui::Id::new(("result", i)), egui::Sense::click());
-                // The search field keeps the keyboard; arrows move the selection, which a screen
-                // reader sees as this row's selected state.
-                shellman_ui::theme::speak_selected(&resp, egui::WidgetType::SelectableLabel, i == selected, || spoken(*item, apps, query));
-                if resp.clicked() {
-                    out.launch = Some(i);
-                }
-                if resp.secondary_clicked() {
-                    out.menu = Some((i, resp.interact_pointer_pos().unwrap_or(rect.center())));
-                }
-                if resp.hovered() && moved {
-                    out.hover = Some(i);
-                }
-                if i == selected && reveal {
-                    ui.scroll_to_rect(rect, None);
-                }
-                let (is_selected, hovered) = (i == selected, resp.hovered());
-                fade.paint(ui, rect, |p| {
-                    draw_row(p, rect, *item, apps, query, is_selected, admin, hovered, thumbs)
-                });
-            }
-        });
+    view: &View<'_>,
+    icons: &mut GpuiIcons,
+    look: &Look,
+    access: &mut Access,
+) -> Vec<AnyElement> {
+    let mut out = Vec::new();
+    let first = (view.scroll / ROW_H).floor().max(0.0) as usize;
+    let last = (((view.scroll + view.height) / ROW_H).ceil().max(0.0) as usize).min(items.len());
+    let (ox, oy) = view.origin;
+    for (i, &item) in items.iter().enumerate().take(last).skip(first) {
+        let rect = [0.0, i as f32 * ROW_H - view.scroll, view.width, ROW_H];
+        let selected = i == view.selected;
+        // The search field keeps the keyboard; arrows move the selection, which a screen reader
+        // sees as this row's selected state.
+        access.item(
+            AccessItem::new(id_of(("result", i)), [ox + rect[0], oy + rect[1], rect[2], rect[3]], Role::ListItem, spoken(item, apps, view.query))
+                .selected(selected),
+        );
+        let image = match item {
+            Item::App(index) => apps.get(index).and_then(|a| crate::icon::image(a, icons, look)),
+            Item::Run => None,
+        };
+        let hovered = view.hovered == Some(i);
+        let make = || row(item, apps, image.clone(), view, selected, hovered, look);
+        view.fade.place(rect, &make, &mut out);
+    }
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_row(
-    p: &Painter,
-    rect: Rect,
+/// One row, filling its box.
+fn row(
     item: Item,
     apps: &[App],
-    query: &str,
+    image: Option<Arc<Image>>,
+    view: &View<'_>,
     selected: bool,
-    admin: bool,
     hovered: bool,
-    thumbs: &mut Thumbs,
-) {
-    let c = colors();
-    let row = rect.shrink2(egui::vec2(0.0, 2.0));
-    // Glasshouse's chosen row: the field fill inside a hairline, ordinary text on it (the accent
-    // is kept for what is on). High contrast: a highlight outline around ordinary text, and a
-    // text outline for hover.
-    let ink = c.text;
-    let radius = shape::corner(shape::SHELL_MENU_ROW);
-    let (soft, _, _) = soft_colors(c.light);
-    if c.high_contrast && (selected || hovered) {
-        let stroke = if selected { egui::Stroke::new(2.0_f32, c.row_selected) } else { egui::Stroke::new(1.0_f32, c.text) };
-        p.rect_stroke(row, radius, stroke, egui::StrokeKind::Inside);
+    look: &Look,
+) -> AnyElement {
+    let p = &look.palette;
+    let width = view.width;
+    let row_h = ROW_H - 4.0;
+    // The selected row: the accent wash inside an accent hairline, ordinary text on it. High
+    // contrast: a highlight outline around ordinary text, and a text outline for hover.
+    let ink = p.text;
+    let mut back = div().absolute().left_0().top(px(2.0)).w(px(width)).h(px(row_h)).rounded(px(shape::NAV_ROW));
+    if p.high_contrast && selected {
+        back = back.border_2().border_color(p.accent);
+    } else if p.high_contrast && hovered {
+        back = back.border_1().border_color(p.text);
     } else if selected {
-        p.rect(row, radius, c.accent_bg, egui::Stroke::new(1.0_f32, c.accent_border), egui::StrokeKind::Inside);
+        back = back.bg(p.accent_bg).border_1().border_color(p.accent_border);
     } else if hovered {
-        p.rect_filled(row, radius, soft);
+        back = back.bg(p.row_hover);
     }
-    let icon = Rect::from_center_size(
-        egui::pos2(row.left() + 14.0 + ICON / 2.0, row.center().y),
-        egui::Vec2::splat(ICON),
-    );
+    let centre = ROW_H / 2.0;
+    let icon_box = div().absolute().left(px(14.0)).top(px(centre - ICON / 2.0)).w(px(ICON)).h(px(ICON));
     // The hint takes room at the right of the selected row.
-    let hint_w = match (selected, admin) {
+    let hint_w = match (selected, view.admin) {
         (false, _) => 0.0,
         (true, false) => 54.0,
         (true, true) => 150.0,
     };
-    let name_x = icon.right() + 14.0;
-    let name_w = row.right() - 14.0 - hint_w - name_x;
-    // The name sits a little above the middle, with what kind of thing it is beneath.
-    let name_at = egui::pos2(name_x, row.center().y - 8.0);
-    let sub_at = egui::pos2(name_x, row.center().y + 9.0);
-    match item {
+    let name_x = 14.0 + ICON + 14.0;
+    let name_w = (width - 14.0 - hint_w - name_x).max(1.0);
+    let (icon, title, kind) = match item {
         Item::App(index) => {
-            crate::icon::paint(p, icon, &apps[index], thumbs);
-            name(p, name_at, name_w, &apps[index].name, apps[index].alias().as_deref(), Some(query), ink);
-            let kind = kind_of(&apps[index]);
-            sub(p, sub_at, kind);
+            let Some(app) = apps.get(index) else { return div().into_any_element() };
+            (
+                crate::icon::element(app, image, ICON, look),
+                name(&app.name, app.alias().as_deref(), Some(view.query), ink, p.high_contrast),
+                kind_of(app),
+            )
         }
-        Item::Run => {
-            crate::icon::plate(p, icon);
-            p.text(
-                icon.center(),
-                egui::Align2::CENTER_CENTER,
-                glyph::OPEN_EXTERNAL,
-                icon_font(16.0),
-                c.accent_text,
-            );
-            name(p, name_at, name_w, &format!("Run \"{}\"", query.trim()), None, None, ink);
-            sub(p, sub_at, "Run this command");
-        }
-    }
+        Item::Run => (
+            crate::icon::glyph_plate(ICON, glyph::OPEN_EXTERNAL, p),
+            name(&format!("Run \"{}\"", view.query.trim()), None, None, ink, p.high_contrast),
+            "Run this command",
+        ),
+    };
+    // The name sits a little above the middle, with what kind of thing it is beneath.
+    let title = div()
+        .absolute()
+        .left(px(name_x))
+        .top(px(centre - 8.0 - 11.0))
+        .w(px(name_w))
+        .h(px(22.0))
+        .flex()
+        .items_center()
+        .text_size(px(NAME_SIZE))
+        .line_height(px(22.0))
+        .text_color(ink)
+        .child(div().w_full().truncate().child(title));
+    let sub = div()
+        .absolute()
+        .left(px(name_x))
+        .top(px(centre + 9.0 - 8.0))
+        .w(px(name_w))
+        .h(px(16.0))
+        .flex()
+        .items_center()
+        .text_size(px(11.5))
+        .line_height(px(16.0))
+        .text_color(p.muted)
+        .child(div().truncate().child(kind));
+    let mut el = div().size_full().relative().child(back).child(icon_box.child(icon)).child(title).child(sub);
     if selected {
-        hint(p, row, ink, admin);
+        el = el.child(hint(width, view.admin, ink, p.high_contrast));
     }
+    el.into_any_element()
 }
 
-/// A name at `at` (left, vertically centred), cut to `width`; letters the query matched stand
-/// out against the rest.
-fn name(
-    p: &Painter,
-    at: egui::Pos2,
-    width: f32,
-    text: &str,
-    alias: Option<&str>,
-    query: Option<&str>,
-    ink: Color32,
-) {
+/// A name; letters the query matched stand out against the rest.
+fn name(text: &str, alias: Option<&str>, query: Option<&str>, ink: Rgba, high_contrast: bool) -> StyledText {
     let marks = query.map(|q| crate::rank::matched_with_alias(text, alias, q)).unwrap_or_default();
     // High contrast has no faded text colour: the matched letters are not set apart there.
-    let any = marks.contains(&true) && !colors().high_contrast;
-    let format = |on: bool| TextFormat {
-        font_id: egui::FontId::proportional(NAME_SIZE),
-        color: if any && !on { ink.gamma_multiply(0.72) } else { ink },
-        ..Default::default()
-    };
-    let mut job = LayoutJob::default();
-    let mut run = String::new();
-    let mut run_on = false;
-    for (i, ch) in text.chars().enumerate() {
-        let on = marks.get(i).copied().unwrap_or(false);
-        if !run.is_empty() && on != run_on {
-            job.append(&run, 0.0, format(run_on));
-            run.clear();
-        }
-        run_on = on;
-        run.push(ch);
+    let any = marks.contains(&true) && !high_contrast;
+    let styled = StyledText::new(text.to_owned());
+    if !any {
+        return styled;
     }
-    job.append(&run, 0.0, format(run_on));
-    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.0));
-    let galley = p.ctx().fonts(|f| f.layout_job(job));
-    p.galley(egui::pos2(at.x, at.y - galley.size().y / 2.0), galley, ink);
+    let faded = Rgba { a: ink.a * 0.72, ..ink };
+    let mut highlights = Vec::new();
+    for (i, (at, ch)) in text.char_indices().enumerate() {
+        let on = marks.get(i).copied().unwrap_or(false);
+        let color = if on { ink } else { faded };
+        highlights.push((at..at + ch.len_utf8(), HighlightStyle { color: Some(color.into()), ..Default::default() }));
+    }
+    styled.with_highlights(highlights)
 }
 
 /// What kind of thing an app is, the line under its name.
@@ -224,21 +223,36 @@ fn run_name(query: &str) -> String {
     format!("Run \"{}\", run this command", query.trim())
 }
 
-/// The small line under a name, fainter than it.
-fn sub(p: &Painter, at: egui::Pos2, text: &str) {
-    p.text(at, egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(11.5), colors().muted);
-}
-
 /// "Enter", at the right end of the selected row: what the key will do. With Ctrl and Shift
 /// held it says what Enter does then.
-fn hint(p: &Painter, row: Rect, ink: Color32, admin: bool) {
-    p.text(
-        egui::pos2(row.right() - 16.0, row.center().y),
-        egui::Align2::RIGHT_CENTER,
-        if admin { "Run as administrator" } else { "Enter" },
-        egui::FontId::proportional(12.0),
-        if colors().high_contrast { ink } else { ink.gamma_multiply(0.85) },
-    );
+fn hint(width: f32, admin: bool, ink: Rgba, high_contrast: bool) -> gpui::Div {
+    div()
+        .absolute()
+        .left_0()
+        .top_0()
+        .w(px(width - 16.0))
+        .h(px(ROW_H))
+        .flex()
+        .items_center()
+        .justify_end()
+        .text_size(px(12.0))
+        .text_color(if high_contrast { ink } else { Rgba { a: ink.a * 0.85, ..ink } })
+        .whitespace_nowrap()
+        .child(if admin { "Run as administrator" } else { "Enter" })
+}
+
+/// How wide `text` is at `size` in the launcher's font.
+pub fn text_width(window: &Window, text: &str, size: f32) -> f32 {
+    let run = TextRun {
+        len: text.len(),
+        font: gpui::font(FONT),
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = window.text_system().shape_line(SharedString::from(text.to_owned()), px(size), &[run], None);
+    f32::from(line.width)
 }
 
 #[cfg(test)]

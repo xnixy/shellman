@@ -1,9 +1,9 @@
-//! The dock's right-click menu: shellman's glass popup menu (`shellman_ui::menu::popup`), a
+//! The dock's right-click menu: shellman's glass popup menu (`shellman_gpui::menu`), a
 //! window of its own since the dock window is only as tall as its icons. It opens upwards from
 //! the pointer; what is picked comes back to the dock's next frame as a [`Choice`].
 
 use shellman_core::recycle_bin::{self, BinState};
-use shellman_ui::menu::popup::{Anchor, Entry};
+use shellman_gpui::menu::{Anchor, Entry};
 use shellman_ui::theme::glyph;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;

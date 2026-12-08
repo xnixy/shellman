@@ -7,7 +7,7 @@
 
 use shellman_core::apps_index::{admin, pin, App};
 use shellman_core::settings::dock::{DockSettings, Pin};
-use shellman_ui::menu::popup::Entry;
+use shellman_gpui::menu::Entry;
 use shellman_ui::theme::glyph;
 use std::path::PathBuf;
 

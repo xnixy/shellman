@@ -9,11 +9,14 @@
 //! any monitor.
 //!
 //! Its own process, apart from the desktop's: the desktop process stays plain Win32 (it carries
-//! Windows' modern-app host and must not fall over), while this one loads egui, the GPU and the
+//! Windows' modern-app host and must not fall over), while this one loads GPUI, the GPU and the
 //! shell's thumbnail and drag-and-drop handlers, any of which can crash; the session restarts it.
 //!
 //! `--menu x y` opens the menu at a point as it starts (the desktop starts it so when none runs);
-//! `--arrange` starts in arrange mode (Edit desktop…), for tests.
+//! `--arrange` starts in arrange mode (Edit desktop…), for tests. `--gpui-preview` opens the
+//! shelf and the widgets on top of everything with sample folders, for looking at them while
+//! the real shelf runs: no single instance, no hooks, nothing the shell shares (add `--fan` to
+//! open the Downloads stack, `--arrange` for arrange mode, `--menu x y` for the menu).
 
 mod actions;
 mod app;
@@ -24,145 +27,129 @@ mod drag_image;
 mod draw;
 mod drop;
 mod folders;
+mod geom;
 mod geometry;
 mod log;
+mod look;
 mod menu;
 mod stacks;
 mod test_monitor;
 mod text;
+mod thumbs;
+mod ui;
 mod views;
 mod wallpaper;
 mod widgets;
 mod window;
 
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use shellman_ui::appearance::Appearance;
-use shellman_ui::glass::{GlassPanel, Style};
-use shellman_ui::theme;
-use std::sync::{Arc, Mutex};
-use windows::core::{BOOL, HSTRING};
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM};
+use folders::Folders;
+use gpui::AppContext;
+use shellman_core::settings::desktop::Stack;
+use windows::core::HSTRING;
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetWindowTextW, GetWindowThreadProcessId, ShowWindow, SW_SHOWNOACTIVATE,
-};
+use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 
-/// Whether the shelf draws in light mode: Windows' app mode, or `SHELLMAN_FORCE_LIGHT` /
-/// `SHELLMAN_FORCE_DARK` to look at one palette without changing Windows' setting.
-pub fn light(ctx: &egui::Context) -> bool {
-    if std::env::var_os("SHELLMAN_FORCE_LIGHT").is_some() {
-        return true;
-    }
-    if std::env::var_os("SHELLMAN_FORCE_DARK").is_some() {
-        return false;
-    }
-    ctx.theme() == egui::Theme::Light
-}
-
-/// Follow the light or dark mode in this frame.
-pub fn theme_for(ctx: &egui::Context) {
-    theme::set_light(light(ctx));
-}
-
-/// This process's window with the given title (egui makes extra windows without handing out
-/// their handles).
-pub fn own_window(title: &str) -> Option<isize> {
-    struct Search<'a> {
-        title: &'a str,
-        pid: u32,
-        found: Option<isize>,
-    }
-    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let search = &mut *(lparam.0 as *mut Search);
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == search.pid {
-            let mut buf = [0u16; 128];
-            let n = GetWindowTextW(hwnd, &mut buf).max(0) as usize;
-            if String::from_utf16_lossy(&buf[..n]) == search.title {
-                search.found = Some(hwnd.0 as isize);
-                return BOOL(0);
+/// Sample folders for `--gpui-preview`, under the temp folder: a few files in each stack, a
+/// picture among them for a thumbnail.
+fn sample_folders() -> Folders {
+    let root = std::env::temp_dir().join("shellman-shelf-preview");
+    let f = Folders::under(&root);
+    let write = |dir: &Option<std::path::PathBuf>, name: &str, bytes: &[u8]| {
+        if let Some(d) = dir {
+            let p = d.join(name);
+            if !p.exists() {
+                let _ = std::fs::write(p, bytes);
             }
         }
-        BOOL(1)
+    };
+    write(&f.desktop, "Notes.txt", b"Shelf preview notes\r\n");
+    write(&f.desktop, "Plan.md", b"# Plan\r\n");
+    write(&f.desktop, "Sunset.bmp", &sample_bmp());
+    write(&f.downloads, "Report 2026.pdf", b"%PDF-1.4\n%%EOF\n");
+    write(&f.downloads, "Photo.bmp", &sample_bmp());
+    write(&f.downloads, "setup.zip", b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
+    write(&f.downloads, "Song.txt", b"la la\r\n");
+    if let Some(d) = &f.downloads {
+        let _ = std::fs::create_dir_all(d.join("Project files"));
     }
-    let mut search = Search { title, pid: std::process::id(), found: None };
-    unsafe {
-        let _ = EnumWindows(Some(visit), LPARAM((&raw mut search) as isize));
-    }
-    search.found
+    write(&f.recent, "Notes.txt", b"");
+    f
 }
 
-fn main() -> eframe::Result {
+/// A small 24-bit picture with a warm gradient, as a BMP file.
+fn sample_bmp() -> Vec<u8> {
+    let (w, h) = (160u32, 120u32);
+    let row = (w * 3).div_ceil(4) * 4;
+    let size = 54 + row * h;
+    let mut b = Vec::with_capacity(size as usize);
+    b.extend_from_slice(b"BM");
+    b.extend_from_slice(&size.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&54u32.to_le_bytes());
+    b.extend_from_slice(&40u32.to_le_bytes());
+    b.extend_from_slice(&(w as i32).to_le_bytes());
+    b.extend_from_slice(&(h as i32).to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&24u16.to_le_bytes());
+    b.extend_from_slice(&[0u8; 24]);
+    for y in 0..h {
+        for x in 0..w {
+            let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+            // Bottom row first: deep blue below, orange above.
+            let r = (255.0 * (0.3 + 0.7 * fy)) as u8;
+            let g = (90.0 + 100.0 * fy * (1.0 - fx * 0.5)) as u8;
+            let bl = (160.0 * (1.0 - fy)) as u8;
+            b.extend_from_slice(&[bl, g, r]);
+        }
+        b.resize(b.len() + (row - w * 3) as usize, 0);
+    }
+    b
+}
+
+fn main() {
     shellman_core::timing::init("shelf");
     let args: Vec<String> = std::env::args().collect();
+    let has = |flag: &str| args.iter().any(|a| a == flag);
     let menu_at = shellman_core::desktop_menu::parse_args(&args);
-    let arrange = args.iter().any(|a| a == "--arrange");
+    let arrange = has("--arrange");
+    let preview = has("--gpui-preview");
+    if preview {
+        log::for_preview();
+    }
     // One shelf per session (per `SHELLMAN_INSTANCE` for a test copy). A second start with
-    // `--menu` hands the request to the running one.
-    let name = match std::env::var("SHELLMAN_INSTANCE").ok().filter(|i| !i.is_empty()) {
-        Some(i) => format!("Local\\shellman-shelf-{i}"),
-        None => "Local\\shellman-shelf".into(),
-    };
-    let _single = unsafe { CreateMutexW(None, false, &HSTRING::from(name)) };
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        if let Some((x, y)) = menu_at {
-            if unsafe { FindWindowW(None, &HSTRING::from(shellman_core::desktop_menu::shelf_title())) }.is_ok() {
-                shellman_core::desktop_menu::request(x, y);
+    // `--menu` hands the request to the running one. A preview claims nothing.
+    let _single = if preview {
+        None
+    } else {
+        let name = match std::env::var("SHELLMAN_INSTANCE").ok().filter(|i| !i.is_empty()) {
+            Some(i) => format!("Local\\shellman-shelf-{i}"),
+            None => "Local\\shellman-shelf".into(),
+        };
+        let single = unsafe { CreateMutexW(None, false, &HSTRING::from(name)) };
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            if let Some((x, y)) = menu_at {
+                if unsafe { FindWindowW(None, &HSTRING::from(shellman_core::desktop_menu::shelf_title())) }.is_ok() {
+                    shellman_core::desktop_menu::request(x, y);
+                }
             }
+            return;
         }
-        return Ok(());
-    }
-    let mut viewport = egui::ViewportBuilder::default();
-    // A test copy kept to one monitor makes its first window there too (hidden until placed;
-    // the 1.5 only needs to land it on that monitor, the placing then puts it exactly).
-    if let Some((x, y)) = test_monitor::point() {
-        viewport = viewport.with_position([x as f32 / 1.5, y as f32 / 1.5]);
-    }
-    let options = eframe::NativeOptions {
-        viewport: viewport
-            .with_title(shellman_core::desktop_menu::shelf_title())
-            .with_inner_size([geometry::window_width(), 600.0])
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_resizable(false)
-            .with_taskbar(false)
-            // Shown by the shelf once it is placed, without activation.
-            .with_visible(false),
-        ..Default::default()
+        Some(single)
     };
-    eframe::run_native(
-        "shellman-shelf",
-        options,
-        Box::new(move |cc| {
-            theme::install_fonts(&cc.egui_ctx);
-            theme::set_light(light(&cc.egui_ctx));
-            theme::apply(&cc.egui_ctx);
-            let look = Appearance::load_or(Appearance::default());
-            look.apply(&cc.egui_ctx);
-            let hwnd = match cc.window_handle().map(|h| h.as_raw()) {
-                Ok(RawWindowHandle::Win32(w)) => w.hwnd.get(),
-                _ => return Err("the shelf has no window".into()),
-            };
-            window::prepare(hwnd, &cc.egui_ctx);
-            let panel = GlassPanel::attach(hwnd, Style::from_theme(geometry::RADIUS));
-            // Nothing shows or takes clicks until the first frame has laid the shelf out.
-            panel.set_islands_only(&[], 1.0, None);
-            let shared = Arc::new(Mutex::new(drop::Shared::default()));
-            unsafe {
-                let _ = windows::Win32::System::Ole::OleInitialize(None);
-            }
-            let target = drop::Target { shared: shared.clone(), ctx: cc.egui_ctx.clone() };
-            if let Err(e) = shellman_core::transfer::target::register(hwnd, Box::new(target)) {
-                log::line(format!("no drop target: {e}"));
-            }
-            unsafe {
-                let _ = ShowWindow(HWND(hwnd as *mut _), SW_SHOWNOACTIVATE);
-            }
-            if let Some(at) = menu_at {
-                window::ask_menu(at);
-            }
-            Ok(Box::new(app::Shelf::new(&cc.egui_ctx, hwnd, panel, look, shared, arrange)))
-        }),
-    )
+    let folders = if preview { sample_folders() } else { Folders::resolve() };
+    let fan = (preview && has("--fan")).then_some(Stack::Downloads);
+    gpui::Application::new().with_assets(widgets::icons::Assets).run(move |cx| {
+        shellman_gpui::surface::init_later(cx);
+        look::current();
+        if let Some(at) = menu_at {
+            window::ask_menu(at);
+        }
+        let shelf = cx.new(|cx| {
+            let mut shelf = app::Shelf::new(cx, preview, arrange, folders);
+            shelf.fan_at_start = fan;
+            shelf
+        });
+        shelf.update(cx, |s, cx| s.start(cx));
+    });
 }

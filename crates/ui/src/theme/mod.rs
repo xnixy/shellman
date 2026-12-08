@@ -1,20 +1,16 @@
-//! Colors, spacing, and small widgets, ported from Blurman.
+//! Colors and the theme's state, ported from Blurman.
 //!
 //! Instead of a fixed rose, everything is derived from one accent color the user picks: the
 //! Windows accent, a preset, or a custom color. Neutrals carry a faint tint of the accent, the
 //! way Blurman's plum shell carries its rose. Dark and light follow the Windows app mode.
 
+mod color;
 pub mod env;
+pub mod glyph;
 pub mod shape;
 pub mod window_style;
-mod icons;
-mod style;
 
-pub use icons::{glyph, icon, icon_font, install_fonts, light_font, semibold_font};
-pub(crate) use icons::mark_text_font_installed;
-pub use style::{apply, checkbox, contrast_outline, danger_button, dialog, focus_ring, group_heading, muted, primary_button, secondary_button, setting_row, speak, speak_selected, trailing};
-
-pub use egui::Color32;
+pub use color::{gamma_from_linear, linear_from_gamma, Color32};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -585,9 +581,30 @@ impl Colors {
     }
 }
 
+/// The window tint's opacity over the blurred backdrop for the user's glass amount (Settings →
+/// Appearance → Glass clarity): nearly solid at 0, the style's usual tint at the default amount, and
+/// clearer past it.
+pub fn glass_alpha(style: window_style::WindowStyle, light: bool, glass: f32) -> u8 {
+    const SOLID: f32 = 250.0;
+    let (usual, clear) = match (style, light) {
+        (window_style::WindowStyle::Frosted, false) => (195.0, 135.0),
+        (window_style::WindowStyle::Frosted, true) => (205.0, 192.0),
+        (window_style::WindowStyle::Subtle, false) => (228.0, 190.0),
+        (window_style::WindowStyle::Subtle, true) => (235.0, 200.0),
+        (window_style::WindowStyle::NoTransparency, _) => return 255,
+    };
+    let g = glass.clamp(0.0, 1.0);
+    let d = DEFAULT_GLASS;
+    let a = if g <= d {
+        SOLID + (usual - SOLID) * (g / d)
+    } else {
+        usual + (clear - usual) * ((g - d) / (1.0 - d))
+    };
+    a.round().clamp(0.0, 255.0) as u8
+}
+
 /// The one tint over a glass window's acrylic (`Colors::shell`), for a mode, accent and glass
-/// amount. The floating glass (`glass::Style`) lays the same tint over its backdrop, so the two
-/// materials hide the same amount at every glass setting.
+/// amount.
 pub fn shell(light: bool, accent: Color32, glass: f32) -> Color32 {
     let page = if light { LIGHT_PAGE } else { DARK_PAGE };
     let clear_alpha = if window_style::window_style().is_subtle() { 165.0 } else { 110.0 };
@@ -644,15 +661,9 @@ pub fn glass() -> f32 {
     f32::from_bits(GLASS.load(Ordering::Relaxed))
 }
 
-/// Sets the glass amount without requiring an egui context.
+/// Set how much of the acrylic shows through the window, from 0 (solid) to 1 (nearly clear).
 pub fn set_glass_amount(amount: f32) {
     GLASS.store(amount.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
-}
-
-/// Set how much of the acrylic shows through the window, from 0 (solid) to 1 (nearly clear).
-pub fn set_glass(ctx: &egui::Context, amount: f32) {
-    set_glass_amount(amount);
-    ctx.request_repaint();
 }
 
 fn accent() -> Color32 {
@@ -676,19 +687,10 @@ pub fn set_light(light: bool) -> bool {
     LIGHT.swap(light, Ordering::Relaxed) != light
 }
 
-/// Switches the accent color without an egui context. Returns true when it changed.
+/// Switches the accent color. Returns true when it changed.
 pub fn set_accent_color(c: Color32) -> bool {
     let v = (c.r() as u32) << 16 | (c.g() as u32) << 8 | c.b() as u32;
     ACCENT.swap(v, Ordering::Relaxed) != v
-}
-
-/// Switch the accent and restyle egui. True when it changed.
-pub fn set_accent(ctx: &egui::Context, c: Color32) -> bool {
-    let changed = set_accent_color(c);
-    if changed {
-        style::apply(ctx);
-    }
-    changed
 }
 
 #[cfg(test)]
@@ -802,4 +804,43 @@ mod tests {
         assert_eq!(c.bg, Color32::from_rgb(0xef, 0xf1, 0xf5));
         assert_eq!(c.accent, Color32::from_rgb(0x1e, 0x66, 0xf5));
     }
+}
+
+#[cfg(test)]
+mod pinned {
+    use super::*;
+
+    fn fnv(text: &str) -> u64 {
+        text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+    }
+
+    /// Every palette colour for both modes and a spread of accents, the custom palette, and the
+    /// floating glass style, as bytes. Pinned so a change to the colour maths (or the colour
+    /// type) that moves any byte is noticed.
+    #[test]
+    fn palette_bytes_are_pinned() {
+        let fmt = |c: Color32| format!("[{},{},{},{}]", c.r(), c.g(), c.b(), c.a());
+        let mut out = String::new();
+        for light in [false, true] {
+            for acc in [PRESETS[0].1, PRESETS[9].1, [255, 220, 80], [0, 0, 0], [255, 255, 255]] {
+                let c = Colors::new(light, rgb(acc));
+                let all = [c.accent, c.accent_fill, c.on_accent, c.accent_text, c.bg, c.popup, c.text, c.subtext, c.muted, c.warn, c.warn_bg, c.success, c.success_bg, c.row_hover, c.row_selected, c.hairline, c.border_strong, c.well, c.track, c.surface0, c.surface1, c.accent_bg, c.accent_border, c.danger, c.danger_bg, c.danger_text, c.card, c.shadow, c.modal_scrim, c.sidebar_glass, c.sidebar_solid, c.page_glass, c.shell, c.sheet, c.control, c.control_hover, c.control_active, c.bar, c.bar_edge, c.hover_soft, c.press_soft, c.separator, c.field, c.rim, c.primary, c.on_primary];
+                out += &format!("colors {light} {acc:?} -> {}
+", all.iter().map(|c| fmt(*c)).collect::<String>());
+            }
+        }
+        let c = Colors::from_custom(CustomThemeColors::light_preset());
+        out += &format!("custom light -> {} {} {} {}
+", fmt(c.card), fmt(c.surface0), fmt(c.row_selected), fmt(c.accent_bg));
+        out += &format!("style -> {:?}
+", crate::glass::Style::from_theme(12.0));
+        // Spot checks that make a failure readable.
+        assert!(out.starts_with("colors false [196, 54, 78] -> [196,54,78,255][223,144,158,255][5,5,7,255][220,134,149,255]"), "{out}");
+        assert!(out.contains("custom light -> [232,232,232,205] [221,221,223,210] [6,37,101,36] [6,37,101,36]"), "{out}");
+        assert!(out.ends_with("tint: #08_08_0B_CE, rim: #2E_2E_2E_2E, shadow: Shadow { offset_y: 8.0, blur: 32.0, color: #00_00_00_5A }, solid: #09_09_0C_FF }
+"), "{out}");
+        assert_eq!(fnv(&out), PINNED, "{out}");
+    }
+
+    const PINNED: u64 = 0xd5cd_f507_53a2_5b43;
 }

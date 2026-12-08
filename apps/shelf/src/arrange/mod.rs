@@ -10,16 +10,15 @@
 //! written to `desktop.json` (`arrange`, and `shelf.edge` when the shelf changed sides) on Done;
 //! Cancel or Esc puts back what was there.
 //!
-//! The state lives on the window thread (thread-local), because the shelves (immediate
-//! viewports, drawn in the shelf's frame) and the widgets (deferred viewports, drawn on their own)
-//! both read it. Every borrow is short and never held across a call back into either.
+//! The state lives on the window thread (thread-local), because the shelves, the widgets and the
+//! bar (each a window of its own, drawn on its own) all read it. Every borrow is short and never
+//! held across a call back into any of them.
 
-mod access;
 pub mod bar;
 pub mod place;
 
 use crate::displays;
-use egui::{Pos2, Rect};
+use crate::geom::{vec2, Pos2, Rect, Vec2};
 use shellman_core::monitors::Monitor;
 use shellman_core::settings::desktop::{Arrangement, DesktopSettings, Edge, Pin, ShelfOn};
 use std::cell::RefCell;
@@ -137,27 +136,21 @@ pub fn targets(item: Item, shelf: Option<Rect>, today: Option<Rect>, playing: Op
     shelf.into_iter().chain(other).collect()
 }
 
-/// The arrow keys pressed this frame (with or without Shift), as a direction, taken from the
-/// input so egui does not also move the focus.
-pub fn arrows(i: &mut egui::InputState) -> egui::Vec2 {
-    let mut d = egui::Vec2::ZERO;
-    for (key, v) in [
-        (egui::Key::ArrowLeft, egui::vec2(-1.0, 0.0)),
-        (egui::Key::ArrowRight, egui::vec2(1.0, 0.0)),
-        (egui::Key::ArrowUp, egui::vec2(0.0, -1.0)),
-        (egui::Key::ArrowDown, egui::vec2(0.0, 1.0)),
-    ] {
-        while i.consume_key(egui::Modifiers::NONE, key) || i.consume_key(egui::Modifiers::SHIFT, key) {
-            d += v;
-        }
+/// The direction an arrow key (GPUI's name for it) moves a piece; None for other keys.
+pub fn arrow(key: &str) -> Option<Vec2> {
+    match key {
+        "left" => Some(vec2(-1.0, 0.0)),
+        "right" => Some(vec2(1.0, 0.0)),
+        "up" => Some(vec2(0.0, -1.0)),
+        "down" => Some(vec2(0.0, 1.0)),
+        _ => None,
     }
-    d
 }
 
 /// Move piece `p` one keyboard step in direction `d` (`fine`: 1 pt, else 10 pt); Left and
 /// Right put the shelf on that edge.
-pub fn step(p: &Piece, d: egui::Vec2, fine: bool) {
-    if d == egui::Vec2::ZERO {
+pub fn step(p: &Piece, d: Vec2, fine: bool) {
+    if d == Vec2::ZERO {
         return;
     }
     if p.item == Item::Shelf && d.x != 0.0 {
@@ -276,7 +269,7 @@ pub fn dragged(key: &str, item: Item) -> Option<Rect> {
         let d = s.drag.as_ref().filter(|d| d.key == key && d.item == item)?;
         let (x, y) = cursor();
         let s_ = if d.scale > 0.0 { d.scale } else { 1.0 };
-        let moved = d.from.translate(egui::vec2((x - d.cursor.0) as f32 / s_, (y - d.cursor.1) as f32 / s_));
+        let moved = d.from.translate(vec2((x - d.cursor.0) as f32 / s_, (y - d.cursor.1) as f32 / s_));
         if !down {
             s.drag = None;
         }
@@ -303,10 +296,10 @@ pub fn shelf_on(settings: &DesktopSettings, m: &Monitor, edge: Edge, pin: Option
 
 /// Move the piece by `delta` points (the keyboard): kept inside, no snapping, except that Now
 /// playing put right under Today is tied to it again.
-pub fn nudge(p: &Piece, delta: egui::Vec2) {
+pub fn nudge(p: &Piece, delta: Vec2) {
     match p.item {
         Item::Shelf => {
-            let top = place::clamp(p.rect.translate(egui::vec2(0.0, delta.y)), p.work).top();
+            let top = place::clamp(p.rect.translate(vec2(0.0, delta.y)), p.work).top();
             let pin = place::pin_for(top, p.work.top(), p.work.bottom(), p.rect.height());
             edit(&p.key, |a| a.shelf = Some(pin));
         }
@@ -327,17 +320,20 @@ pub fn store_widget(key: &str, item: Item, r: Rect, work: Rect) {
     });
 }
 
-/// The piece's ring while arranging: an accent line inside its island, heavier when selected.
-pub fn ring(painter: &egui::Painter, r: Rect, radius: f32, selected: bool) {
-    let c = shellman_ui::theme::colors();
-    let w: f32 = if selected { 3.0 } else { 2.0 };
-    painter.rect_stroke(r, radius, egui::Stroke::new(w, c.accent_fill), egui::StrokeKind::Inside);
+/// The width of a piece's ring while arranging (an accent line inside its island): heavier when
+/// selected.
+pub fn ring_width(selected: bool) -> f32 {
+    if selected {
+        3.0
+    } else {
+        2.0
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{pos2, vec2};
+    use crate::geom::pos2;
 
     #[test]
     fn a_session_edits_a_copy_and_cancel_puts_it_back() {
@@ -418,6 +414,9 @@ mod tests {
         assert_eq!(edge(&s), Edge::Right);
         assert_eq!(place::start(arrangement(&s, "K").shelf.unwrap(), work.top(), work.bottom(), 400.0), 410.0);
         let _ = end();
+        assert_eq!(arrow("left"), Some(vec2(-1.0, 0.0)));
+        assert_eq!(arrow("down"), Some(vec2(0.0, 1.0)));
+        assert_eq!(arrow("a"), None);
     }
 
     #[test]

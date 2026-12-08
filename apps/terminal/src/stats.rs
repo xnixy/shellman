@@ -27,8 +27,8 @@ impl Stats {
         self.file.is_some()
     }
 
-    /// One frame: the previous frame's CPU time (eframe's), this one's snapshot and prepare
-    /// time, and the rows it sent.
+    /// One frame: the previous frame's CPU time (when the caller knows it), this one's snapshot
+    /// and prepare time, and the rows it sent.
     pub fn frame(&mut self, cpu: Option<f32>, prepare: Duration, rows: usize) {
         let Some(file) = self.file.as_mut() else { return };
         let now = Instant::now();

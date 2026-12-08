@@ -5,7 +5,7 @@ use super::{TABS_GAP, TABS_H, TerminalView};
 use gpui::{
     transparent_black, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, WindowControlArea,
-    deferred, div, px, rgb,
+    deferred, div, px,
 };
 use shellman_gpui::Palette;
 
@@ -14,7 +14,6 @@ const TERMINAL_GLYPH: &str = "\u{E756}";
 const ADD_GLYPH: &str = "\u{E710}";
 const CHEVRON_DOWN_GLYPH: &str = "\u{E70D}";
 const CLOSE_GLYPH: &str = "\u{E8BB}";
-const CAPTION_W: f32 = 36.0;
 const MENU_W: f32 = 264.0;
 
 #[derive(Default)]
@@ -73,7 +72,7 @@ pub(super) fn render_strip(
             .min_w(px(110.))
             .max_w(px(210.))
             .px(px(10.))
-            .rounded(px(9.))
+            .rounded(px(8.))
             .bg(bg)
             .border_1()
             .border_color(border)
@@ -223,75 +222,14 @@ pub(super) fn render_strip(
         .flex_1()
         .min_w(px(32.))
         .h_full()
-        .window_control_area(WindowControlArea::Drag)
-        .on_mouse_down(MouseButton::Left, |ev, window, cx| {
-            cx.stop_propagation();
-            if let Some(hwnd) = shellman_gpui::window::win32_hwnd(window) {
-                if ev.click_count == 2 {
-                    shellman_gpui::window::toggle_maximize(hwnd);
-                } else {
-                    shellman_gpui::window::begin_window_drag(hwnd);
-                }
-            }
-        });
+        .window_control_area(WindowControlArea::Drag);
 
-    let max_glyph = if is_maximized { "\u{E923}" } else { "\u{E922}" };
-    let controls = div()
-        .h_full()
-        .flex()
-        .items_center()
-        .flex_shrink_0()
-        .child(
-            div()
-                .id("term-win-min")
-                .w(px(CAPTION_W))
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .font_family("Segoe MDL2 Assets")
-                .text_size(px(10.))
-                .text_color(p.subtext)
-                .window_control_area(WindowControlArea::Min)
-                .hover(|s| s.bg(p.row_hover).text_color(p.text))
-                .child("\u{E921}"),
-        )
-        .child(
-            div()
-                .id("term-win-max")
-                .w(px(CAPTION_W))
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .font_family("Segoe MDL2 Assets")
-                .text_size(px(10.))
-                .text_color(p.subtext)
-                .window_control_area(WindowControlArea::Max)
-                .hover(|s| s.bg(p.row_hover).text_color(p.text))
-                .child(max_glyph),
-        )
-        .child(
-            div()
-                .id("term-win-close")
-                .w(px(CAPTION_W))
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .font_family("Segoe MDL2 Assets")
-                .text_size(px(10.))
-                .text_color(p.subtext)
-                .window_control_area(WindowControlArea::Close)
-                .hover(|s| s.bg(rgb(0xc42b1c)).text_color(rgb(0xffffff)))
-                .child(CLOSE_GLYPH),
-        );
+    let controls = shellman_gpui::titlebar::caption_buttons(true, is_maximized, true, p);
 
     div()
         .h(px(TABS_H))
         .w_full()
         .pl(px(TABS_GAP))
-        .bg(p.mantle)
         .border_b_1()
         .border_color(p.border)
         .flex()

@@ -1,14 +1,14 @@
 //! The desktop's right-click menu, shown at the point the desktop process reports, on whichever
 //! monitor was clicked.
 //!
-//! It is shellman's glass popup menu (`shellman_ui::menu::popup`), the one the dock's right-click
+//! It is shellman's glass popup menu (`shellman_gpui::menu`), the one the dock's right-click
 //! menu uses: one small window per process, made once and then only placed, shown and put away
 //! (a first version on a monitor-sized window, its glass made per click, crashed the compositor
 //! on 12 Nov). The entries are plain data (`entries`); the pick comes back as an [`Action`].
 //! "Edit desktop…" starts arrange mode (`crate::arrange`): the shelf and the widgets can be
 //! dragged about. "Desktop settings" opens Settings on the Desktop page.
 
-use shellman_ui::menu::popup;
+use shellman_gpui::menu;
 use shellman_ui::theme::glyph;
 
 /// What the menu can do.
@@ -80,15 +80,13 @@ fn icon(action: Action) -> char {
 
 /// The entries as the glass popup menu takes them. No shortcut hints: none of these has a
 /// shortcut on the desktop yet (the mockup's "Ctrl V" and "Ctrl Alt T" do not exist).
-pub fn popup_entries(entries: &[Entry]) -> Vec<popup::Entry<Action>> {
+pub fn menu_entries(entries: &[Entry]) -> Vec<menu::Entry<Action>> {
     entries
         .iter()
         .map(|e| match e {
-            Entry::Item { label, action, enabled } => {
-                popup::Entry::item(*action, *label).icon(icon(*action)).enabled(*enabled)
-            }
-            Entry::Sub { label, entries } => popup::Entry::submenu(*label, popup_entries(entries)).icon(glyph::ADD),
-            Entry::Separator => popup::Entry::separator(),
+            Entry::Item { label, action, enabled } => menu::Entry::item(*action, *label).icon(icon(*action)).enabled(*enabled),
+            Entry::Sub { label, entries } => menu::Entry::submenu(*label, menu_entries(entries)).icon(glyph::ADD),
+            Entry::Separator => menu::Entry::separator(),
         })
         .collect()
 }
@@ -131,17 +129,17 @@ mod tests {
     }
 
     #[test]
-    fn the_popup_keeps_the_entries_order_and_state() {
-        let p = popup_entries(&entries(false));
+    fn the_menu_keeps_the_entries_order_and_state() {
+        let p = menu_entries(&entries(false));
         assert_eq!(p.len(), 10);
-        let popup::Entry::Submenu { entries: sub, .. } = &p[0] else { panic!("New opens a submenu") };
-        assert_eq!(sub.len(), 3);
-        let popup::Entry::Item(paste) = &p[1] else { panic!("Paste is an item") };
-        assert_eq!((paste.id, paste.enabled, paste.hint.as_str()), (Action::Paste, false, ""));
-        assert!(matches!(p[2], popup::Entry::Separator));
-        let popup::Entry::Item(edit) = &p[6] else { panic!("an item") };
+        let menu::Entry::Submenu { entries: sub, icon, .. } = &p[0] else { panic!("New opens a submenu") };
+        assert_eq!((sub.len(), *icon), (3, Some(glyph::ADD)));
+        let menu::Entry::Item(paste) = &p[1] else { panic!("Paste is an item") };
+        assert_eq!((paste.id, paste.enabled, paste.hint.as_deref(), paste.icon), (Action::Paste, false, None, Some(glyph::PASTE)));
+        assert!(matches!(p[2], menu::Entry::Separator));
+        let menu::Entry::Item(edit) = &p[6] else { panic!("an item") };
         assert_eq!(edit.id, Action::EditDesktop);
-        let popup::Entry::Item(last) = &p[9] else { panic!("an item") };
+        let menu::Entry::Item(last) = &p[9] else { panic!("an item") };
         assert_eq!(last.id, Action::DisplaySettings);
     }
 }

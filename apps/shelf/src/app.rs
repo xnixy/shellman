@@ -1,123 +1,262 @@
-//! The shelf process's windows and their frames: the primary monitor's shelf in the first
-//! window and, with "All displays", one per other monitor (`views`), all showing the same
-//! stacks. One fan is open at a time, on the shelf it was opened from.
+//! The shelf process's state and what it does: the primary monitor's shelf in the first window
+//! and, with "All displays", one window per other monitor (`views`), all showing the same stacks.
+//! One fan is open at a time, on the shelf it was opened from.
 //!
-//! Frames run only when something happened: the pointer over the shelf, a folder that changed, a
-//! thumbnail that arrived, the settings, the desktop asking for its menu. At rest nothing asks
-//! for a frame, so the process sleeps. Nothing animates at rest; a fan opening or closing asks
-//! for frames for its 160 ms and stops.
+//! Nothing polls: the folder watch, the thumbnail workers, the settings folder, the drop target,
+//! the desktop's request for its menu and the window procedure's news (monitors, a fullscreen
+//! app, sleep) all wake [`Shelf::on_wake`] through one `Waker`, which takes in what changed and
+//! has the windows drawn again. At rest nothing asks for a frame, so the process sleeps; a fan
+//! opening or closing asks for frames for its 160 ms and stops.
 
-use crate::arrange::{self, bar::{self, Bar}, place as arrange_place, Item};
-use crate::draw::{self, Event, FanView, Scene, StackView};
-use crate::drop;
+use crate::arrange::{self, bar::{self, BarView}, place as arrange_place, Item};
+use crate::displays::{self, Placement};
+use crate::draw::Event;
 use crate::folders::Folders;
-use crate::geometry;
+use crate::geom::Rect;
 use crate::menu::{self, Action};
-use crate::stacks::{self, Stacks};
-use crate::views::{self, View};
+use crate::stacks::Stacks;
+use crate::thumbs::Thumbs;
+use crate::views::ShelfView;
 use crate::widgets::Widgets;
-use crate::{actions, displays, log, wallpaper, window};
-use shellman_core::outside;
+use crate::{actions, drop, geometry, log, wallpaper, window};
+use gpui::{AppContext, Context, Entity, WindowHandle};
 use shellman_core::monitors::Monitor;
-use shellman_core::settings::desktop::{DesktopSettings, Edge, ShelfOn, Stack};
-use shellman_core::thumbs::Thumbs;
+use shellman_core::outside;
+use shellman_core::settings::desktop::{DesktopSettings, Edge, Pin, ShelfOn, Stack};
 use shellman_core::transfer::{self, COPY, LINK, MOVE};
 use shellman_core::watch::Watcher;
 use shellman_core::winlist::WindowWatcher;
+use shellman_gpui::menu::{self as glass_menu, Anchor, Menu};
+use shellman_gpui::surface::{self, Backdrop, Layer, SurfaceOptions};
+use shellman_gpui::wake::{self, Waker};
 use shellman_ui::appearance::Appearance;
-use shellman_ui::glass::{self, GlassPanel, Island, Style};
-use shellman_ui::menu::popup::{self, Anchor, PopupMenu};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
-/// How long a fan takes to open or close.
-const FAN_TIME: f32 = 0.16;
+/// How long a fan takes to open or close, in seconds.
+pub const FAN_TIME: f32 = 0.16;
+
+/// One shelf window, as the shelf keeps track of it.
+pub struct Win {
+    /// The monitor it is for, by Windows' name; None for the first window, which follows the
+    /// primary monitor.
+    pub device: Option<String>,
+    pub title: String,
+    pub hwnd: isize,
+    pub handle: WindowHandle<ShelfView>,
+    /// What its frames and its drop target share.
+    pub drop: Arc<Mutex<drop::Shared>>,
+    /// The monitor it shows a shelf on now; None shows none.
+    pub monitor: Option<Monitor>,
+    /// Where the window was put for that monitor, and for which edge, stacks and shelf place.
+    pub placed: Option<Placement>,
+    pub placed_for: Option<(Edge, usize, Option<Pin>)>,
+    /// Shown after its first placing.
+    shown: bool,
+}
 
 pub struct Shelf {
-    /// The window whose frame runs now (the first window's outside them).
-    hwnd: isize,
-    /// That window's viewport.
-    current: egui::ViewportId,
+    /// Opened with `--gpui-preview`: on top, with sample folders, touching nothing of the shell's.
+    pub preview: bool,
+    pub waker: Waker,
     /// Every shelf window, the first window first.
-    views: Vec<View>,
+    pub wins: Vec<Win>,
+    /// The windows asked for and not made yet, by monitor (None: the first).
+    opening: Vec<Option<String>>,
     /// The monitors have been looked at.
     laid_out: bool,
     look: Appearance,
     /// The settings folder: the look and `desktop.json`.
     config_watch: Watcher,
-    settings: DesktopSettings,
-    folders: Folders,
-    stacks: Stacks,
-    thumbs: Thumbs,
+    pub settings: DesktopSettings,
+    pub folders: Folders,
+    pub stacks: Stacks,
+    pub thumbs: Thumbs,
     /// The stack whose fan is open.
-    open: Option<Stack>,
+    pub open: Option<Stack>,
     /// The stack whose fan is drawn: the open one, or the one still closing.
-    drawn: Option<Stack>,
-    /// The window (viewport and handle) the fan is open or closing on.
-    fan_on: Option<(egui::ViewportId, isize)>,
+    pub drawn: Option<Stack>,
+    /// The window the fan is open or closing on.
+    pub fan_on: Option<isize>,
     /// The window in front before a fan took the focus, to give it back.
     before: Option<isize>,
     /// The fan had the focus at some point (so losing it means closing).
-    fan_focused: bool,
-    /// A drag out of the fan is on.
-    dragging: bool,
-    /// The window the drag started from.
-    drag_on: Option<egui::ViewportId>,
-    /// The desktop's right-click menu.
-    menu: PopupMenu<Action>,
-    /// Today and Now playing, top right.
-    widgets: Widgets,
-    /// Arrange mode's bar (Reset, Cancel, Done).
-    bar: Bar,
+    pub fan_focused: bool,
+    /// A drag out of the fan is on (cleared by the drag's end, on its own thread).
+    pub dragging: Arc<AtomicBool>,
+    /// The desktop's right-click menu while it is open.
+    menu: Option<Menu<Action>>,
+    /// Today and Now playing.
+    pub widgets: Entity<Widgets>,
+    /// Arrange mode's bar (Reset, Cancel, Done), made the first time arrange mode starts.
+    bar: Option<WindowHandle<BarView>>,
     /// Where the desktop last asked for its menu (arrange mode's bar goes on that monitor).
     menu_at: Option<(i32, i32)>,
     /// Start in arrange mode once the windows are laid out (`--arrange`).
     arrange_at_start: bool,
-    _windows: WindowWatcher,
+    /// A stack to open at the start (the preview's `fan`).
+    pub fan_at_start: Option<Stack>,
+    _windows: Option<WindowWatcher>,
+}
+
+/// The settings: `desktop.json`, or for a preview the defaults (the shelf and both widgets on
+/// the primary monitor, whatever the owner has set).
+fn settings_for(preview: bool) -> DesktopSettings {
+    if preview {
+        DesktopSettings::default()
+    } else {
+        DesktopSettings::load()
+    }
+}
+
+/// The waker as a cloneable plain callback (`Waker::as_fn`'s type cannot be cloned).
+pub fn wake_fn(waker: &Waker) -> impl Fn() + Send + Sync + Clone + 'static {
+    let w = waker.clone();
+    move || w.wake()
 }
 
 impl Shelf {
-    pub fn new(ctx: &egui::Context, hwnd: isize, panel: GlassPanel, look: Appearance, drop: Arc<Mutex<drop::Shared>>, arrange_at_start: bool) -> Self {
-        let config_watch = Watcher::quick(ctx.clone());
+    pub fn new(cx: &mut Context<Self>, preview: bool, arrange_at_start: bool, folders: Folders) -> Self {
+        let waker = wake::waker(cx, |shelf: &mut Shelf, cx| shelf.on_wake(cx));
+        let config_watch = Watcher::notify_quick(wake_fn(&waker));
         config_watch.set_dirs(shellman_core::config::config_dir().into_iter().collect());
-        let windows = WindowWatcher::start(window::request_check);
-        windows.on_front_moved(window::request_check);
-        let folders = Folders::resolve();
+        // The window watcher hooks the whole session's window events: not for a preview.
+        let windows = (!preview).then(|| {
+            let windows = WindowWatcher::start(window::request_check);
+            windows.on_front_moved(window::request_check);
+            windows
+        });
         log::line(format!("started; folders {folders:?}"));
-        let settings = DesktopSettings::load();
-        let mut widgets = Widgets::new();
-        widgets.apply(&settings, ctx);
+        let settings = settings_for(preview);
+        let shelf_waker = waker.clone();
+        let widgets = cx.new(|cx| Widgets::new(cx, preview, shelf_waker));
+        widgets.update(cx, |w, cx| {
+            w.apply(&settings, cx);
+        });
+        let look = crate::look::current();
         Self {
-            hwnd,
-            current: egui::ViewportId::ROOT,
-            views: vec![View::first(hwnd, panel, drop)],
+            preview,
+            stacks: Stacks::new(wake_fn(&waker)),
+            thumbs: Thumbs::new(wake_fn(&waker)),
+            waker,
+            wins: Vec::new(),
+            opening: Vec::new(),
             laid_out: false,
             look,
             config_watch,
             settings,
             folders,
-            stacks: Stacks::new(ctx),
-            thumbs: Thumbs::new(ctx.clone()),
             open: None,
             drawn: None,
             fan_on: None,
             before: None,
             fan_focused: false,
-            dragging: false,
-            drag_on: None,
-            menu: PopupMenu::new(),
+            dragging: Arc::new(AtomicBool::new(false)),
+            menu: None,
             widgets,
-            bar: Bar::new(),
+            bar: None,
             menu_at: None,
             arrange_at_start,
+            fan_at_start: None,
             _windows: windows,
         }
     }
 
+    /// Opens the first window (which the desktop finds by its title) and lays everything out.
+    pub fn start(&mut self, cx: &mut Context<Self>) {
+        let mut title = shellman_core::desktop_menu::shelf_title();
+        if self.preview {
+            // Not the title the desktop looks for: the running shelf keeps its menu requests.
+            title.push_str(" preview");
+        }
+        self.open_win(None, title, cx);
+    }
+
+    /// Opens a shelf window (hidden until placed), with its manners, glass and drop target. The
+    /// window is made once the shelf is out of its update (a new window draws at once, and its
+    /// frame reads the shelf); the shelf is laid out again when it is there.
+    fn open_win(&mut self, device: Option<String>, title: String, cx: &mut Context<Self>) {
+        self.opening.push(device.clone());
+        let shelf = cx.entity();
+        let (first, preview, waker) = (device.is_none(), self.preview, self.waker.clone());
+        cx.defer(move |cx| {
+            let drop = Arc::new(Mutex::new(drop::Shared::default()));
+            let opts = SurfaceOptions {
+                title: &title,
+                rect: [0, 0, (geometry::window_width() * 1.5) as i32, 900],
+                layer: if preview { Layer::Top } else { Layer::Bottom },
+                no_activate: true,
+                show: false,
+                backdrop: Backdrop::Transparent,
+            };
+            let shared = drop.clone();
+            let view_shelf = shelf.clone();
+            let made = surface::open_surface(cx, opts, move |window, cx, hwnd| {
+                if !preview && hwnd != 0 {
+                    if first {
+                        window::prepare(hwnd, wake_fn(&waker));
+                    } else {
+                        window::prepare_other(hwnd);
+                    }
+                    let target = drop::Target { shared: shared.clone(), wake: Arc::new(wake_fn(&waker)) };
+                    if let Err(e) = transfer::target::register(hwnd, Box::new(target)) {
+                        log::line(format!("no drop target: {e}"));
+                    }
+                }
+                ShelfView::new(view_shelf, hwnd, window, cx)
+            });
+            let handle = match made {
+                Ok(h) => h,
+                Err(e) => {
+                    log::line(format!("could not open a shelf window: {e}"));
+                    shelf.update(cx, |s, _| s.opening.retain(|d| *d != device));
+                    if first {
+                        log::line("no shelf window: quitting");
+                        cx.quit();
+                    }
+                    return;
+                }
+            };
+            let hwnd = handle.update(cx, |v, _, _| v.hwnd()).unwrap_or(0);
+            log::line(format!("window for {title}"));
+            shelf.update(cx, |s, cx| {
+                s.opening.retain(|d| *d != device);
+                let win = Win { device, title, hwnd, handle, drop, monitor: None, placed: None, placed_for: None, shown: false };
+                // The first window first.
+                if first {
+                    s.wins.insert(0, win);
+                } else {
+                    s.wins.push(win);
+                }
+                window::ask_layout();
+                s.on_wake(cx);
+            });
+        });
+    }
+
+    /// Closes another monitor's window: its glass, drop target and manners first.
+    fn close_win(&mut self, w: Win, cx: &mut Context<Self>) {
+        if self.fan_on == Some(w.hwnd) {
+            self.close_fan(false);
+            self.fan_on = None;
+            self.drawn = None;
+        }
+        unsafe {
+            let _ = windows::Win32::System::Ole::RevokeDragDrop(HWND(w.hwnd as *mut _));
+        }
+        window::forget(w.hwnd);
+        let _ = w.handle.update(cx, |v, window, _| {
+            v.close();
+            window.remove_window();
+        });
+        log::line(format!("closed {}", w.title));
+    }
+
     /// Look at the monitors and bring the windows in line: which monitors have a shelf (the
     /// setting; the primary alone while the shelf is off), each window on its monitor's edge.
-    fn lay_out(&mut self, ctx: &egui::Context) {
+    fn lay_out(&mut self, cx: &mut Context<Self>) {
         let monitors = crate::test_monitor::restrict(shellman_core::monitors::all());
         let on = if self.settings.shelf_shown() { self.settings.shelf.on } else { ShelfOn::Primary };
         let (primary, others) = displays::split(displays::targets(on, &monitors));
@@ -129,26 +268,78 @@ impl Shelf {
             })
             .collect();
         log::line(format!("monitors: {}; shelves on {on:?}", names.join("; ")));
-        views::sync(&mut self.views, primary, others, ctx);
-        self.widgets.lay_out(&monitors);
+        let have: Vec<String> = self.wins.iter().filter_map(|w| w.device.clone()).chain(self.opening.iter().flatten().cloned()).collect();
+        let want: Vec<String> = others.iter().map(|m| m.device.clone()).collect();
+        let plan = displays::reconcile(&have, &want);
+        let (gone, kept): (Vec<Win>, Vec<Win>) = std::mem::take(&mut self.wins)
+            .into_iter()
+            .partition(|w| w.device.as_ref().is_some_and(|d| plan.close.contains(d)));
+        self.wins = kept;
+        for w in gone {
+            self.close_win(w, cx);
+        }
+        for device in &plan.open {
+            // Never the first window's title, which is how the desktop finds the shelf.
+            let title = format!("{} {device}", shellman_core::desktop_menu::shelf_title());
+            self.open_win(Some(device.clone()), title, cx);
+        }
+        for w in self.wins.iter_mut() {
+            w.monitor = match &w.device {
+                None => primary.clone(),
+                Some(d) => others.iter().find(|m| &m.device == d).cloned(),
+            };
+            w.placed = None;
+        }
+        for i in 0..self.wins.len() {
+            let want = self.want(i);
+            self.place_win(i, want);
+        }
+        self.widgets.update(cx, |w, cx| w.lay_out(&monitors, cx));
         arrange::forget_pieces();
-        self.bar.follow(&monitors);
+        if let Some(bar) = self.bar {
+            let _ = bar.update(cx, |b, _, cx| {
+                b.follow(&monitors);
+                cx.notify();
+            });
+        }
         self.laid_out = true;
         // Whether a fullscreen app covers each window's monitor.
         window::request_check();
     }
 
-    fn reload(&mut self, ctx: &egui::Context) {
+    /// What window `i` is placed for: the edge, the number of stacks and the shelf's place.
+    pub fn want(&self, i: usize) -> (Edge, usize, Option<Pin>) {
+        let pin = self.wins[i].monitor.as_ref().and_then(|m| arrange::arrangement(&self.settings, &arrange_place::key(m)).shelf);
+        (self.edge(), self.settings.stacks().len(), pin)
+    }
+
+    /// Put window `i` on its monitor's edge, sized for its shelf; shown the first time.
+    pub fn place_win(&mut self, i: usize, (edge, stacks, pin): (Edge, usize, Option<Pin>)) {
+        let preview = self.preview;
+        let w = &mut self.wins[i];
+        w.placed_for = Some((edge, stacks, pin));
+        let Some(placement) = w.monitor.as_ref().and_then(|m| displays::place(m, edge, stacks, pin)) else {
+            w.placed = None;
+            return;
+        };
+        window::place(w.hwnd, placement.rect);
+        w.placed = Some(placement);
+        if !w.shown {
+            w.shown = true;
+            window::show(w.hwnd, preview);
+        }
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
         let look = Appearance::load_or(self.look);
         if look != self.look {
-            self.look = look;
-            look.apply(ctx);
+            self.look = crate::look::current();
         }
-        let settings = DesktopSettings::load();
+        let settings = settings_for(self.preview);
         if settings != self.settings {
             let moved = settings.shelf.edge != self.settings.shelf.edge;
-            // Which monitors have a shelf, and how tall each window is.
-            if self.widgets.apply(&settings, ctx) {
+            // Which monitors have widgets, and how tall each window is.
+            if self.widgets.update(cx, |w, cx| w.apply(&settings, cx)) {
                 window::ask_layout();
             }
             let relaid = settings.shelf.on != self.settings.shelf.on
@@ -164,55 +355,128 @@ impl Shelf {
         }
     }
 
-    fn open_fan(&mut self, stack: Stack, ctx: &egui::Context) {
-        // One fan at a time: one open on another monitor's shelf closes there.
-        let switching = self.open.is_some();
-        if let Some((view, hwnd)) = self.fan_on {
-            if view != self.current {
-                window::set_raised(hwnd, false);
+    /// Everything that wakes the shelf ends up here: take in what changed, then draw again.
+    pub fn on_wake(&mut self, cx: &mut Context<Self>) {
+        if !self.config_watch.poll().is_empty() {
+            self.reload(cx);
+        }
+        if window::take_look() {
+            self.look = crate::look::current();
+        }
+        if window::take_layout() || !self.laid_out {
+            self.lay_out(cx);
+        }
+        if std::mem::take(&mut self.arrange_at_start) {
+            self.begin_arrange(cx);
+        }
+        if let (Some(stack), Some(first)) = (self.fan_at_start, self.wins.first().map(|w| w.hwnd)) {
+            if self.wins[0].placed.is_some() {
+                self.fan_at_start = None;
+                self.open_fan(stack, first);
             }
         }
-        self.fan_on = Some((self.current, self.hwnd));
+        self.stacks.set_active(self.settings.shelf_shown(), &self.folders);
+        self.stacks.poll();
+        self.thumbs.poll();
+        // The desktop asked for its menu: an open fan closes first.
+        if let Some(at) = window::take_menu() {
+            self.close_fan(false);
+            self.menu_at = Some(at);
+            let can_paste = transfer::clip::state().can_paste();
+            log::line(format!("menu at {at:?}"));
+            let shelf = cx.weak_entity();
+            let entries = menu::menu_entries(&menu::entries(can_paste));
+            self.menu = Some(glass_menu::open(cx, Anchor::at(at.0, at.1), entries, move |action, cx| {
+                log::line(format!("menu: {action:?}"));
+                let _ = shelf.update(cx, |s, cx| s.run(action, cx));
+            }));
+        }
+        if self.menu.as_ref().is_some_and(|m| !m.is_open()) {
+            self.menu = None;
+        }
+        let dropped: Vec<_> = self
+            .wins
+            .iter()
+            .flat_map(|w| w.drop.lock().map(|mut d| std::mem::take(&mut d.dropped)).unwrap_or_default())
+            .collect();
+        if !dropped.is_empty() {
+            if let Some(dir) = self.folders.drop_target(&self.settings.shelf.drop_to) {
+                std::thread::spawn(move || {
+                    for (payload, effect) in dropped {
+                        actions::dropped(payload, &dir, effect);
+                    }
+                });
+            }
+        }
+        if window::take_resumed() {
+            log::line("resumed: reading the widgets' data again");
+            self.widgets.update(cx, |w, _| w.refresh());
+        }
+        self.refresh_all(cx);
+    }
+
+    /// Have every window drawn again: the shelves, the widgets and the bar.
+    pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
+        self.widgets.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    /// Open `stack`'s fan on the window `hwnd` (whose shelf was clicked).
+    pub fn open_fan(&mut self, stack: Stack, hwnd: isize) {
+        // One fan at a time: one open on another monitor's shelf closes there.
+        let switching = self.open.is_some();
+        if let Some(other) = self.fan_on {
+            if other != hwnd && !self.preview {
+                window::set_raised(other, false);
+            }
+        }
+        self.fan_on = Some(hwnd);
         // The click that opened this fan is no click outside it.
         let _ = outside::take_click();
         self.open = Some(stack);
         self.drawn = Some(stack);
         self.fan_focused = false;
-        window::set_raised(self.hwnd, true);
-        let ctx = ctx.clone();
-        outside::start(move || ctx.request_repaint_of(egui::ViewportId::ROOT));
+        if self.preview {
+            return;
+        }
+        window::set_raised(hwnd, true);
+        let waker = self.waker.clone();
+        outside::start(move || waker.wake());
         // The focus, for Esc (the click on the shelf lets this process take it).
         unsafe {
             let front = GetForegroundWindow();
-            if front.0 as isize != self.hwnd && !switching {
+            if front.0 as isize != hwnd && !switching {
                 self.before = (!front.is_invalid()).then_some(front.0 as isize);
             }
-            let _ = SetForegroundWindow(HWND(self.hwnd as *mut _));
         }
+        window::focus(hwnd);
     }
 
     /// Close the open fan. With `give_back`, the window that had the focus before gets it back,
     /// if the shelf still has it (a click on another window has already moved it there).
-    fn close_fan(&mut self, give_back: bool) {
+    pub fn close_fan(&mut self, give_back: bool) {
         if self.open.take().is_none() {
+            return;
+        }
+        if self.preview {
             return;
         }
         outside::stop();
         let before = self.before.take();
-        let fan = self.fan_on.map_or(self.hwnd, |(_, h)| h);
-        unsafe {
-            if give_back && GetForegroundWindow().0 as isize == fan {
-                if let Some(b) = before {
-                    let _ = SetForegroundWindow(HWND(b as *mut _));
-                }
+        let fan = self.fan_on.unwrap_or(0);
+        if give_back && unsafe { GetForegroundWindow() }.0 as isize == fan {
+            if let Some(b) = before {
+                window::focus(b);
             }
         }
     }
 
-    fn act(&mut self, event: Event, ctx: &egui::Context) {
+    /// What the pointer (or the keyboard) asked for on the window `hwnd`, at `scale` pixels per
+    /// point.
+    pub fn act(&mut self, event: Event, hwnd: isize, scale: f32) {
         match event {
             Event::Toggle(s) if self.open == Some(s) => self.close_fan(true),
-            Event::Toggle(s) => self.open_fan(s, ctx),
+            Event::Toggle(s) => self.open_fan(s, hwnd),
             Event::Open(path) => {
                 self.close_fan(false);
                 actions::open(&path);
@@ -224,23 +488,22 @@ impl Shelf {
                 }
             }
             Event::DragOut(path) => {
-                if !self.dragging {
-                    self.dragging = true;
-                    let image = crate::drag_image::render(ctx, &path, ctx.pixels_per_point());
+                if !self.dragging.swap(true, Ordering::AcqRel) {
+                    let image = crate::drag_image::render(&path, scale);
                     log::line(format!("drag out {} (picture {})", path.display(), image.is_some()));
-                    let ctx = ctx.clone();
-                    transfer::drag::start(self.hwnd, vec![path], image, COPY | MOVE | LINK, move |e| {
+                    let (dragging, waker) = (self.dragging.clone(), self.waker.clone());
+                    transfer::drag::start(hwnd, vec![path], image, COPY | MOVE | LINK, move |e| {
                         log::line(format!("drag ended: effect {} cancelled {}", e.effect, e.cancelled));
-                        ctx.request_repaint()
+                        dragging.store(false, Ordering::Release);
+                        waker.wake();
                     });
                 }
             }
         }
     }
 
-    fn run(&mut self, action: Action) {
-        let desktop = self.folders.desktop.clone();
-        let Some(dir) = desktop else {
+    fn run(&mut self, action: Action, cx: &mut Context<Self>) {
+        let Some(dir) = self.folders.desktop.clone() else {
             log::line("no Desktop folder");
             return;
         };
@@ -270,19 +533,20 @@ impl Shelf {
             Action::Wallpaper => {
                 std::thread::spawn(wallpaper::change);
             }
-            Action::EditDesktop => self.begin_arrange(),
+            Action::EditDesktop => self.begin_arrange(cx),
             Action::DesktopSettings => actions::settings("desktop"),
             Action::DisplaySettings => actions::settings("display"),
         }
+        self.refresh_all(cx);
     }
 
     /// The shelf's edge now: arrange mode's while arranging.
-    fn edge(&self) -> Edge {
+    pub fn edge(&self) -> Edge {
         arrange::edge(&self.settings)
     }
 
     /// Start arrange mode, its bar on the monitor the menu was opened on (or the primary).
-    fn begin_arrange(&mut self) {
+    pub fn begin_arrange(&mut self, cx: &mut Context<Self>) {
         if arrange::active() {
             return;
         }
@@ -300,11 +564,19 @@ impl Shelf {
         };
         log::line(format!("arrange: started, bar on {}", on.device));
         arrange::begin(&self.settings);
-        self.bar.show(on);
+        if self.bar.is_none() {
+            self.bar = bar::open(cx.entity(), self.preview, cx);
+        }
+        let shown = self.bar.and_then(|b| b.update(cx, |b, window, cx| b.show(on, window, cx)).ok()).unwrap_or(false);
+        if !shown {
+            // Without the bar there are no controls and no keyboard: arrange mode does not go on.
+            arrange::cancel();
+        }
+        self.refresh_all(cx);
     }
 
     /// What the bar asked for.
-    fn arrange_action(&mut self, action: bar::Action, ctx: &egui::Context) {
+    pub fn arrange_action(&mut self, action: bar::Action, cx: &mut Context<Self>) {
         match action {
             bar::Action::Reset => {
                 log::line("arrange: reset");
@@ -313,27 +585,40 @@ impl Shelf {
             bar::Action::Cancel => {
                 log::line("arrange: cancelled");
                 arrange::cancel();
-                self.bar.hide();
+                self.hide_bar(cx);
             }
             bar::Action::Done => {
-                self.bar.hide();
+                self.hide_bar(cx);
                 let Some((arranged, edge)) = arrange::end() else { return };
                 // Saved over what is in the file now (Settings may have changed something since).
-                let mut s = DesktopSettings::try_load().unwrap_or_else(|_| self.settings.clone());
+                let mut s = if self.preview { self.settings.clone() } else { DesktopSettings::try_load().unwrap_or_else(|_| self.settings.clone()) };
                 s.arrange = arranged;
                 s.shelf.edge = edge;
-                s.save();
-                log::line(format!("arrange: saved {} monitor(s), shelf on the {edge:?} edge", s.arrange.len()));
+                if self.preview {
+                    log::line("arrange: preview, not saved");
+                } else {
+                    s.save();
+                    log::line(format!("arrange: saved {} monitor(s), shelf on the {edge:?} edge", s.arrange.len()));
+                }
                 // What the file watcher will read back, so it changes nothing.
-                self.widgets.apply(&s, ctx);
+                self.widgets.update(cx, |w, cx| w.apply(&s, cx));
                 self.settings = s;
             }
         }
-        ctx.request_repaint();
+        self.refresh_all(cx);
+    }
+
+    fn hide_bar(&mut self, cx: &mut Context<Self>) {
+        if let Some(b) = self.bar {
+            let _ = b.update(cx, |b, _, cx| {
+                b.hide();
+                cx.notify();
+            });
+        }
     }
 
     /// The local offset from UTC now, in seconds.
-    fn offset() -> i64 {
+    pub fn offset() -> i64 {
         use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
         let mut tz = TIME_ZONE_INFORMATION::default();
         let id = unsafe { GetTimeZoneInformation(&mut tz) };
@@ -342,269 +627,85 @@ impl Shelf {
         -(bias as i64) * 60
     }
 
-    /// The shelf's frame in the window of `self.views[view]`: the islands to show this time,
-    /// and while a fan is on its way open or shut, the part of the window it moves in (in the
-    /// window's pixels). That part shows and takes clicks as a whole meanwhile, so the window's
-    /// region holds still while the pills move in it; cutting it anew around every pill on
-    /// every frame made Windows clip and redraw the window mid-animation (slow, and the pills
-    /// tore).
-    fn shelf_frame(&mut self, ctx: &egui::Context, view: usize, placed: displays::Placement) -> (Vec<Island>, Option<RECT>) {
-        let stacks = self.settings.stacks();
-        let window = ctx.screen_rect();
-        let edge = self.edge();
-        let layout = geometry::layout_at(window, placed.shelf_top, edge, stacks.len());
-        let arranging = arrange::active();
-        // The fan eases open and shut, on the shelf it was opened from.
-        let mine = self.fan_on.is_some_and(|(v, _)| v == self.current);
-        let t = ctx.animate_bool_with_time(egui::Id::new("fan").with(self.current), mine && self.open.is_some(), FAN_TIME);
-        if mine && t <= 0.0 && self.open.is_none() && self.drawn.take().is_some() {
-            window::set_raised(self.hwnd, false);
-            self.fan_on = None;
-        }
-        let eased = 1.0 - (1.0 - t).powi(3);
-        let fan_kind = if mine { self.drawn.filter(|k| stacks.contains(k)) } else { None };
-        let fan_items = fan_kind.map(|k| stacks::fan(self.stacks.items(k), geometry::FAN_ITEMS));
-        let mut moving = None;
-        let pills = match (fan_kind, &fan_items) {
-            (Some(k), Some((shown, _))) => {
-                let i = stacks.iter().position(|s| *s == k).unwrap_or(0);
-                let anchor = layout.stacks[i].center().y;
-                let at = |t: f32| geometry::fan_at(layout.shelf, anchor, shown.len(), edge, placed.area, t);
-                if t < 1.0 {
-                    moving = geometry::swept(&at(0.0), &at(1.0), ctx.pixels_per_point());
-                }
-                at(eased)
-            }
-            _ => Vec::new(),
-        };
-        let drop = self.views[view].drop.clone();
-        let keep = drop.lock().map(|d| d.hovering).unwrap_or(false);
-        let now_utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-        let offset = Self::offset();
-        let mut islands = vec![Island::new(layout.shelf, geometry::RADIUS)];
-        let opacity = eased.clamp(0.0, 1.0);
-        islands.extend(pills.iter().map(|r| {
-            let mut i = Island::pill(*r);
-            i.opacity = opacity;
-            i
-        }));
-        let style = Style::from_theme(geometry::RADIUS);
-        let composed = self.views[view].panel.as_ref().is_some_and(GlassPanel::composed);
-        let events = egui::CentralPanel::default()
-            .frame(egui::Frame::new())
-            .show(ctx, |ui| {
-                let under = ui.painter().add(egui::Shape::Noop);
-                let scene = Scene {
-                    layout: &layout,
-                    stacks: stacks.iter().map(|k| StackView { kind: *k, items: self.stacks.items(*k) }).collect(),
-                    fan: match (fan_kind, fan_items) {
-                        (Some(kind), Some((items, more))) => Some(FanView { kind, items, more, pills: pills.clone(), t: opacity }),
-                        _ => None,
-                    },
-                    keep,
-                    now: now_utc + offset,
-                    offset,
-                };
-                let mut events = draw::paint(ui, &scene, &mut self.thumbs);
-                if arranging {
-                    // A piece to drag, not to use: on top of the stacks, which do nothing now.
-                    events.clear();
-                    if let Some(m) = self.views[view].monitor.clone() {
-                        let key = arrange_place::key(&m);
-                        let resp = ui
-                            .interact(layout.shelf, egui::Id::new("arrange shelf").with(self.current), egui::Sense::drag())
-                            .on_hover_cursor(egui::CursorIcon::Grab);
-                        let a = arrange::arrangement(&self.settings, &key);
-                        let rect = arrange_place::shelf_rect(arrange_place::work(&m), edge, stacks.len(), a.shelf);
-                        if resp.drag_started() {
-                            arrange::start_drag(&key, Item::Shelf, rect, m.scale);
-                        }
-                        arrange::ring(ui.painter(), layout.shelf, geometry::RADIUS, arrange::is_selected(&key, Item::Shelf));
-                        arrange::report(arrange::Piece {
-                            key,
-                            item: Item::Shelf,
-                            display: arrange_place::display_name(&m),
-                            rect,
-                            work: arrange_place::work(&m),
-                        });
-                    }
-                }
-                if !composed {
-                    ui.painter().set(under, egui::Shape::Vec(glass::islands::solid_shapes(&islands, &style)));
-                }
-                events
-            })
-            .inner;
-        for e in events {
-            self.act(e, ctx);
-        }
-        // What counts as the shelf for drops and for clicks outside an open fan.
-        let origin = (placed.rect.left, placed.rect.top);
-        let scale = ctx.pixels_per_point();
-        let shelf_px = geometry::rect_to_screen(layout.shelf, origin, scale);
-        if mine {
-            let mut inside = vec![shelf_px];
-            inside.extend(pills.iter().map(|r| geometry::rect_to_screen(*r, origin, scale)));
-            outside::set_rects(&inside);
-        }
-        if let Ok(mut d) = drop.lock() {
-            // Nothing is dropped on a shelf being arranged.
-            d.zone = (!arranging).then_some(shelf_px);
-            d.dest = self.folders.drop_target(&self.settings.shelf.drop_to).map(|p| {
-                let name = self.settings.shelf.drop_to.label();
-                (p, name)
-            });
-        }
-        (islands, moving.map(|(left, top, right, bottom)| RECT { left, top, right, bottom }))
+    /// The window `hwnd`'s place in `wins`.
+    pub fn index_of(&self, hwnd: isize) -> Option<usize> {
+        self.wins.iter().position(|w| w.hwnd == hwnd)
     }
-}
 
-impl Shelf {
-    /// One shelf window's frame, in its own viewport's `ctx`.
-    fn view_frame(&mut self, ctx: &egui::Context, view: usize) {
-        crate::theme_for(ctx);
-        if !self.views[view].adopt() {
-            // Made at the end of this frame: look again in the next.
-            ctx.request_repaint();
+    /// In arrange mode, follow a drag of window `i`'s shelf: the pin and the edge it is dragged to.
+    pub fn follow_drag(&mut self, i: usize) {
+        let Some(m) = self.wins[i].monitor.clone() else { return };
+        let key = arrange_place::key(&m);
+        if let Some(moved) = arrange::dragged(&key, Item::Shelf) {
+            let work = arrange_place::work(&m);
+            let h = geometry::shelf_height(self.settings.stacks().len());
+            let top = arrange_place::snap_shelf(moved.top(), h, work, &arrange::others(&key, Item::Shelf));
+            arrange::edit(&key, |a| a.shelf = Some(arrange_place::pin_for(top, work.top(), work.bottom(), h)));
+            arrange::set_edge(arrange_place::edge_at(arrange::cursor_on(&m).x, work));
+        }
+    }
+
+    /// In arrange mode, the shelf of window `i` as a piece: say where it is, and give its
+    /// rectangle on the monitor (monitor points).
+    pub fn report_shelf(&self, i: usize) -> Option<Rect> {
+        let m = self.wins[i].monitor.clone()?;
+        let key = arrange_place::key(&m);
+        let a = arrange::arrangement(&self.settings, &key);
+        let rect = arrange_place::shelf_rect(arrange_place::work(&m), self.edge(), self.settings.stacks().len(), a.shelf);
+        arrange::report(arrange::Piece { key, item: Item::Shelf, display: arrange_place::display_name(&m), rect, work: arrange_place::work(&m) });
+        Some(rect)
+    }
+
+    /// The window `hwnd` asks for its shelf to be dragged (arrange mode): it starts now.
+    pub fn start_shelf_drag(&mut self, hwnd: isize, cx: &mut Context<Self>) {
+        let Some(i) = self.index_of(hwnd) else { return };
+        let Some(m) = self.wins[i].monitor.clone() else { return };
+        if let Some(rect) = self.report_shelf(i) {
+            arrange::start_drag(&arrange_place::key(&m), Item::Shelf, rect, m.scale);
+        }
+        self.refresh_all(cx);
+    }
+
+    /// Have the window move from the arrange drag on: placed again while its pin changes.
+    pub fn replace_if_moved(&mut self, i: usize) {
+        let want = self.want(i);
+        if self.wins[i].placed.is_none() || self.wins[i].placed_for != Some(want) {
+            self.place_win(i, want);
+        }
+    }
+
+    /// Whether the open fan (on `hwnd`) should close this frame, and close it then.
+    pub fn check_fan(&mut self, hwnd: isize, focused: bool, shown: bool) {
+        if self.open.is_none() || self.fan_on != Some(hwnd) {
             return;
         }
-        let Some(hwnd) = self.views[view].hwnd else { return };
-        let id = self.views[view].id;
-        self.hwnd = hwnd;
-        self.current = id;
-        let arranging = arrange::active();
-        let stacks = self.settings.stacks().len();
-        if let (true, Some(m)) = (arranging, self.views[view].monitor.clone()) {
-            let key = arrange_place::key(&m);
-            if let Some(moved) = arrange::dragged(&key, Item::Shelf) {
-                let work = arrange_place::work(&m);
-                let h = geometry::shelf_height(stacks);
-                let top = arrange_place::snap_shelf(moved.top(), h, work, &arrange::others(&key, Item::Shelf));
-                arrange::edit(&key, |a| a.shelf = Some(arrange_place::pin_for(top, work.top(), work.bottom(), h)));
-                arrange::set_edge(arrange_place::edge_at(arrange::cursor_on(&m).x, work));
-                ctx.request_repaint();
-            }
+        self.fan_focused |= focused;
+        let dragging = self.dragging.load(Ordering::Acquire);
+        if (!self.preview && outside::take_click()) || (self.fan_focused && !focused && !dragging) || !shown {
+            self.close_fan(false);
         }
-        let pin = self.views[view].monitor.as_ref().and_then(|m| arrange::arrangement(&self.settings, &arrange_place::key(m)).shelf);
-        let want = (self.edge(), stacks, pin);
-        if self.views[view].placed.is_none() || self.views[view].placed_for != Some(want) {
-            self.views[view].place(want.0, want.1, want.2);
+    }
+
+    /// Up or down for the window `hwnd`: above the apps while arranging or while its fan is
+    /// open; at desktop level otherwise.
+    pub fn keep_level(&self, hwnd: isize) {
+        if self.preview {
+            return;
         }
-        // Above the apps while arranging or while its fan is open; at desktop level otherwise.
-        if arranging {
+        if arrange::active() {
             window::set_raised(hwnd, true);
-        } else if !self.fan_on.is_some_and(|(v, _)| v == id) {
+        } else if self.fan_on != Some(hwnd) {
             window::set_raised(hwnd, false);
         }
-        let shown = self.settings.shelf_shown() && (arranging || !window::covered(hwnd)) && self.views[view].monitor.is_some();
-        if self.dragging && self.drag_on == Some(id) && !ctx.input(|i| i.pointer.any_down()) {
-            self.dragging = false;
-            self.drag_on = None;
-        }
-        if self.open.is_some() && self.fan_on.is_some_and(|(v, _)| v == id) {
-            let focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
-            self.fan_focused |= focused;
-            let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-            if esc {
-                self.close_fan(true);
-            } else if outside::take_click() || (self.fan_focused && !focused && !self.dragging) || !shown {
-                self.close_fan(false);
-            }
-        }
-        // The window must sit at the scale of the monitor it was placed on before the shelf is
-        // laid out in its points; a frame at the old scale draws nothing.
-        let placed = self.views[view].placed.filter(|p| (p.scale - ctx.pixels_per_point()).abs() < 0.01);
-        let (islands, moving) = match (shown, placed) {
-            (true, Some(p)) => self.shelf_frame(ctx, view, p),
-            _ => {
-                if self.views[view].placed.is_some() && placed.is_none() {
-                    ctx.request_repaint();
-                }
-                if let Ok(mut d) = self.views[view].drop.lock() {
-                    d.zone = None;
-                }
-                (Vec::new(), None)
-            }
-        };
-        if self.dragging && self.drag_on.is_none() {
-            self.drag_on = Some(id);
-        }
-        if let Some(panel) = &self.views[view].panel {
-            panel.set_style(Style::from_theme(geometry::RADIUS));
-            // Only the islands show and take clicks; the rest of the window lets the desktop through.
-            panel.set_islands_only(&islands, ctx.pixels_per_point(), moving);
-        }
-    }
-}
-
-impl eframe::App for Shelf {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0, 0.0, 0.0, 0.0]
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        crate::theme_for(ctx);
-        if !self.config_watch.poll().is_empty() {
-            self.reload(ctx);
-        }
-        if window::take_layout() || !self.laid_out {
-            self.lay_out(ctx);
-        }
-        if std::mem::take(&mut self.arrange_at_start) {
-            self.begin_arrange();
-        }
-        self.stacks.set_active(self.settings.shelf_shown(), &self.folders);
-        self.stacks.poll();
-        self.thumbs.poll(ctx);
-        // The glass menu's window, once there has been a menu.
-        popup::declare(ctx);
-        // The desktop asked for its menu: an open fan closes first.
-        if let Some(at) = window::take_menu() {
-            self.close_fan(false);
-            self.menu_at = Some(at);
-            let can_paste = transfer::clip::state().can_paste();
-            log::line(format!("menu at {at:?}"));
-            self.menu.open(ctx, Anchor::at(at.0, at.1), menu::popup_entries(&menu::entries(can_paste)));
-        }
-        if let Some(action) = self.menu.take_pick() {
-            log::line(format!("menu: {action:?}"));
-            self.run(action);
-        }
-        // The first window (the primary's shelf), then every other monitor's, drawn now with it.
-        self.view_frame(ctx, 0);
-        for view in 1..self.views.len() {
-            let (id, builder) = (self.views[view].id, self.views[view].builder());
-            ctx.show_viewport_immediate(id, builder, |ctx, _| {
-                self.view_frame(ctx, view);
-                shellman_ui::font_atlas::end_frame(ctx);
-                // The first shelf is the root window (eframe's own screen reader adapter); these
-                // others get theirs here.
-                shellman_ui::access::publish(ctx);
-            });
-        }
-        if let Some(action) = self.bar.frame(ctx) {
-            self.arrange_action(action, ctx);
-        }
-        if arrange::dragging() {
-            ctx.request_repaint();
-        }
-        self.widgets.frame(ctx);
-        self.hwnd = self.views[0].hwnd.unwrap_or(self.hwnd);
-        self.current = egui::ViewportId::ROOT;
-        let dropped: Vec<_> = self
-            .views
-            .iter()
-            .flat_map(|v| v.drop.lock().map(|mut d| std::mem::take(&mut d.dropped)).unwrap_or_default())
-            .collect();
-        if !dropped.is_empty() {
-            if let Some(dir) = self.folders.drop_target(&self.settings.shelf.drop_to) {
-                std::thread::spawn(move || {
-                    for (payload, effect) in dropped {
-                        actions::dropped(payload, &dir, effect);
-                    }
-                });
+    /// The fan on `hwnd` has finished closing: back to desktop level.
+    pub fn fan_closed(&mut self, hwnd: isize) {
+        if self.fan_on == Some(hwnd) && self.open.is_none() && self.drawn.take().is_some() {
+            if !self.preview {
+                window::set_raised(hwnd, false);
             }
+            self.fan_on = None;
         }
-        shellman_ui::font_atlas::end_frame(ctx);
     }
 }

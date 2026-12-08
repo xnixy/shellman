@@ -1,5 +1,5 @@
 //! What the shell is sent for a key: the bytes xterm sends, which is what ConPTY, PowerShell,
-//! cmd, WSL and full-screen programs expect. No Win32 and no egui here, so it is tested as it is.
+//! cmd, WSL and full-screen programs expect. No Win32 and no UI here, so it is tested as it is.
 
 /// The modifier keys held with a key.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]

@@ -1,139 +1,109 @@
-//! The bottom of the panel: the battery, when the machine has one, and a row of round buttons
-//! (Settings, Lock, Sleep, Power). Power opens Restart / Shut down / Sign out inline, each asking
-//! for a second click.
+//! The top row of the panel: Settings and the battery, when the machine has one, at the left;
+//! Lock, Sleep and Power at the right. Power opens Restart / Shut down / Sign out inline under
+//! the row, each asking for a second click (`power_menu`).
 
-use super::kit::{self, small_font, GAP};
+use super::kit::{self, alpha, at, glyph_at, line, Target, Ui, CONTROL_RADIUS, GAP, R, SMALL};
+use crate::app::Control;
 use crate::power_menu::{self, PowerMenu, CHOICES};
-use egui::{Align2, CornerRadius, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use gpui::{div, px, Context, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled};
 use shellman_core::system::power::Action;
 use shellman_core::system::status::Battery;
-use shellman_ui::chips::soft_colors;
-use shellman_ui::glass::islands::shows_as;
-use shellman_ui::theme::{colors, glyph, icon_font, with_alpha};
-use std::time::Instant;
+use shellman_gpui::access::Role;
+use shellman_ui::theme::glyph;
 
 const UTILITY_BTN: f32 = 34.0;
 const UTILITY_GAP: f32 = 8.0;
 const CHOICE_HEIGHT: f32 = 32.0;
+const BADGE_H: f32 = 28.0;
 
-/// What a footer click asks for.
-pub enum Asked {
-    Settings,
-    Power(Action),
+/// The width of the battery badge, for a percentage `text_w` points wide.
+pub fn badge_width(text_w: f32) -> f32 {
+    (12.0 + 14.0 + 5.0 + text_w + 12.0).max(56.0)
 }
 
-/// Compact top utility bar (Glasshouse Quick Settings): `[Settings] [Battery%] ... [Lock] [Sleep] [Power]`,
-/// with inline power confirmation pills expanding underneath when Power is toggled.
-pub fn header_row(ui: &mut Ui, battery: Option<Battery>, menu: &mut PowerMenu, restart_pending: bool) -> Option<Asked> {
-    let mut asked = None;
-    let width = ui.available_width();
-    let (row, _) = ui.allocate_exact_size(Vec2::new(width, UTILITY_BTN), Sense::hover());
+/// `[Settings] [Battery %] ... [Lock] [Sleep] [Power]`, and the power choices under it while
+/// they are open. `battery` comes with its percentage's width in points.
+pub fn header_row(ui: &mut Ui, cx: &mut Context<Control>, battery: Option<(Battery, f32)>, menu: &PowerMenu, restart_pending: bool) {
+    let p = ui.p;
+    let row = ui.alloc(UTILITY_BTN);
 
-    // Left: Settings round button.
-    let settings_r = Rect::from_min_size(row.min, Vec2::splat(UTILITY_BTN));
-    if ui.put(settings_r, |ui: &mut Ui| kit::round_button(ui, glyph::SETTINGS, UTILITY_BTN, false, "shellman Settings")).clicked() {
-        asked = Some(Asked::Settings);
-    }
+    let settings = R::new(row.x, row.y, UTILITY_BTN, UTILITY_BTN);
+    kit::round_button(ui, cx, Target::Settings, settings, glyph::SETTINGS, false, "shellman Settings");
 
-    // Optional battery pill badge beside Settings.
-    if let Some(b) = battery {
-        let c = colors();
-        let label = format!("{}%", b.percent);
-        let font = small_font();
-        let galley = ui.painter().layout_no_wrap(label, font, c.text);
-        let pill_h = 28.0;
-        let pill_w = (12.0 + 14.0 + 5.0 + galley.size().x + 12.0).max(56.0);
-        let pill = Rect::from_center_size(Pos2::new(settings_r.right() + 8.0 + pill_w / 2.0, row.center().y), Vec2::new(pill_w, pill_h));
-        let (_, _, line) = soft_colors(c.light);
-        ui.painter().rect(pill, CornerRadius::same((pill_h / 2.0) as u8), kit::field(false), line, egui::StrokeKind::Inside);
+    // The battery: a pill badge beside Settings.
+    if let Some((b, text_w)) = battery {
+        let w = badge_width(text_w);
+        let pill = R::centered(settings.right() + 8.0 + w / 2.0, row.cy(), w, BADGE_H);
         let g = if b.charging { glyph::CHARGING } else { glyph::BATTERY };
-        let g_color = if b.charging && !c.high_contrast { c.accent_text } else { c.text };
-        ui.painter().text(Pos2::new(pill.left() + 14.0, pill.center().y), Align2::CENTER_CENTER, g, icon_font(13.0), g_color);
-        ui.painter().galley(Pos2::new(pill.left() + 26.0, pill.center().y - galley.size().y / 2.0), galley, c.text);
-        let resp = ui.interact(pill, egui::Id::new("battery"), Sense::hover());
-        shellman_ui::theme::speak(&resp, egui::WidgetType::Label, || format!("Battery, {}%{}", b.percent, if b.charging { ", charging" } else { "" }));
+        let g_color = if b.charging && !p.high_contrast { p.accent_text } else { p.text };
+        ui.add(at(pill).rounded(px(BADGE_H / 2.0)).bg(kit::field(&p, false)).border_1().border_color(line(&p)));
+        ui.add(glyph_at(R::centered(pill.x + 14.0, pill.cy(), 16.0, 16.0), g, 13.0, g_color));
+        let label = R::new(pill.x + 26.0, pill.y, (pill.w - 26.0).max(1.0), pill.h);
+        ui.add(kit::text(label, format!("{}%", b.percent), SMALL, p.text));
+        ui.speak_label("battery", pill, || format!("Battery, {}%{}", b.percent, if b.charging { ", charging" } else { "" }));
     }
 
-    // Right: Lock, Sleep, Power buttons.
-    let right_buttons: [(char, &str, Option<Asked>); 3] = [
-        (glyph::LOCK, "Lock", Some(Asked::Power(Action::Lock))),
-        (glyph::MOON, "Sleep", Some(Asked::Power(Action::Sleep))),
-        (glyph::POWER, "Restart, shut down or sign out", None),
+    let right: [(Target, char, &'static str); 3] = [
+        (Target::Lock, glyph::LOCK, "Lock"),
+        (Target::Sleep, glyph::MOON, "Sleep"),
+        (Target::Power, glyph::POWER, "Restart, shut down or sign out"),
     ];
-    for (idx, (g, tip, what)) in right_buttons.into_iter().enumerate() {
+    for (idx, (t, g, tip)) in right.into_iter().enumerate() {
         let from_right = (2 - idx) as f32 * (UTILITY_BTN + UTILITY_GAP) + UTILITY_BTN;
-        let r = Rect::from_min_size(Pos2::new(row.right() - from_right, row.top()), Vec2::splat(UTILITY_BTN));
-        let power = what.is_none();
-        let resp = ui.put(r, |ui: &mut Ui| kit::round_button(ui, g, UTILITY_BTN, power && menu.is_open(), tip));
-        if resp.clicked() {
-            match what {
-                Some(a) => asked = Some(a),
-                None => menu.toggle(),
-            }
-        }
+        let r = R::new(row.right() - from_right, row.y, UTILITY_BTN, UTILITY_BTN);
+        kit::round_button(ui, cx, t, r, g, t == Target::Power && menu.is_open(), tip);
     }
 
     if menu.is_open() {
-        ui.add_space(GAP - ui.spacing().item_spacing.y);
-        if let Some(action) = choices(ui, menu, restart_pending) {
-            asked = Some(Asked::Power(action));
-        }
+        ui.space(GAP - ui.spacing);
+        choices(ui, cx, menu, restart_pending);
     }
-    asked
 }
 
 /// Restart, Shut down, Sign out, side by side, with "Update and restart" on a row of its own above
-/// them while updates wait for a restart. Returns a confirmed choice.
-fn choices(ui: &mut Ui, menu: &mut PowerMenu, restart_pending: bool) -> Option<Action> {
-    let now = Instant::now();
-    menu.expire(now);
-    if let Some(deadline) = menu.deadline() {
-        // One wake-up to disarm on time; no repeating timer.
-        ui.ctx().request_repaint_after(deadline.saturating_duration_since(now));
-    }
-    let width = ui.available_width();
-    let mut confirmed = None;
+/// them while updates wait for a restart.
+fn choices(ui: &mut Ui, cx: &mut Context<Control>, menu: &PowerMenu, restart_pending: bool) {
     if let Some(action) = power_menu::extra_choice(restart_pending) {
-        let (row, _) = ui.allocate_exact_size(Vec2::new(width, CHOICE_HEIGHT), Sense::hover());
-        confirmed = choice(ui, menu, action, row, 0, now);
-        ui.add_space(GAP - ui.spacing().item_spacing.y);
+        let row = ui.alloc(CHOICE_HEIGHT);
+        choice(ui, cx, menu, action, row);
+        ui.space(GAP - ui.spacing);
     }
-    let (row, _) = ui.allocate_exact_size(Vec2::new(width, CHOICE_HEIGHT), Sense::hover());
-    let w = (width - GAP * 2.0) / 3.0;
+    let row = ui.alloc(CHOICE_HEIGHT);
+    let w = (row.w - GAP * 2.0) / 3.0;
     for (i, action) in CHOICES.into_iter().enumerate() {
-        let r = Rect::from_min_size(Pos2::new(row.left() + i as f32 * (w + GAP), row.top()), Vec2::new(w, CHOICE_HEIGHT));
-        confirmed = choice(ui, menu, action, r, i + 1, now).or(confirmed);
+        let r = R::new(row.x + i as f32 * (w + GAP), row.y, w, CHOICE_HEIGHT);
+        choice(ui, cx, menu, action, r);
     }
-    confirmed
 }
 
-/// One pill in `r`; a click is `PowerMenu::press`, which says whether it confirms.
-fn choice(ui: &mut Ui, menu: &mut PowerMenu, action: Action, r: Rect, slot: usize, now: Instant) -> Option<Action> {
-    let c = colors();
-    let resp = ui.interact(r, egui::Id::new(("power", slot)), Sense::click());
+/// One choice in `r`; a click is `PowerMenu::press`, which says whether it confirms.
+fn choice(ui: &mut Ui, cx: &mut Context<Control>, menu: &PowerMenu, action: Action, r: R) {
+    let p = ui.p;
+    let t = Target::Choice(action);
     let armed = menu.armed() == Some(action);
-    // The label says what a click does now ("Click again to restart" once armed).
-    shellman_ui::theme::speak(&resp, egui::WidgetType::Button, || power_menu::label(action, armed).to_string());
-    let radius = CHOICE_HEIGHT / 2.0;
-    shellman_ui::theme::focus_ring(ui, &resp, r, radius);
+    let label = power_menu::label(action, armed);
+    let mut el = at(r)
+        .id(("power", t.id() as usize))
+        .rounded(px(CONTROL_RADIUS))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(SMALL))
+        .on_click(kit::click(cx, t))
+        .child(div().truncate().child(label));
     // Armed, it is Glasshouse's destructive action: red text on a faint red wash inside a
     // hairline. High contrast: highlight under highlight text (`danger` is highlight there).
-    let (_, _, line) = soft_colors(c.light);
-    let (fill, fg, stroke) = match (armed, resp.hovered()) {
-        (true, _) if c.high_contrast => (c.danger, c.on_accent, Stroke::NONE),
-        (true, _) => (shows_as(with_alpha(c.danger_text, 46)), c.danger_text, line),
-        (false, hovered) => (kit::field(hovered), c.text, Stroke::NONE),
-    };
-    ui.painter().rect(r, CornerRadius::same(radius as u8), fill, stroke, egui::StrokeKind::Inside);
-    if !armed {
-        shellman_ui::theme::contrast_outline(ui, r, radius, true, false);
-        if c.high_contrast && !resp.hovered() {
-            ui.painter().rect_stroke(r, radius, egui::Stroke::new(1.0_f32, c.text), egui::StrokeKind::Inside);
+    el = match (armed, p.high_contrast) {
+        (true, true) => el.bg(p.danger).text_color(p.on_accent),
+        (true, false) => el.bg(alpha(p.danger_text, 46)).text_color(p.danger_text).border_1().border_color(line(&p)),
+        (false, true) => el.bg(p.bg).text_color(p.text).border_1().border_color(p.text),
+        (false, false) => {
+            let hover = kit::field(&p, true);
+            el.bg(kit::field(&p, false)).text_color(p.text).hover(move |s| s.bg(hover))
         }
-    }
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, power_menu::label(action, armed), small_font(), fg);
-    if resp.clicked() {
-        return menu.press(action, now);
-    }
-    None
+    };
+    ui.add(el);
+    ui.focusable(t, r, CONTROL_RADIUS);
+    // The label says what a click does now ("Restart now" once armed).
+    ui.speak(t, r, Role::Button, || label.to_owned(), |i| i);
 }

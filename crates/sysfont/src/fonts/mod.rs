@@ -214,8 +214,9 @@ pub fn face_info(font: &FontRef, path: &Path, index: u32) -> Option<FaceInfo> {
     })
 }
 
-/// Whether egui can draw with these bytes. Its font loader panics on a font it cannot parse, so
-/// a window checks before it hands a face over. (From Fontman's window.)
+/// Whether these bytes are a face that can be drawn: it parses, has a size and a glyph for "A". A
+/// window checks before it hands a face to its text system, which may fail on (or panic over) one
+/// it cannot parse. (From Fontman's window.)
 pub fn usable(bytes: &[u8], index: u32) -> bool {
     use ab_glyph::Font;
     match ab_glyph::FontRef::try_from_slice_and_index(bytes, index) {

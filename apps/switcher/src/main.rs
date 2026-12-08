@@ -2,8 +2,9 @@
 //! Shellman's window switcher: hold Alt and press Tab. Its keyboard hook also turns a lone Win
 //! key into the launcher (`winkey`), and Ctrl+Shift+Esc into shellman's Task Manager (`taskkey`).
 //!
-//! A resident process with one window, hidden between uses. The keyboard hook (`keys`) wakes the
-//! UI, which runs the switcher (`switcher`) and draws it (`panel`) only while it is open.
+//! A resident process with one window, out of sight between uses. The keyboard hook (`keys`) runs
+//! on its own thread and wakes the UI (GPUI), which runs the switcher (`switcher`) and draws it
+//! (`panel`) only while it is open.
 
 mod activate;
 mod dockkey;
@@ -19,122 +20,77 @@ mod taskkey;
 mod taskviewkey;
 mod winkey;
 
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use shellman_ui::appearance::{self, Appearance};
-use shellman_ui::{theme, window};
+use shellman_gpui::surface::{self, Backdrop, Layer, SurfaceOptions};
+use std::sync::Arc;
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Threading::CreateMutexW;
 
-fn main() -> eframe::Result {
-    shellman_core::timing::init("switcher");
-    // One switcher per session: a second would only fight the first for the keys.
-    // SHELLMAN_INSTANCE names a test copy, which then has its own mutex (and see `demo`).
+fn main() {
+    // `--gpui-preview`: the panel alone, shown at once over this session's windows, for looking
+    // at it. No single-instance claim, no keyboard hook, nothing else changes.
+    let preview = std::env::args().skip(1).any(|a| a == "--gpui-preview");
     let instance = std::env::var("SHELLMAN_INSTANCE").ok().filter(|s| !s.is_empty());
-    let suffix = instance.as_deref().map(|i| format!("-{i}")).unwrap_or_default();
-    let mutex = HSTRING::from(format!("Local\\shellman-switcher{suffix}"));
-    let _single = unsafe { CreateMutexW(None, false, &mutex) };
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        return Ok(());
-    }
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("shellman switcher")
-            .with_inner_size([320.0, 200.0])
-            // The window library shows the window once after its first frame; off screen, that
-            // one frame is never seen, and the switcher hides it at once.
-            .with_position([-32000.0, -32000.0])
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_resizable(false)
-            .with_always_on_top()
-            .with_taskbar(false),
-        // A test copy (SHELLMAN_CONFIG_DIR) keeps its window state beside its settings.
-        persistence_path: shellman_core::config::ui_state_override("switcher"),
-        ..Default::default()
-    };
-    shellman_core::timing::mark("eframe start (window, GL context)");
-    eframe::run_native(
-        "shellman-switcher",
-        options,
-        Box::new(|cc| {
-            shellman_ui::timing::gl_ready(cc.gl.as_deref());
-            theme::install_fonts(&cc.egui_ctx);
-            theme::set_light(cc.egui_ctx.theme() == egui::Theme::Light);
-            theme::apply(&cc.egui_ctx);
-            let look = Appearance::load_or(Appearance::default());
-            look.apply(&cc.egui_ctx);
-            let look_watch = shellman_core::watch::Watcher::new(cc.egui_ctx.clone());
-            if let Some(dir) = appearance::file().and_then(|f| f.parent().map(|p| p.to_path_buf())) {
-                look_watch.set_dirs(vec![dir]);
-            }
-            let mut hwnd = 0;
-            let mut glass = false;
-            if let Ok(handle) = cc.window_handle() {
-                if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-                    hwnd = win32.hwnd.get();
-                    glass = window::frost_window(windows::Win32::Foundation::HWND(hwnd as *mut _));
-                    shape::never_activate(hwnd);
-                }
-            }
-            let (tx, rx) = std::sync::mpsc::channel();
-            let wake = cc.egui_ctx.clone();
-            let sink = std::sync::Arc::new(move |key| {
-                let _ = tx.send(key);
-                // A hidden window is never painted, so asking for a frame is not enough to open.
-                // Other keys only matter once it is open, and so awake.
-                if matches!(key, keys::Key::Next | keys::Key::Prev) {
-                    shape::post_wake(hwnd);
-                }
-                wake.request_repaint();
-            });
-            // A test copy (SHELLMAN_INSTANCE) installs no keyboard hook, which would fight the
-            // real switcher's for Alt+Tab; it opens and closes itself on a timer instead.
-            let hooked = if instance.is_some() {
-                switcher::DEMO.store(true, std::sync::atomic::Ordering::Relaxed);
-                demo(sink);
-                true
-            } else {
-                keys::start(move |key| sink(key))
-            };
-            if !hooked {
-                return Err("Windows refused the keyboard hook".into());
-            }
-            Ok(Box::new(App {
-                switcher: switcher::Switcher::new(cc.egui_ctx.clone(), hwnd, glass, rx),
-                look,
-                look_watch,
-            }))
-        }),
-    )
-}
-
-struct App {
-    switcher: switcher::Switcher,
-    look: Appearance,
-    look_watch: shellman_core::watch::Watcher,
-}
-
-impl eframe::App for App {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0, 0.0, 0.0, 0.0]
-    }
-
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if !self.look_watch.poll().is_empty() {
-            let look = Appearance::load_or(self.look);
-            if look != self.look {
-                self.look = look;
-                look.apply(ctx);
-            }
+    let mut _single = None;
+    if !preview {
+        shellman_core::timing::init("switcher");
+        // One switcher per session: a second would only fight the first for the keys.
+        // SHELLMAN_INSTANCE names a test copy, which then has its own mutex (and see `demo`).
+        let suffix = instance.as_deref().map(|i| format!("-{i}")).unwrap_or_default();
+        let mutex = HSTRING::from(format!("Local\\shellman-switcher{suffix}"));
+        _single = unsafe { CreateMutexW(None, false, &mutex) }.ok();
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            return;
         }
-        self.switcher.frame(ctx);
     }
+    let mode = if preview {
+        switcher::Mode::Preview
+    } else if instance.is_some() {
+        switcher::Mode::Demo
+    } else {
+        switcher::Mode::Hooked
+    };
+    let _ = shellman_gpui::init_theme();
+    shellman_core::timing::mark("gpui start");
+    gpui::Application::new().run(move |cx: &mut gpui::App| {
+        let opts = SurfaceOptions {
+            title: "shellman switcher",
+            // Sized and placed on each opening; until then out of sight, one pixel in size.
+            rect: [0, 0, 1, 1],
+            layer: Layer::Top,
+            no_activate: true,
+            show: false,
+            backdrop: Backdrop::Transparent,
+        };
+        let opened = surface::open_surface(cx, opts, move |window, cx, hwnd| {
+            switcher::Switcher::new(window, cx, hwnd, mode)
+        });
+        let started = opened.is_ok_and(|handle| {
+            handle
+                .update(cx, |view, _, cx| {
+                    view.begin(cx, |sink| match mode {
+                        // A test copy installs no keyboard hook, which would fight the real
+                        // switcher's for Alt+Tab; it opens and closes itself on a timer instead.
+                        switcher::Mode::Demo => {
+                            demo(sink);
+                            true
+                        }
+                        switcher::Mode::Preview => true,
+                        switcher::Mode::Hooked => keys::start(move |key| sink(key)),
+                    })
+                })
+                .unwrap_or(false)
+        });
+        // No window, or Windows refused the keyboard hook.
+        if !started {
+            cx.quit();
+        }
+    });
 }
 
 /// Stand-in for the keyboard in a test copy: twice, a few seconds apart, as if Alt+Tab were
 /// pressed twice and then Esc; after that the process is left idle to be measured.
-fn demo(sink: std::sync::Arc<impl Fn(keys::Key) + Send + Sync + 'static>) {
+fn demo(sink: Arc<dyn Fn(keys::Key) + Send + Sync>) {
     // `SHELLMAN_TEST_SUMMON=1`: instead, each signal of the named event
     // `Local\shellman-switcher-summon-<instance>` is Tab pressed twice (the panel shows at once),
     // and Esc a second later; for measuring how fast it opens.

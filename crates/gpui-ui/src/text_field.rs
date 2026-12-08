@@ -11,6 +11,7 @@ use gpui::{
     Point, Render, ShapedLine, SharedString, Style, Styled, TextRun, UTF16Selection, UnderlineStyle,
     Window,
 };
+use gpui::prelude::FluentBuilder;
 use std::ops::Range;
 
 #[derive(Clone)]
@@ -40,6 +41,10 @@ pub struct TextField {
     dragging: bool,
     disabled: bool,
     palette: Palette,
+    /// Drawn without its own box, to sit inside a search pill that draws one.
+    bare: bool,
+    /// The text's size in pixels; the window's small size (0.875 rem) when None.
+    text_size: Option<f32>,
 }
 
 impl TextField {
@@ -52,7 +57,24 @@ impl TextField {
             dragging: false,
             disabled: false,
             palette,
+            bare: false,
+            text_size: None,
         }
+    }
+
+    /// Sizes the text at `px` pixels instead of the window's small size (0.875 rem).
+    pub fn set_text_size(&mut self, px: f32) {
+        self.text_size = Some(px);
+    }
+
+    /// Draws the field without its own box, for a pill (`crate::titlebar::search_pill`) that has one.
+    pub fn set_bare(&mut self, bare: bool) {
+        self.bare = bare;
+    }
+
+    /// Whether the field has the keyboard focus.
+    pub fn is_focused(&self, window: &Window) -> bool {
+        !self.disabled && self.focus_handle.is_focused(window)
     }
 
     pub fn text(&self) -> &str {
@@ -262,15 +284,14 @@ impl Render for TextField {
                 }),
             )
             .w_full()
-            .h(px(34.))
-            .px(px(10.))
             .flex()
             .items_center()
-            .rounded(px(7.))
-            .bg(p.surface0)
-            .border_1()
-            .border_color(border)
+            .when(!self.bare, |d| {
+                d.h(px(34.)).px(px(10.)).rounded(px(7.)).bg(p.surface0).border_1().border_color(border)
+            })
+            .when(self.bare, |d| d.h_full())
             .text_sm()
+            .when_some(self.text_size, |d, size| d.text_size(px(size)))
             .text_color(if self.disabled { p.muted } else { p.text })
             .child(FieldText {
                 edit: self.edit.clone(),

@@ -7,7 +7,85 @@
 //! hold the layout to that. Tiles shrink down to a floor; past it, the windows used longest ago
 //! are left out (`capacity`). Nothing scrolls, since a preview can't be clipped.
 
-use egui::{pos2, vec2, Rect};
+/// A point or a size in points.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Vec2 {
+    pub x: f32,
+    pub y: f32,
+}
+
+pub const fn vec2(x: f32, y: f32) -> Vec2 {
+    Vec2 { x, y }
+}
+
+pub const fn pos2(x: f32, y: f32) -> Vec2 {
+    Vec2 { x, y }
+}
+
+/// A rectangle in points, from its top-left `min` to its bottom-right `max`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub min: Vec2,
+    pub max: Vec2,
+}
+
+impl Rect {
+    pub fn from_min_max(min: Vec2, max: Vec2) -> Self {
+        Self { min, max }
+    }
+
+    pub fn from_min_size(min: Vec2, size: Vec2) -> Self {
+        Self { min, max: pos2(min.x + size.x, min.y + size.y) }
+    }
+
+    pub fn from_center_size(center: Vec2, size: Vec2) -> Self {
+        Self::from_min_size(pos2(center.x - size.x / 2.0, center.y - size.y / 2.0), size)
+    }
+
+    pub fn left(&self) -> f32 {
+        self.min.x
+    }
+
+    pub fn right(&self) -> f32 {
+        self.max.x
+    }
+
+    pub fn top(&self) -> f32 {
+        self.min.y
+    }
+
+    #[cfg(test)]
+    pub fn bottom(&self) -> f32 {
+        self.max.y
+    }
+
+    pub fn width(&self) -> f32 {
+        self.max.x - self.min.x
+    }
+
+    pub fn height(&self) -> f32 {
+        self.max.y - self.min.y
+    }
+
+    pub fn center(&self) -> Vec2 {
+        pos2((self.min.x + self.max.x) / 2.0, (self.min.y + self.max.y) / 2.0)
+    }
+
+    /// Grown by `by` on every side.
+    pub fn expand(&self, by: f32) -> Self {
+        Self { min: pos2(self.min.x - by, self.min.y - by), max: pos2(self.max.x + by, self.max.y + by) }
+    }
+
+    #[cfg(test)]
+    pub fn contains_rect(&self, other: Rect) -> bool {
+        self.min.x <= other.min.x && self.min.y <= other.min.y && other.max.x <= self.max.x && other.max.y <= self.max.y
+    }
+
+    /// Moved so that `origin` is its new zero: where it sits inside a parent at `origin`.
+    pub fn relative_to(&self, origin: Vec2) -> Self {
+        Self { min: pos2(self.min.x - origin.x, self.min.y - origin.y), max: pos2(self.max.x - origin.x, self.max.y - origin.y) }
+    }
+}
 
 /// Between islands and around the edge, as everywhere in the islands language.
 pub const GAP: f32 = 12.0;
@@ -46,7 +124,7 @@ pub struct Layout {
 }
 
 /// The room under the header for the tiles.
-fn room(screen: egui::Vec2) -> Rect {
+fn room(screen: Vec2) -> Rect {
     let top = GAP + HEADER_H + GAP;
     Rect::from_min_max(pos2(GAP, top), pos2((screen.x - GAP).max(GAP), (screen.y - GAP).max(top)))
 }
@@ -69,14 +147,14 @@ fn best(room: Rect, n: usize) -> (usize, f32) {
 }
 
 /// The most windows this screen shows; the rest are left out.
-pub fn capacity(screen: egui::Vec2) -> usize {
+pub fn capacity(screen: Vec2) -> usize {
     let room = room(screen);
     (1..=MOST).take_while(|&n| best(room, n).1 >= MIN_PREVIEW_W).last().unwrap_or(1)
 }
 
 /// The overlay for `n` windows on a screen of `screen` points. Call with at most
 /// `capacity(screen)` windows.
-pub fn arrange(n: usize, screen: egui::Vec2) -> Layout {
+pub fn arrange(n: usize, screen: Vec2) -> Layout {
     let header = Rect::from_min_size(pos2(GAP, GAP), vec2((screen.x - 2.0 * GAP).max(0.0), HEADER_H));
     if n == 0 {
         return Layout { header, tiles: Vec::new() };
@@ -160,13 +238,13 @@ pub fn neighbour(tiles: &[Tile], sel: usize, dir: Dir) -> usize {
 mod tests {
     use super::*;
 
-    const FHD: egui::Vec2 = vec2(1920.0, 1080.0);
+    const FHD: Vec2 = vec2(1920.0, 1080.0);
 
     fn apart(a: Rect, b: Rect) -> bool {
         a.right() <= b.left() || b.right() <= a.left() || a.bottom() <= b.top() || b.bottom() <= a.top()
     }
 
-    fn check(l: &Layout, screen: egui::Vec2) {
+    fn check(l: &Layout, screen: Vec2) {
         let room = room(screen);
         for (i, t) in l.tiles.iter().enumerate() {
             assert!(room.expand(0.01).contains_rect(t.outer), "tile {i} in the room under the header");

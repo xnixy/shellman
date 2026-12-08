@@ -1,13 +1,18 @@
 //! The app grid shown while the search box is empty: an optional "most used" row, then every
 //! listed app alphabetically, in rows of icons with names beneath, under small section labels.
 //!
-//! `Grid` is only layout and arrow-key movement (no egui), so it is unit-tested; `show` draws
-//! just the rows in view.
+//! `Grid` is only layout, hit-testing and arrow-key movement (no drawing), so it is
+//! unit-tested; `show` draws just the rows in view.
 
 use crate::fade::Fade;
+use crate::icon::Look;
+use gpui::{div, px, AnyElement, Image, IntoElement, ParentElement, Styled, Window};
 use shellman_core::apps_index::App;
-use shellman_core::thumbs::Thumbs;
-use shellman_ui::theme::{colors, shape};
+use shellman_gpui::access::{id_of, Access, Item, Role};
+use shellman_gpui::icons::GpuiIcons;
+use shellman_ui::theme::shape;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 pub const COLS: usize = 6;
 const CELL_W: f32 = 112.0;
@@ -41,7 +46,7 @@ enum Row {
 
 pub struct Grid {
     rows: Vec<Row>,
-    /// Top of each row in points, and the total height.
+    /// Top of each row in logical pixels, and the total height.
     tops: Vec<f32>,
     height: f32,
 }
@@ -73,7 +78,7 @@ impl Grid {
         }
     }
 
-    /// The grid's full height in points.
+    /// The grid's full height in logical pixels.
     pub fn height(&self) -> f32 {
         self.height
     }
@@ -138,147 +143,174 @@ impl Grid {
     }
 }
 
-/// What the user did in the grid this frame.
-#[derive(Default)]
-pub struct Outcome {
-    /// An app was clicked (index into the list).
-    pub launch: Option<usize>,
-    /// The mouse moved onto a cell.
-    pub hover: Option<Pos>,
-    /// An app was right-clicked (its cell, its index into the list, where the pointer was).
-    pub menu: Option<(Pos, usize, egui::Pos2)>,
+impl Grid {
+    /// How wide a cell is, and where the first column starts, in a grid `width` wide.
+    pub fn columns(width: f32) -> (f32, f32) {
+        let cell_w = CELL_W.min(width / COLS as f32);
+        (cell_w, (width - cell_w * COLS as f32) / 2.0)
+    }
+
+    fn row_height(&self, row: usize) -> f32 {
+        match self.rows.get(row) {
+            Some(Row::Header(_)) => HEADER_H,
+            _ => ROW_H,
+        }
+    }
+
+    /// A cell's box (`[left, top, width, height]`) in a grid `width` wide, from the grid's top.
+    pub fn cell_rect(&self, pos: Pos, width: f32) -> [f32; 4] {
+        let (cell_w, left) = Self::columns(width);
+        let top = self.tops.get(pos.row).copied().unwrap_or(0.0);
+        [left + pos.col as f32 * cell_w, top, cell_w, ROW_H]
+    }
+
+    /// The cell at `x, y` (from the grid's top-left) and its app, if there is one there.
+    pub fn cell_at(&self, x: f32, y: f32, width: f32) -> Option<(Pos, usize)> {
+        let row = self.tops.iter().rposition(|&t| t <= y)?;
+        if y >= self.tops[row] + self.row_height(row) {
+            return None;
+        }
+        let (cell_w, left) = Self::columns(width);
+        if x < left || cell_w <= 0.0 {
+            return None;
+        }
+        let pos = Pos { row, col: ((x - left) / cell_w) as usize };
+        self.app_at(pos).map(|app| (pos, app))
+    }
 }
 
-/// Draw the rows in view. `reveal` scrolls the selected cell into view (after arrow keys).
+/// What one frame of the grid shows: where it is, how far it is scrolled, what is selected and
+/// under the pointer, and the fade at its bottom edge.
+pub struct View {
+    /// The grid's top-left in the window, for the screen reader.
+    pub origin: (f32, f32),
+    pub width: f32,
+    pub height: f32,
+    pub scroll: f32,
+    pub selected: Pos,
+    pub hovered: Option<Pos>,
+    pub fade: Fade,
+}
+
+/// Each app's name, wrapped to fit under its icon: measured once per name and cell width.
+#[derive(Default)]
+pub struct Labels {
+    width: f32,
+    lines: HashMap<usize, Vec<String>>,
+}
+
+impl Labels {
+    pub fn clear(&mut self) {
+        self.lines.clear();
+    }
+}
+
+/// Draw the rows in view, and describe them to a screen reader.
 #[allow(clippy::too_many_arguments)]
 pub fn show(
-    ui: &mut egui::Ui,
     grid: &Grid,
     apps: &[App],
-    selected: Pos,
-    thumbs: &mut Thumbs,
-    fade: Fade,
-    reveal: bool,
-    reset_scroll: bool,
-) -> Outcome {
-    let mut out = Outcome::default();
-    let mut area = egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
-    if reset_scroll {
-        area = area.vertical_scroll_offset(0.0);
+    view: &View,
+    icons: &mut GpuiIcons,
+    look: &Look,
+    labels: &mut Labels,
+    access: &mut Access,
+    window: &mut Window,
+) -> Vec<AnyElement> {
+    let mut out = Vec::new();
+    let (cell_w, left) = Grid::columns(view.width);
+    if (labels.width - cell_w).abs() > 0.01 {
+        labels.width = cell_w;
+        labels.lines.clear();
     }
-    area.show_viewport(ui, |ui, view| {
-        let width = ui.available_width();
-        let origin = ui.cursor().min;
-        ui.allocate_space(egui::vec2(width, grid.height));
-        let cell_w = CELL_W.min(width / COLS as f32);
-        let left = (width - cell_w * COLS as f32) / 2.0;
-        let moved = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
-        for (r, row) in grid.rows.iter().enumerate() {
-            let top = grid.tops[r];
-            let h = match row {
-                Row::Header(_) => HEADER_H,
-                Row::Items(_) => ROW_H,
-            };
-            if top + h < view.min.y || top > view.max.y {
-                continue;
+    let p = look.palette;
+    let (ox, oy) = view.origin;
+    for (r, row) in grid.rows.iter().enumerate() {
+        let top = grid.tops[r] - view.scroll;
+        let h = grid.row_height(r);
+        if top + h < 0.0 || top > view.height {
+            continue;
+        }
+        match row {
+            Row::Header(title) => {
+                let rect = [left + 10.0, top, view.width - 2.0 * left - 20.0, HEADER_H];
+                let title = *title;
+                view.fade.place(rect, &|| crate::section::label(title, HEADER_H, &p), &mut out);
+                access.item(Item::new(id_of(("header", r)), [ox + rect[0], oy + rect[1], rect[2], rect[3]], Role::Label, title));
             }
-            match row {
-                Row::Header(title) => {
-                    let rect = egui::Rect::from_min_size(
-                        origin + egui::vec2(left + 10.0, top),
-                        egui::vec2(width - 2.0 * left - 20.0, HEADER_H),
+            Row::Items(items) => {
+                for (col, &index) in items.iter().enumerate() {
+                    let Some(app) = apps.get(index) else { continue };
+                    let pos = Pos { row: r, col };
+                    let rect = [left + col as f32 * cell_w, top, cell_w, ROW_H];
+                    let selected = pos == view.selected;
+                    // The search field keeps the keyboard; arrows move the selection, which a
+                    // screen reader sees as this tile's selected state.
+                    access.item(
+                        Item::new(id_of(("cell", r, col)), [ox + rect[0], oy + rect[1], rect[2], rect[3]], Role::ListItem, app.name.clone())
+                            .selected(selected),
                     );
-                    fade.paint(ui, rect, |p| crate::section::label(p, rect, title));
-                    let resp = ui.interact(rect, egui::Id::new(("header", r)), egui::Sense::hover());
-                    shellman_ui::theme::speak(&resp, egui::WidgetType::Label, || title.to_string());
-                }
-                Row::Items(items) => {
-                    for (col, &index) in items.iter().enumerate() {
-                        let rect = egui::Rect::from_min_size(
-                            origin + egui::vec2(left + col as f32 * cell_w, top),
-                            egui::vec2(cell_w, ROW_H),
-                        );
-                        let pos = Pos { row: r, col };
-                        let resp = ui.interact(rect, egui::Id::new(("cell", r, col)), egui::Sense::click());
-                        // The search field keeps the keyboard; arrows move the selection, which
-                        // a screen reader sees as this tile's selected state.
-                        shellman_ui::theme::speak_selected(&resp, egui::WidgetType::SelectableLabel, pos == selected, || apps[index].name.clone());
-                        if resp.clicked() {
-                            out.launch = Some(index);
-                        }
-                        if resp.secondary_clicked() {
-                            out.menu = Some((pos, index, resp.interact_pointer_pos().unwrap_or(rect.center())));
-                        }
-                        if resp.hovered() && moved {
-                            out.hover = Some(pos);
-                        }
-                        let is_selected = pos == selected;
-                        if is_selected && reveal {
-                            ui.scroll_to_rect(rect, None);
-                        }
-                        let lines = name_lines(ui, &apps[index].grid_label(), cell_w - 12.0);
-                        let hovered = resp.hovered();
-                        fade.paint(ui, rect, |p| {
-                            draw_cell(p, rect, &apps[index], &lines, is_selected, hovered, thumbs)
-                        });
-                    }
+                    let lines = labels
+                        .lines
+                        .entry(index)
+                        .or_insert_with(|| name_lines(window, &app.grid_label(), cell_w - 12.0))
+                        .clone();
+                    let image = crate::icon::image(app, icons, look);
+                    let hovered = view.hovered == Some(pos);
+                    let make = || cell(app, image.clone(), &lines, cell_w, selected, hovered, look);
+                    view.fade.place(rect, &make, &mut out);
                 }
             }
         }
-    });
+    }
     out
 }
 
 /// The name as up to two lines that fit `width`.
-fn name_lines(ui: &egui::Ui, name: &str, width: f32) -> Vec<String> {
-    let fits = |s: &str| {
-        let font = egui::FontId::proportional(LABEL_SIZE);
-        ui.fonts(|f| f.layout_no_wrap(s.to_owned(), font, egui::Color32::WHITE).size().x) <= width
-    };
+fn name_lines(window: &Window, name: &str, width: f32) -> Vec<String> {
+    let fits = |s: &str| crate::results::text_width(window, s, LABEL_SIZE) <= width;
     crate::label::wrap(name, 2, &fits)
 }
 
-fn draw_cell(
-    p: &egui::Painter,
-    rect: egui::Rect,
-    app: &App,
-    lines: &[String],
-    selected: bool,
-    hovered: bool,
-    thumbs: &mut Thumbs,
-) {
-    let c = colors();
-    let inner = rect.shrink2(egui::vec2(2.0, 0.0));
-    // Glasshouse's chosen tile: the field fill inside a hairline, ordinary text on it (the accent
-    // is kept for what is on). High contrast: a highlight outline around ordinary text for the
-    // selected tile, a text outline for hover, never a fill.
-    let ink = c.text;
-    let radius = shape::corner(shape::TILE);
-    let (soft, soft_hover, line) = shellman_ui::chips::soft_colors(c.light);
-    if c.high_contrast && (selected || hovered) {
-        let stroke = if selected { egui::Stroke::new(2.0_f32, c.row_selected) } else { egui::Stroke::new(1.0_f32, c.text) };
-        p.rect_stroke(inner, radius, stroke, egui::StrokeKind::Inside);
+/// One cell, filling its box.
+fn cell(app: &App, image: Option<Arc<Image>>, lines: &[String], cell_w: f32, selected: bool, hovered: bool, look: &Look) -> AnyElement {
+    let p = &look.palette;
+    // The selected tile: the accent wash inside an accent hairline, ordinary text on it. High
+    // contrast: a highlight outline around ordinary text for the selected tile, a text outline for
+    // hover, never a fill.
+    let mut tile = div().absolute().left(px(2.0)).top_0().w(px(cell_w - 4.0)).h(px(ROW_H)).rounded(px(shape::TILE));
+    if p.high_contrast && selected {
+        tile = tile.border_2().border_color(p.accent);
+    } else if p.high_contrast && hovered {
+        tile = tile.border_1().border_color(p.text);
     } else if selected {
-        p.rect(inner, radius, soft_hover, line, egui::StrokeKind::Inside);
+        tile = tile.bg(p.accent_bg).border_1().border_color(p.accent_border);
     } else if hovered {
-        p.rect_filled(inner, radius, soft);
+        tile = tile.bg(p.row_hover);
     }
-    let icon = egui::Rect::from_center_size(
-        egui::pos2(rect.center().x, rect.top() + 10.0 + ICON / 2.0),
-        egui::Vec2::splat(ICON),
-    );
-    crate::icon::paint(p, icon, app, thumbs);
-    for (i, line) in lines.iter().enumerate() {
-        p.text(
-            egui::pos2(rect.center().x, icon.bottom() + 7.0 + i as f32 * 16.0),
-            egui::Align2::CENTER_TOP,
-            line,
-            egui::FontId::proportional(LABEL_SIZE),
-            ink,
-        );
-    }
+    let icon_left = (cell_w - ICON) / 2.0;
+    let icon = div()
+        .absolute()
+        .left(px(icon_left))
+        .top(px(10.0))
+        .w(px(ICON))
+        .h(px(ICON))
+        .child(crate::icon::element(app, image, ICON, look));
+    let names = lines.iter().enumerate().map(|(i, line)| {
+        div()
+            .absolute()
+            .left_0()
+            .top(px(10.0 + ICON + 7.0 + i as f32 * 16.0))
+            .w(px(cell_w))
+            .flex()
+            .justify_center()
+            .whitespace_nowrap()
+            .text_size(px(LABEL_SIZE))
+            .line_height(px(16.0))
+            .text_color(p.text)
+            .child(line.clone())
+    });
+    div().size_full().relative().child(tile).child(icon).children(names).into_any_element()
 }
 
 #[cfg(test)]
@@ -351,6 +383,20 @@ mod tests {
         assert_eq!(g.step(p(1, 1), Dir::Right), p(3, 0));
         assert_eq!(g.step(p(3, 0), Dir::Left), p(1, 1));
         assert_eq!(g.step(p(1, 1), Dir::Left), p(1, 0));
+    }
+
+    #[test]
+    fn the_pointer_finds_its_cell() {
+        let g = Grid::new(&all(15), &[]);
+        let width = COLS as f32 * CELL_W + 40.0;
+        let [x, y, w, h] = g.cell_rect(p(2, 3), width);
+        assert_eq!(g.cell_at(x + w / 2.0, y + h / 2.0, width), Some((p(2, 3), 9)));
+        // The header, the margin left of the first column, and past the last icon of a row.
+        assert_eq!(g.cell_at(x, HEADER_H / 2.0, width), None);
+        assert_eq!(g.cell_at(10.0, y + 1.0, width), None);
+        let [x, y, ..] = g.cell_rect(p(3, 4), width);
+        assert_eq!(g.cell_at(x + 1.0, y + 1.0, width), None);
+        assert_eq!(g.cell_at(x, g.height() + 50.0, width), None);
     }
 
     #[test]

@@ -265,7 +265,8 @@ fn remove_shortcuts(env: &Env, dry: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// The folders eframe keeps the apps' window state in, under `%APPDATA%` (their app ids).
+/// The folders earlier versions kept the apps' window state in, under `%APPDATA%` (their app
+/// ids); uninstalling still removes them.
 pub const STATE_IDS: [&str; 11] = [
     "shellman-bar",
     "shellman-control",

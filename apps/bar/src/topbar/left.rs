@@ -2,9 +2,12 @@
 //! its window title, muted).
 
 use super::{highlight, layout, open_start, Front};
+use crate::geom::{pos2, vec2, Pos2, Rect, Vec2};
+use crate::ui::paint::{theme, with_alpha};
+use crate::ui::{Font, Sense, Ui};
+use gpui::Rgba;
 use shellman_core::system::app_name;
-use shellman_ui::theme::{colors, semibold_font, with_alpha};
-use shellman_ui::widgets::draw_text;
+use shellman_gpui::access::Role;
 
 /// The launcher mark's size and the round highlight behind it, in points.
 const MARK: f32 = 14.0;
@@ -23,57 +26,55 @@ const PAD: f32 = 16.0;
 
 /// The launcher mark, then the app in front and its window title, in `row`, the island ending by
 /// `limit`. Returns the island.
-pub fn draw(ui: &mut egui::Ui, bar: egui::Rect, row: egui::Rect, front: Option<Front>, limit: f32) -> egui::Rect {
-    let c = colors();
+pub fn draw(ui: &mut Ui, bar: Rect, row: Rect, front: Option<Front>, limit: f32) -> Rect {
+    let c = theme();
     let left = bar.left() + layout::SIDE;
-    let center = egui::pos2(left + MARK_X, row.center().y);
+    let center = pos2(left + MARK_X, row.center().y);
     // The click area also takes the corner of the screen around the island, so a flick into the
     // corner opens the launcher, as it did when the bar was a strip.
-    let button = egui::Rect::from_min_max(bar.min, egui::pos2(center.x + ROUND / 2.0, row.bottom()));
-    let resp = ui
-        .interact(button, egui::Id::new("launcher"), egui::Sense::click())
-        .on_hover_text("Start (right-click for settings)");
-    shellman_ui::theme::speak(&resp, egui::WidgetType::Button, || "Start".to_owned());
+    let button = Rect::from_min_max(bar.min, pos2(center.x + ROUND / 2.0, row.bottom()));
+    let resp = ui.interact(button, "launcher", Sense::Click);
+    ui.tooltip(&resp, "Start (right-click for settings)");
+    ui.speak(&resp, Role::Button, || "Start".to_owned());
     if resp.hovered() || resp.is_pointer_button_down_on() {
-        let round = egui::Rect::from_center_size(center, egui::Vec2::splat(ROUND));
-        highlight(ui, round, &resp, (ROUND / 2.0) as u8);
+        let round = Rect::from_center_size(center, Vec2::splat(ROUND));
+        highlight(ui, round, &resp, ROUND / 2.0);
     }
     // The text colour, never the accent: a dark accent would make the mark vanish.
-    paint_launcher_mark(ui.painter(), center, MARK / 12.5, with_alpha(c.text, 230));
+    paint_launcher_mark(ui, center, MARK / 12.5, with_alpha(c.text, 230));
     if resp.clicked() {
         open_start();
     }
     if resp.secondary_clicked() {
         shellman_core::sibling::start("settings");
     }
-    let island = |right: f32| egui::Rect::from_x_y_ranges(left..=right.max(left + 2.0 * ISLAND_HALF), row.y_range());
+    let island = |right: f32| Rect::from_x_y_ranges(left..=right.max(left + 2.0 * ISLAND_HALF), row.y_range());
     let Some(front) = front else { return island(left + 2.0 * ISLAND_HALF) };
     let w = front.window;
     let text_limit = limit - PAD;
     let mut x = center.x + ROUND / 2.0 + ICON_GAP;
-    if let Some((texture, _)) = front.icon {
+    if let Some(image) = front.icon {
         if x + ICON <= text_limit {
-            let r = egui::Rect::from_min_size(egui::pos2(x, row.center().y - ICON / 2.0), egui::Vec2::splat(ICON));
-            let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
-            ui.painter().image(texture, r, uv, egui::Color32::WHITE);
+            let r = Rect::from_min_size(pos2(x, row.center().y - ICON / 2.0), Vec2::splat(ICON));
+            ui.image(r, image, 0.0);
             x += ICON + NAME_GAP;
         }
     }
     let name = app_name::display_name(&w.app_id, w.exe.as_deref());
-    let font = semibold_font(14.0);
-    let name_w = ui.fonts(|f| f.layout_no_wrap(name.clone(), font.clone(), c.text)).size().x;
-    let name_rect = egui::Rect::from_min_max(egui::pos2(x, row.top()), egui::pos2((x + name_w + 1.0).min(text_limit), row.bottom()));
-    draw_text(ui, name_rect, &name, font, c.text, false);
+    let font = Font::semibold(14.0);
+    let name_w = ui.text_width(&name, font);
+    let name_rect = Rect::from_min_max(pos2(x, row.top()), pos2((x + name_w + 1.0).min(text_limit), row.bottom()));
+    ui.text_in(name_rect, &name, font, c.text, false);
     let mut end = name_rect.right();
     if let Some(title) = clean_title(&w.title, &name) {
         let left = name_rect.right() + TITLE_GAP;
-        let font = egui::FontId::proportional(14.0);
-        let title_w = ui.fonts(|f| f.layout_no_wrap(title.to_owned(), font.clone(), c.muted)).size().x;
+        let font = Font::new(14.0);
+        let title_w = ui.text_width(title, font);
         let right = (left + title_w + 1.0).min(text_limit);
         if right - left > 24.0 {
-            let r = egui::Rect::from_min_max(egui::pos2(left, row.top()), egui::pos2(right, row.bottom()));
+            let r = Rect::from_min_max(pos2(left, row.top()), pos2(right, row.bottom()));
             // Cut with an ellipsis when it does not fit.
-            draw_text(ui, r, title, font, c.muted, false);
+            ui.text_in(r, title, font, c.muted, false);
             end = right;
         }
     }
@@ -104,10 +105,10 @@ fn clean_title<'a>(title: &'a str, name: &str) -> Option<&'a str> {
 
 /// Four small squares: the launcher's mark, drawn so it doesn't depend on a font glyph. `scale`
 /// 1.0 is 12.5 points across.
-pub fn paint_launcher_mark(painter: &egui::Painter, center: egui::Pos2, scale: f32, color: egui::Color32) {
+pub fn paint_launcher_mark(ui: &mut Ui, center: Pos2, scale: f32, color: Rgba) {
     for (dx, dy) in [(-3.5, -3.5), (3.5, -3.5), (-3.5, 3.5), (3.5, 3.5)] {
-        let sq = egui::Rect::from_center_size(center + egui::vec2(dx, dy) * scale, egui::Vec2::splat(5.5 * scale));
-        painter.rect_filled(sq, egui::CornerRadius::same((2.0 * scale).round() as u8), color);
+        let sq = Rect::from_center_size(center + vec2(dx, dy) * scale, Vec2::splat(5.5 * scale));
+        ui.fill(sq, (2.0 * scale).round(), color);
     }
 }
 

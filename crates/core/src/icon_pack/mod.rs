@@ -1,9 +1,10 @@
 //! Icon packs: the user picks a pack once and every app icon shellman draws comes from it when it
 //! has a match, and from the app itself when it does not.
 //!
-//! Every app calls `resolve` (through `Thumbs`, which all icon drawing goes through) and gets the
-//! file to draw instead of the app's own, or none. The pack is read once into an index on a
-//! background thread; until it is ready, and for apps it has nothing for, the real icon shows.
+//! Every app calls `resolve` (the shared GPUI icon cache, `shellman_gpui::icons`, does it for all
+//! icon drawing) and gets the file to draw instead of the app's own, or none. The pack is read
+//! once into an index on a background thread; until it is ready, and for apps it has nothing
+//! for, the real icon shows.
 //! `icons.json` is looked at again at most twice a second, and a change (made by Settings, in
 //! another process) bumps `generation`, so whoever caches by it starts afresh.
 
@@ -383,14 +384,14 @@ mod tests {
         let made = PackIndex::build(&dir, None);
         assert!(decide(&s, Some(&made), &own, &keys(&own)).unwrap().ends_with("shellman-files.svg"));
         let _ = std::fs::remove_dir_all(dir);
-        // Islands has every one the dock and launcher show.
-        let islands = builtin::index();
+        // Neon has none: shellman's apps keep their own icons (`crates/icons`) under it.
+        let neon = builtin::index();
         for exe in ["shellman-files", "shellman-settings", "shellman-tasks", "shellman-terminal", "shellman-launcher", "shellman-control"] {
             let path = format!(r"C:\Programs\shellman\{exe}.exe");
-            let a = AppRef { id: &path, exe: Some(Path::new(&path)), name: None };
-            assert!(decide(&s, Some(&islands), &a, &keys(&a)).is_some(), "{exe}");
+            let a = AppRef { id: &path, exe: Some(Path::new(&path)), name: Some("Files") };
+            assert_eq!(decide(&s, Some(&neon), &a, &keys(&a)), None, "{exe}");
         }
-        assert!(islands.get_exact("user-trash").is_some() && islands.get_exact("user-trash-full").is_some());
+        assert!(neon.get_exact("user-trash").is_some() && neon.get_exact("user-trash-full").is_some());
         assert!(is_shellmans_own(&AppRef { id: r"c:\x\shellman-bar.exe", exe: None, name: None }));
         assert!(!is_shellmans_own(&app(r"C:\x\firefox.exe")));
         assert!(!is_shellmans_own(&app(r"C:\x\shellman-.exe")));

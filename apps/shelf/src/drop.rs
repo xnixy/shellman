@@ -50,12 +50,13 @@ impl Shared {
 
 pub struct Target {
     pub shared: Arc<Mutex<Shared>>,
-    pub ctx: egui::Context,
+    /// Wakes the shelf, to show "Keep" or carry out a drop.
+    pub wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Target {
     fn update(&self, offer: Option<&Offer>, pt: (i32, i32), keys: u32, allowed: u32) -> Answer {
-        let mut s = self.shared.lock().unwrap();
+        let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(o) = offer {
             s.offer = o.clone();
         }
@@ -63,7 +64,7 @@ impl Target {
         let hovering = a.effect != NONE;
         if s.hovering != hovering {
             s.hovering = hovering;
-            self.ctx.request_repaint_of(egui::ViewportId::ROOT);
+            (self.wake)();
         }
         a
     }
@@ -79,14 +80,14 @@ impl Handler for Target {
     }
 
     fn leave(&self) {
-        let mut s = self.shared.lock().unwrap();
+        let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         s.hovering = false;
         s.offer = Offer::default();
-        self.ctx.request_repaint_of(egui::ViewportId::ROOT);
+        (self.wake)();
     }
 
     fn dropped(&self, payload: Payload, pt: (i32, i32), keys: u32, allowed: u32) -> u32 {
-        let mut s = self.shared.lock().unwrap();
+        let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let offer = match &payload {
             Payload::Files(f) => Offer { files: f.clone(), ..Default::default() },
             Payload::Image(_) => Offer { image: true, ..Default::default() },
@@ -99,7 +100,7 @@ impl Handler for Target {
         if effect != NONE {
             s.dropped.push((payload, effect));
         }
-        self.ctx.request_repaint_of(egui::ViewportId::ROOT);
+        (self.wake)();
         effect
     }
 }

@@ -42,8 +42,9 @@ pub struct Bin {
 }
 
 impl Bin {
-    pub fn new(ctx: egui::Context) -> Self {
-        let bin = Self { watcher: Watcher::new(ctx), shared: Arc::default() };
+    pub fn new() -> Self {
+        // A change in a bin folder wakes the host, whose frame polls (see `poll`).
+        let bin = Self { watcher: Watcher::notify(crate::host::request_frame), shared: Arc::default() };
         bin.refresh();
         bin
     }

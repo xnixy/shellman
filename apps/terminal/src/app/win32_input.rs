@@ -4,15 +4,15 @@
 //! programs see exactly what was pressed, as in a console window: PSReadLine's Shift+arrow
 //! selection and its own Ctrl+C copy, Ctrl+Alt combinations, key releases.
 //!
-//! egui only reports keys it knows and no releases or scan codes, so the window's messages are
-//! read first, in a subclass of the window procedure: `WM_KEYDOWN`/`UP` (and the `SYS` ones) and
-//! the `WM_CHAR`s Windows makes of them (`TranslateMessage` has already queued those when the key
-//! is handled, so a look at the queue tells whether characters follow, as winit does). The key
-//! events are queued for the shown tab and the messages are kept from egui, except:
+//! The UI library only reports keys it knows and no releases or scan codes, so the window's
+//! messages are read first, in a subclass of the window procedure: `WM_KEYDOWN`/`UP` (and the
+//! `SYS` ones) and the `WM_CHAR`s Windows makes of them (`TranslateMessage` has already queued
+//! those when the key is handled, so a look at the queue tells whether characters follow). The
+//! key events are queued for the shown tab and the messages are kept from GPUI, except:
 //!
 //! - the terminal's own keys (`input::keeps`: its shortcuts, paste, copy of its own selection,
-//!   paging through the history, Alt+F4), which go on to egui as before;
-//! - modifier and lock keys, which go to both (egui tracks modifiers for the mouse and shortcuts);
+//!   paging through the history, Alt+F4), which go on to GPUI as usual;
+//! - modifier and lock keys, which go to both (GPUI tracks modifiers for the mouse and shortcuts);
 //! - input-method keys (`VK_PROCESSKEY`), left to the IME, whose committed text is sent as text.
 
 use crate::keys::{self, Composer, Mods, Next, RawKey};

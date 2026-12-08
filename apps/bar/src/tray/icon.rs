@@ -3,7 +3,8 @@
 //! Apps destroy or replace their icons whenever they like, so each one is converted as soon as
 //! it arrives and the handle is never kept.
 
-use egui::ColorImage;
+use gpui::Image;
+use std::sync::Arc;
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
@@ -11,25 +12,25 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, HICON, ICONINFO};
 
 /// The icon's pixels, or None for a handle that is gone or a black-and-white icon.
-pub fn to_image(icon: isize) -> Option<ColorImage> {
+pub fn to_image(icon: isize) -> Option<Arc<Image>> {
     let mut info = ICONINFO::default();
     unsafe { GetIconInfo(HICON(icon as *mut _), &mut info) }.ok()?;
     let image = if info.hbmColor.is_invalid() {
         None
     } else {
-        pixels(info.hbmColor).map(|(w, h, mut bgra)| {
+        pixels(info.hbmColor).and_then(|(w, h, mut bgra)| {
             // Icons without an alpha channel are opaque except where their mask says otherwise.
-            if bgra.chunks_exact(4).all(|p| p[3] == 0) {
+            if bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
                 let mask = pixels(info.hbmMask).map(|(_, _, m)| m);
-                for (i, p) in bgra.chunks_exact_mut(4).enumerate() {
+                for (i, p) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let transparent = mask.as_ref().is_some_and(|m| m.get(i * 4).is_some_and(|&v| v != 0));
                     p[3] = if transparent { 0 } else { 255 };
                 }
             }
-            for p in bgra.chunks_exact_mut(4) {
+            for p in bgra.as_chunks_mut::<4>().0 {
                 p.swap(0, 2);
             }
-            ColorImage::from_rgba_unmultiplied([w, h], &bgra)
+            shellman_gpui::icons::image_from_rgba(w as u32, h as u32, &bgra)
         })
     };
     unsafe {

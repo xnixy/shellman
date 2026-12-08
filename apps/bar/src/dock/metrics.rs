@@ -4,11 +4,12 @@
 //!
 //! The dock window is as wide as its monitor's band and taller than the glass by `ABOVE`, room
 //! for the name label. It is placed once; as apps come and go only the islands inside it change
-//! (see `shellman_ui::glass::GlassPanel::set_islands_only`), so its icons never jump while a
+//! (see `shape::surface::set_islands`), so its icons never jump while a
 //! resized window catches up with its content. Outside the islands (and the label, while shown)
 //! the window is neither drawn nor clicked.
 
 use super::items::{Item, Section};
+use crate::geom::{pos2, vec2, Rect, Vec2};
 use shellman_core::settings::dock::IconSize;
 use windows::Win32::Foundation::RECT;
 
@@ -87,7 +88,7 @@ pub fn layout(items: &[Item], m: &Metrics) -> (Vec<f32>, f32) {
 /// along the bottom of a window `window` points in size, and with `bin`, the bin's island an
 /// `ISLAND_GAP` to its right. Both stay a little in from the window's sides; when they would not
 /// fit, the apps island moves left and then narrows.
-pub fn islands(window: egui::Vec2, apps_w: f32, bin: bool, m: &Metrics) -> (egui::Rect, Option<egui::Rect>) {
+pub fn islands(window: Vec2, apps_w: f32, bin: bool, m: &Metrics) -> (Rect, Option<Rect>) {
     let bin_w = m.icon + 2.0 * m.pad;
     let extra = if bin { ISLAND_GAP + bin_w } else { 0.0 };
     let room = (window.x - 2.0 * SIDE - extra).max(0.0);
@@ -95,9 +96,9 @@ pub fn islands(window: egui::Vec2, apps_w: f32, bin: bool, m: &Metrics) -> (egui
     let mut left = (window.x - w) / 2.0;
     left = left.min(window.x - SIDE - extra - w).max(SIDE);
     let top = (window.y - m.height).max(0.0);
-    let apps = egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(w, m.height));
+    let apps = Rect::from_min_size(pos2(left, top), vec2(w, m.height));
     let bin = bin.then(|| {
-        egui::Rect::from_min_size(egui::pos2(apps.right() + ISLAND_GAP, top), egui::vec2(bin_w, m.height))
+        Rect::from_min_size(pos2(apps.right() + ISLAND_GAP, top), vec2(bin_w, m.height))
     });
     (apps, bin)
 }
@@ -127,15 +128,15 @@ pub fn pin_gaps(items: &[Item], lefts: &[f32], m: &Metrics) -> Vec<(f32, usize)>
 /// The label for an icon whose centre is `center_x` points from the window's left, `text_w`
 /// points of text, above glass whose top is `glass_top` points down: its pill, in points, kept
 /// inside a window `window_w` points wide.
-pub fn label_rect(center_x: f32, text_w: f32, glass_top: f32, window_w: f32) -> egui::Rect {
+pub fn label_rect(center_x: f32, text_w: f32, glass_top: f32, window_w: f32) -> Rect {
     let w = text_w + 2.0 * 11.0;
     let left = (center_x - w / 2.0).clamp(SIDE, (window_w - SIDE - w).max(SIDE));
     let bottom = glass_top - LABEL_GAP;
-    egui::Rect::from_min_max(egui::pos2(left, bottom - LABEL_H), egui::pos2(left + w, bottom))
+    Rect::from_min_max(pos2(left, bottom - LABEL_H), pos2(left + w, bottom))
 }
 
 /// The part of the window the label needs shown (its pill and shadow), in pixels.
-pub fn label_region(label: egui::Rect, scale: f32) -> RECT {
+pub fn label_region(label: Rect, scale: f32) -> RECT {
     let r = label.expand(LABEL_SHADOW);
     RECT {
         left: (r.left() * scale).floor() as i32,
@@ -221,7 +222,7 @@ mod tests {
     #[test]
     fn the_apps_island_is_centred_and_the_bin_follows() {
         // A 4K monitor at 150%: 2560 pt wide, the window 110 pt tall.
-        let (apps, bin) = islands(egui::vec2(2560.0, 110.0), 400.0, true, &M);
+        let (apps, bin) = islands(vec2(2560.0, 110.0), 400.0, true, &M);
         assert_eq!((apps.left(), apps.right()), (1080.0, 1480.0));
         assert_eq!((apps.top(), apps.bottom()), (40.0, 110.0));
         let bin = bin.unwrap();
@@ -229,17 +230,17 @@ mod tests {
         assert_eq!((bin.width(), bin.height()), (70.0, 70.0));
         assert_eq!(bin.y_range(), apps.y_range());
         // Without a bin, the apps island alone.
-        assert!(islands(egui::vec2(2560.0, 110.0), 400.0, false, &M).1.is_none());
+        assert!(islands(vec2(2560.0, 110.0), 400.0, false, &M).1.is_none());
     }
 
     #[test]
     fn islands_stay_inside_a_narrow_window() {
         // Room for both only once the apps island moves left of centre.
-        let (apps, bin) = islands(egui::vec2(600.0, 110.0), 480.0, true, &M);
+        let (apps, bin) = islands(vec2(600.0, 110.0), 480.0, true, &M);
         assert_eq!(bin.unwrap().right(), 600.0 - SIDE);
         assert_eq!(apps.width(), 480.0);
         // Too wide even then: it narrows, a little in from both sides.
-        let (apps, bin) = islands(egui::vec2(600.0, 110.0), 900.0, true, &M);
+        let (apps, bin) = islands(vec2(600.0, 110.0), 900.0, true, &M);
         assert_eq!(apps.left(), SIDE);
         assert_eq!(bin.unwrap().right(), 600.0 - SIDE);
     }
@@ -255,7 +256,7 @@ mod tests {
         let l = label_rect(995.0, 60.0, ABOVE, 1000.0);
         assert_eq!(l.right(), 1000.0 - SIDE);
         // Its region covers the pill and its shadow, in whole pixels.
-        let r = label_region(egui::Rect::from_min_max(egui::pos2(10.0, 6.0), egui::pos2(50.0, 32.0)), 1.5);
+        let r = label_region(Rect::from_min_max(pos2(10.0, 6.0), pos2(50.0, 32.0)), 1.5);
         assert_eq!(r, RECT { left: 6, top: 0, right: 84, bottom: 57 });
     }
 }

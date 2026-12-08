@@ -1,12 +1,14 @@
 //! Sound: the output volume (its glyph mutes), the outputs with the default one checked (a
-//! click makes another the default), and the microphone's mute.
+//! click makes another the default), and the microphone's mute. What a click does is the
+//! panel's (`Control::click`), which calls back here.
 
-use super::kit::{self, chip, clipped_text, label_font, small_font, CHIP, GAP};
-use egui::{Align2, Pos2, Rect, Sense, Ui, Vec2};
-use shellman_core::system::audio::Sound;
+use super::kit::{self, at, glyph_at, text, Target, Ui, CARD_RADIUS, CHIP, LABEL, LABEL_H, R, ROW_RADIUS, SMALL, SMALL_H};
+use crate::app::Control;
+use gpui::{px, Context, InteractiveElement, StatefulInteractiveElement, Styled};
+use shellman_core::system::audio::{Output, Sound, Volume};
 use shellman_core::system::audio_watch::SoundWatch;
-use shellman_ui::theme::shape::{self, MENU_ROW};
-use shellman_ui::theme::{colors, glyph, icon_font};
+use shellman_gpui::access::Role;
+use shellman_ui::theme::glyph;
 
 const ROW: f32 = 28.0;
 
@@ -26,160 +28,192 @@ impl SoundView {
         self.expanded = false;
     }
 
+    /// Open the list of outputs (`--gpui-preview`).
+    pub fn expand(&mut self) {
+        self.expanded = true;
+    }
+
     pub fn take(&mut self, watch: &SoundWatch) {
         if let Some(sound) = watch.take() {
             self.sound = sound;
         }
     }
 
-    /// True when the "Sound settings" link was clicked.
-    pub fn show(&mut self, ui: &mut Ui, watch: Option<&SoundWatch>) -> bool {
+    /// The level the slider shows: the one being dragged to, else none while muted.
+    pub fn shown(&self) -> f32 {
+        match (self.dragging, self.sound.volume) {
+            (Some(level), _) => level,
+            (None, Some(v)) if !v.muted => v.level,
+            _ => 0.0,
+        }
+    }
+
+    /// The slider moved to `level`.
+    pub fn slide(&mut self, level: f32, watch: Option<&SoundWatch>) {
         let Some(volume) = self.sound.volume else {
+            return;
+        };
+        if self.dragging != Some(level) {
+            self.dragging = Some(level);
+            if let Some(w) = watch {
+                if volume.muted {
+                    w.set_muted(false);
+                }
+                w.set_volume(level);
+            }
+        }
+    }
+
+    /// The slider was let go. True when it had been moved.
+    pub fn release(&mut self) -> bool {
+        let Some(level) = self.dragging.take() else {
             return false;
         };
-        let mut open_settings = false;
-        let c = colors();
-        kit::tile(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(GAP, 8.0);
-            ui.label(egui::RichText::new("Sound").font(label_font()).color(c.text));
-            let shown = if volume.muted { 0.0 } else { self.dragging.unwrap_or(volume.level) };
-            let g = if volume.muted { glyph::MUTED } else { glyph::VOLUME };
-            let out = kit::slider(ui, egui::Id::new("volume"), shown, g, "Volume", Some(if volume.muted { "Unmute" } else { "Mute" }));
-            if let Some(level) = out.value {
-                if self.dragging != Some(level) {
-                    self.dragging = Some(level);
-                    if let Some(w) = watch {
-                        if volume.muted {
-                            w.set_muted(false);
-                        }
-                        w.set_volume(level);
-                    }
-                }
-            }
-            if !out.dragging {
-                if let Some(level) = self.dragging.take() {
-                    // Shown until the next reading, which follows the write.
-                    self.sound.volume = Some(shellman_core::system::audio::Volume { level, muted: false });
-                }
-            }
-            if out.glyph_clicked {
-                if let Some(w) = watch {
-                    w.set_muted(!volume.muted);
-                }
-                if let Some(v) = self.sound.volume.as_mut() {
-                    v.muted = !v.muted;
-                }
-            }
-            if self.sound.outputs.len() > 1 {
-                ui.add_space(2.0);
-                self.outputs(ui, watch);
-            }
-            if let Some(muted) = self.sound.mic_muted {
-                ui.add_space(2.0);
-                self.microphone(ui, muted, watch);
-            }
-            ui.add_space(2.0);
-            open_settings = settings_link(ui, "Sound settings");
-        });
-        open_settings
+        // Shown until the next reading, which follows the write.
+        self.sound.volume = Some(Volume { level, muted: false });
+        true
+    }
+
+    /// The glyph before the slider: mute, or unmute.
+    pub fn toggle_mute(&mut self, watch: Option<&SoundWatch>) {
+        let Some(v) = self.sound.volume.as_mut() else {
+            return;
+        };
+        if let Some(w) = watch {
+            w.set_muted(!v.muted);
+        }
+        v.muted = !v.muted;
+    }
+
+    /// The outputs as listed: folded, only the default one; unfolded, every one, the default
+    /// first.
+    fn listed(&self) -> Vec<&Output> {
+        let default = self.sound.default_output.as_deref();
+        let mut shown: Vec<_> = self.sound.outputs.iter().filter(|o| self.expanded || default == Some(o.id.as_str())).collect();
+        shown.sort_by_key(|o| default != Some(o.id.as_str()));
+        shown
+    }
+
+    /// The output row `i` (as listed) was clicked: the default one folds or unfolds the list;
+    /// another becomes the default, and the list folds again.
+    pub fn pick_output(&mut self, i: usize, watch: Option<&SoundWatch>) {
+        let default = self.sound.default_output.clone();
+        let Some(id) = self.listed().get(i).map(|o| o.id.clone()) else {
+            return;
+        };
+        if default.as_deref() == Some(id.as_str()) {
+            self.expanded = !self.expanded;
+            return;
+        }
+        self.sound.default_output = Some(id.clone());
+        self.expanded = false;
+        if let Some(w) = watch {
+            w.set_default_output(id);
+        }
+    }
+
+    /// The microphone's chip: mute it, or turn it on.
+    pub fn toggle_mic(&mut self, watch: Option<&SoundWatch>) {
+        let Some(muted) = self.sound.mic_muted else {
+            return;
+        };
+        self.sound.mic_muted = Some(!muted);
+        if let Some(w) = watch {
+            w.set_mic_muted(!muted);
+        }
+    }
+
+    /// The volume (its glyph mutes), the outputs, the microphone and the "Sound settings" link.
+    pub fn show(&self, ui: &mut Ui, cx: &mut Context<Control>) {
+        let Some(volume) = self.sound.volume else {
+            return;
+        };
+        let p = ui.p;
+        let scope = ui.scope(8.0);
+        let r = ui.alloc(LABEL_H);
+        ui.add(text(r, "Sound", LABEL, p.text));
+        let g = if volume.muted { glyph::MUTED } else { glyph::VOLUME };
+        let glyph_name = if volume.muted { "Unmute" } else { "Mute" };
+        kit::slider(ui, cx, Target::Volume, self.shown(), g, "Volume", Some(glyph_name));
+        if self.sound.outputs.len() > 1 {
+            ui.space(2.0);
+            self.outputs(ui, cx);
+        }
+        if let Some(muted) = self.sound.mic_muted {
+            ui.space(2.0);
+            microphone(ui, cx, muted);
+        }
+        ui.space(2.0);
+        kit::link(ui, cx, Target::SoundLink, "Sound settings");
+        ui.end(scope);
     }
 
     /// The outputs. Folded, only the default one shows, with a chevron; unfolded, every one,
-    /// the default checked. Choosing one makes it the default and folds the list again.
-    fn outputs(&mut self, ui: &mut Ui, watch: Option<&SoundWatch>) {
-        let c = colors();
-        let default = self.sound.default_output.clone();
-        let mut chosen = None;
-        let mut toggle = false;
-        // The default first: its row (with the chevron) folds and unfolds the list.
-        let mut shown: Vec<_> = self
-            .sound
-            .outputs
-            .iter()
-            .filter(|o| self.expanded || default.as_deref() == Some(o.id.as_str()))
-            .collect();
-        shown.sort_by_key(|o| default.as_deref() != Some(o.id.as_str()));
-        let frame = if self.expanded && !c.high_contrast {
-            egui::Frame::new()
-                .fill(c.surface0)
-                .stroke(egui::Stroke::new(1.0_f32, c.hairline))
-                .corner_radius(shape::corner(shape::SHELL_CARD))
-                .inner_margin(egui::Margin::symmetric(6, 4))
-        } else {
-            egui::Frame::new()
-        };
-        frame.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            for (i, o) in shown.iter().enumerate() {
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW), Sense::click());
-                let is_default = default.as_deref() == Some(o.id.as_str());
-                let expanded = self.expanded;
-                shellman_ui::theme::speak_selected(&resp, egui::WidgetType::SelectableLabel, is_default, || {
-                    output_name(&o.name, i == 0, expanded)
-                });
-                let back = rect.expand2(Vec2::new(4.0, 0.0));
-                let row_r = shape::SHELL_MENU_ROW;
-                shellman_ui::theme::focus_ring(ui, &resp, back, row_r);
-                if resp.hovered() {
-                    ui.painter().rect_filled(back, shape::corner(row_r), kit::row_hover());
-                }
-                shellman_ui::theme::contrast_outline(ui, back, row_r, resp.hovered(), false);
-                if is_default && self.expanded {
-                    let at = Pos2::new(rect.left() + 8.0, rect.center().y);
-                    ui.painter().text(at, Align2::CENTER_CENTER, glyph::CHECK, icon_font(12.0), c.text);
-                }
-                if i == 0 {
-                    let g = if self.expanded { glyph::SORT_UP } else { glyph::SORT_DOWN };
-                    let at = Pos2::new(rect.right() - 8.0, rect.center().y);
-                    ui.painter().text(at, Align2::CENTER_CENTER, g, icon_font(10.0), c.muted);
-                }
-                let color = if is_default { c.text } else { c.muted };
-                let left = rect.left() + if self.expanded { 24.0 } else { 0.0 };
-                clipped_text(ui, Pos2::new(left, rect.center().y), Align2::LEFT_CENTER, &o.name, label_font(), color, rect.right() - 24.0 - left);
-                if resp.clicked() {
-                    if is_default {
-                        toggle = true;
-                    } else {
-                        chosen = Some(o.id.clone());
-                    }
-                }
+    /// the default checked, on a card of their own.
+    fn outputs(&self, ui: &mut Ui, cx: &mut Context<Control>) {
+        let p = ui.p;
+        let default = self.sound.default_output.as_deref();
+        let card = self.expanded && !p.high_contrast;
+        let (mx, my) = if card { (6.0, 4.0) } else { (0.0, 0.0) };
+        let under = ui.mark();
+        let top = ui.y;
+        let (left, width) = (ui.left, ui.width);
+        ui.left += mx;
+        ui.width -= 2.0 * mx;
+        ui.space(my);
+        for (i, o) in self.listed().into_iter().enumerate() {
+            let rect = ui.alloc(ROW);
+            let is_default = default == Some(o.id.as_str());
+            let t = Target::Output(i);
+            let back = rect.expand(4.0, 0.0);
+            let (hover_fill, text_c, hc) = (p.row_hover, p.text, p.high_contrast);
+            let row = at(back)
+                .id(("output", i))
+                .rounded(px(ROW_RADIUS))
+                .hover(move |s| if hc { s.border_1().border_color(text_c) } else { s.bg(hover_fill) })
+                .on_click(kit::click(cx, t));
+            ui.add(row);
+            if is_default && self.expanded {
+                ui.add(glyph_at(R::centered(rect.x + 8.0, rect.cy(), 16.0, 16.0), glyph::CHECK, 12.0, p.text));
             }
-        });
-        if toggle {
-            self.expanded = !self.expanded;
+            if i == 0 {
+                let g = if self.expanded { glyph::SORT_UP } else { glyph::SORT_DOWN };
+                ui.add(glyph_at(R::centered(rect.right() - 8.0, rect.cy(), 16.0, 16.0), g, 10.0, p.muted));
+            }
+            let color = if is_default { p.text } else { p.muted };
+            let name_left = rect.x + if self.expanded { 24.0 } else { 0.0 };
+            ui.add(text(R::new(name_left, rect.y, (rect.right() - 24.0 - name_left).max(1.0), rect.h), o.name.clone(), LABEL, color));
+            ui.focusable(t, back, ROW_RADIUS);
+            let expanded = self.expanded;
+            ui.speak(t, back, Role::ListItem, || output_name(&o.name, i == 0, expanded), |item| item.selected(is_default));
         }
-        if let Some(id) = chosen {
-            self.sound.default_output = Some(id.clone());
-            self.expanded = false;
-            if let Some(w) = watch {
-                w.set_default_output(id);
-            }
+        let bottom = ui.last_bottom + my;
+        ui.left = left;
+        ui.width = width;
+        ui.last_bottom = bottom;
+        ui.y = bottom + ui.spacing;
+        if card {
+            let r = R::new(left, top, width, bottom - top);
+            ui.add_under(under, at(r).rounded(px(CARD_RADIUS)).bg(p.surface0).border_1().border_color(p.border));
         }
     }
+}
 
-    /// The microphone: a chip that mutes it, and its state.
-    fn microphone(&mut self, ui: &mut Ui, muted: bool, watch: Option<&SoundWatch>) {
-        let c = colors();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), CHIP), Sense::hover());
-        let center = Pos2::new(rect.left() + CHIP / 2.0, rect.center().y);
-        let resp = ui.interact(Rect::from_center_size(center, Vec2::splat(CHIP)), egui::Id::new("mic"), Sense::click());
-        // A switch (a checkbox stands in): checked while the microphone is on.
-        shellman_ui::theme::speak_selected(&resp, egui::WidgetType::Checkbox, !muted, || "Microphone".to_owned());
-        shellman_ui::theme::focus_ring(ui, &resp, resp.rect, CHIP / 2.0);
-        let g = if muted { glyph::MICROPHONE_OFF } else { glyph::MICROPHONE };
-        chip(ui, center, g, !muted, resp.hovered());
-        let left = rect.left() + CHIP + 10.0;
-        let width = rect.right() - left;
-        clipped_text(ui, Pos2::new(left, rect.center().y - 1.0), Align2::LEFT_BOTTOM, "Microphone", label_font(), c.text, width);
-        let state = if muted { "Muted" } else { "On" };
-        clipped_text(ui, Pos2::new(left, rect.center().y + 1.0), Align2::LEFT_TOP, state, small_font(), c.muted, width);
-        if resp.clicked() {
-            self.sound.mic_muted = Some(!muted);
-            if let Some(w) = watch {
-                w.set_mic_muted(!muted);
-            }
-        }
-    }
+/// The microphone: a chip that mutes it, and its state.
+fn microphone(ui: &mut Ui, cx: &mut Context<Control>, muted: bool) {
+    let p = ui.p;
+    let rect = ui.alloc(CHIP);
+    let chip_r = R::new(rect.x, rect.y, CHIP, CHIP);
+    let g = if muted { glyph::MICROPHONE_OFF } else { glyph::MICROPHONE };
+    ui.add(kit::chip(&p, chip_r, g, !muted).id("mic").on_click(kit::click(cx, Target::Mic)));
+    ui.focusable(Target::Mic, chip_r, kit::CONTROL_RADIUS);
+    // A switch (a checkbox stands in): checked while the microphone is on.
+    ui.speak(Target::Mic, chip_r, Role::CheckBox, || "Microphone".to_owned(), |i| i.selected(!muted));
+    let left = rect.x + CHIP + 10.0;
+    let width = rect.right() - left;
+    ui.add(text(R::new(left, rect.cy() - 1.0 - LABEL_H, width, LABEL_H), "Microphone", LABEL, p.text));
+    let state = if muted { "Muted" } else { "On" };
+    ui.add(text(R::new(left, rect.cy() + 1.0, width, SMALL_H), state, SMALL, p.muted));
 }
 
 /// What a screen reader reads for an output row: its name, and for the first row (which folds
@@ -192,27 +226,40 @@ pub fn output_name(name: &str, first: bool, expanded: bool) -> String {
     }
 }
 
-/// A small link under a view's controls that opens our settings on that view's page.
-pub(super) fn settings_link(ui: &mut Ui, text: &str) -> bool {
-    let c = colors();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW), Sense::click());
-    shellman_ui::theme::speak(&resp, egui::WidgetType::Link, || text.to_owned());
-    let back = rect.expand2(Vec2::new(4.0, 0.0));
-    shellman_ui::theme::focus_ring(ui, &resp, back, MENU_ROW);
-    if resp.hovered() {
-        ui.painter().rect_filled(back, shape::corner(MENU_ROW), kit::row_hover());
-    }
-    shellman_ui::theme::contrast_outline(ui, back, MENU_ROW, resp.hovered(), false);
-    let color = if resp.hovered() { c.text } else { c.muted };
-    let at = Pos2::new(rect.right() - 8.0, rect.center().y);
-    ui.painter().text(at, Align2::CENTER_CENTER, glyph::OPEN_EXTERNAL, icon_font(10.0), color);
-    kit::clipped_text(ui, Pos2::new(rect.left(), rect.center().y), Align2::LEFT_CENTER, text, small_font(), color, rect.width() - 24.0);
-    resp.clicked()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn output(id: &str) -> Output {
+        Output { id: id.into(), name: id.to_uppercase() }
+    }
+
+    #[test]
+    fn picking_outputs_folds_and_switches() {
+        let mut v = SoundView::default();
+        v.sound.outputs = vec![output("a"), output("b"), output("c")];
+        v.sound.default_output = Some("b".into());
+        // Folded: only the default shows; its row unfolds the list, the default first.
+        assert_eq!(v.listed().iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["b"]);
+        v.pick_output(0, None);
+        assert_eq!(v.listed().iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["b", "a", "c"]);
+        // Another row becomes the default and folds the list.
+        v.pick_output(2, None);
+        assert_eq!(v.sound.default_output.as_deref(), Some("c"));
+        assert_eq!(v.listed().len(), 1);
+    }
+
+    #[test]
+    fn a_drag_shows_its_level_and_unmutes_on_release() {
+        let mut v = SoundView::default();
+        v.sound.volume = Some(Volume { level: 0.3, muted: true });
+        assert_eq!(v.shown(), 0.0);
+        v.slide(0.6, None);
+        assert_eq!(v.shown(), 0.6);
+        assert!(v.release());
+        assert_eq!(v.sound.volume, Some(Volume { level: 0.6, muted: false }));
+        assert!(!v.release());
+    }
 
     #[test]
     fn the_first_output_says_it_folds_the_list() {

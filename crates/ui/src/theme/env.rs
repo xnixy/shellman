@@ -131,16 +131,6 @@ pub fn text_scale() -> f32 {
     v.clamp(100, 225) as f32 / 100.0
 }
 
-/// Make everything larger by Windows' text size. Returns the factor, for a window to grow its
-/// size and minimum by.
-pub fn follow_text_scale(ctx: &egui::Context) -> f32 {
-    let z = text_scale();
-    if (ctx.zoom_factor() - z).abs() > 0.01 {
-        ctx.set_zoom_factor(z);
-    }
-    z
-}
-
 /// A window's size and minimum size (points) grown by Windows' text size `z`, as far as 90% of
 /// `screen` allows (the minimum too, so a large text size never makes a window that cannot fit).
 pub fn scaled_window(size: [f32; 2], min: [f32; 2], z: f32, screen: Option<[f32; 2]>) -> ([f32; 2], [f32; 2]) {
@@ -149,23 +139,6 @@ pub fn scaled_window(size: [f32; 2], min: [f32; 2], z: f32, screen: Option<[f32;
     let min = fit(min);
     let size = fit(size);
     (size, [min[0].min(size[0]), min[1].min(size[1])])
-}
-
-/// Make the window at least `min` points (from [`scaled_window`]): a window size restored from
-/// an earlier run, at a smaller text size, is grown. True once the window's size is known (call
-/// it each frame until then).
-pub fn grow_to(ctx: &egui::Context, min: [f32; 2]) -> bool {
-    let Some(inner) = ctx.input(|i| i.viewport().inner_rect) else {
-        return false;
-    };
-    // The window's size is read in its own points, but a size asked for is taken in egui's
-    // points, which the text size has zoomed.
-    let want = egui::vec2(inner.width().max(min[0]), inner.height().max(min[1]));
-    if want != inner.size() {
-        let zoom = ctx.zoom_factor().max(0.1);
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(want / zoom));
-    }
-    true
 }
 
 /// The primary screen's work area in points (at the system DPI), for [`scaled_window`].
@@ -179,19 +152,6 @@ pub fn work_area_points() -> Option<[f32; 2]> {
     // SAFETY: no preconditions.
     let scale = unsafe { GetDpiForSystem() }.max(96) as f32 / 96.0;
     Some([(r.right - r.left) as f32 / scale, (r.bottom - r.top) as f32 / scale])
-}
-
-/// Light, dark or Windows' mode: the user's Theme choice (Settings › Appearance), with
-/// `SHELLMAN_THEME` / `SHELLMAN_FORCE_LIGHT` overriding it for a preview.
-pub fn preference() -> egui::ThemePreference {
-    if std::env::var_os("SHELLMAN_FORCE_LIGHT").is_some() {
-        return egui::ThemePreference::Light;
-    }
-    match std::env::var("SHELLMAN_THEME").as_deref() {
-        Ok("light") => egui::ThemePreference::Light,
-        Ok("dark") => egui::ThemePreference::Dark,
-        _ => super::window_style::theme_choice().preference(),
-    }
 }
 
 #[cfg(test)]

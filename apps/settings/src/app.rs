@@ -1,5 +1,5 @@
-//! Settings window (`SettingsView`): Guesthouse GPUI chrome with a `43 px` frameless
-//! titlebar, collapsible `240 px` navigation sidebar, top search box, and scrollable centered
+//! Settings window (`SettingsView`): Guesthouse GPUI chrome with a `44 px` frameless
+//! titlebar, the shared collapsible `244 px` sidebar (`shellman_gpui::sidebar`), the search box in the title bar, and scrollable centered
 //! section column (`820 px` max width).
 
 use crate::instance::Instance;
@@ -8,17 +8,16 @@ use crate::search::{self, Hit};
 use crate::sections::Section;
 use crate::state::State;
 use gpui::{
-    div, px, AnyElement, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
+    div, px, AnyElement, App, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Render, ScrollHandle, StatefulInteractiveElement,
     Styled, Window,
 };
-use shellman_gpui::components::{divider, secondary_button};
-use shellman_gpui::sidebar::{render_sidebar, SidebarItem};
-use shellman_gpui::titlebar::{render_titlebar, TitlebarConfig};
+use shellman_gpui::sidebar::{render_sidebar, SidebarHead, SidebarItem, SidebarSection};
+use shellman_gpui::titlebar::{caption_buttons, main_bar, page_title, search_pill};
 use shellman_gpui::TextField;
 use shellman_ui::appearance::{Appearance, RailApp};
-use shellman_ui::theme::{glyph, AccentChoice};
-use std::time::{Duration, Instant};
+use std::rc::Rc;
+use std::time::Duration;
 
 const COLUMN_MAX: f32 = 820.0;
 const PAGE_PAD: f32 = 32.0;
@@ -33,7 +32,6 @@ pub struct SettingsView {
     reload_due: bool,
     scroll: ScrollHandle,
     _instance: Instance,
-    last_system_check: Instant,
 }
 
 impl SettingsView {
@@ -51,7 +49,11 @@ impl SettingsView {
             watcher.set_dirs(vec![dir]);
         }
         let palette = st.palette;
-        let search_field = cx.new(|cx| TextField::new("", "Search settings", palette, cx));
+        let search_field = cx.new(|cx| {
+            let mut f = TextField::new("", "Search settings", palette, cx);
+            f.set_bare(true);
+            f
+        });
 
         let view = Self {
             st,
@@ -61,7 +63,6 @@ impl SettingsView {
             reload_due: false,
             scroll: ScrollHandle::new(),
             _instance: instance,
-            last_system_check: Instant::now(),
         };
 
         let weak = cx.entity().downgrade();
@@ -184,28 +185,15 @@ impl SettingsView {
             changed = true;
         }
 
-        if self.last_system_check.elapsed() >= Duration::from_secs(2) {
-            self.last_system_check = Instant::now();
-            if self.st.look.theme == shellman_ui::theme::window_style::ThemeChoice::Windows
-                || self.st.look.accent == AccentChoice::System
-            {
-                let before_light = self.st.palette.is_light;
-                self.st.apply_look();
-                if self.st.palette.is_light != before_light {
-                    self.sync_palette_to_fields(cx);
-                    changed = true;
-                }
-            }
+        if shellman_gpui::follow_system(&self.st.look) {
+            self.st.palette = shellman_gpui::Palette::current();
+            self.sync_palette_to_fields(cx);
+            changed = true;
         }
 
         // Poll whichever section or sub-view has active background work.
-        if self.section == Section::Appearance {
-            if self.st.icons.poll() {
-                changed = true;
-            }
-            if self.st.firefox.poll() {
-                changed = true;
-            }
+        if self.section == Section::Appearance && self.st.icons.poll() {
+            changed = true;
         }
         if self.section == Section::Desktop {
             if self.st.desktop_pick.is_some()
@@ -377,52 +365,36 @@ impl Render for SettingsView {
         let query = self.search_text(cx);
         let searching = !query.trim().is_empty();
 
-        let titlebar = render_titlebar(
-            TitlebarConfig {
-                title: "shellman Settings",
-                subtitle: Some(if searching { "Search" } else { self.section.label() }),
-                allow_maximize: true,
-                close_enabled: true,
-            },
-            is_maximized,
-            &p,
-        );
-
         let glyph_strs: Vec<String> = Section::ALL.iter().map(|s| s.glyph().to_string()).collect();
-        let sidebar_items: Vec<SidebarItem<'_>> = Section::ALL
+        let item = |i: usize| {
+            let s = Section::ALL[i];
+            SidebarItem { id: s.slug(), glyph: glyph_strs[i].as_str(), label: s.label(), active: !searching && s == self.section }
+        };
+        // Section::ALL's order, in groups: the look, the PC, Windows' own, and the shell's parts.
+        let groups: [(&str, std::ops::Range<usize>); 4] =
+            [("Personalize", 0..2), ("System", 2..8), ("Windows", 8..15), ("Shell", 15..Section::ALL.len())];
+        let sections: Vec<SidebarSection<'_>> = groups
             .iter()
-            .zip(glyph_strs.iter())
-            .map(|(s, g)| SidebarItem {
-                id: s.slug(),
-                glyph: g.as_str(),
-                label: s.label(),
-                active: *s == self.section,
-            })
+            .map(|(title, range)| SidebarSection { title: Some(title), items: range.clone().map(item).collect() })
             .collect();
 
         let view = cx.entity();
         let view_nav = view.clone();
         let view_fold = view.clone();
-        let fold_btn = if !narrow {
-            let label = if user_folded { "\u{E76C}" } else { "Collapse" };
-            Some(
-                secondary_button("rail-fold", label, false, &p, move |_, _, cx| {
-                    view_fold.update(cx, |this, cx| {
-                        let folded = this.st.look.rail_folded(RailApp::Settings);
-                        this.st.look.fold_rail(RailApp::Settings, !folded);
-                        this.st.save_look();
-                        cx.notify();
-                    });
-                })
-                .w_full()
-                .into_any_element(),
-            )
-        } else {
-            None
-        };
+        let on_toggle: Option<Rc<dyn Fn(&mut Window, &mut App)>> = (!narrow).then(|| {
+            Rc::new(move |_: &mut Window, cx: &mut App| {
+                view_fold.update(cx, |this, cx| {
+                    let folded = this.st.look.rail_folded(RailApp::Settings);
+                    this.st.look.fold_rail(RailApp::Settings, !folded);
+                    this.st.save_look();
+                    cx.notify();
+                });
+            }) as Rc<dyn Fn(&mut Window, &mut App)>
+        });
 
         let sidebar = render_sidebar(
-            &sidebar_items,
+            SidebarHead { title: "Settings", on_toggle },
+            &sections,
             collapsed,
             &p,
             move |idx, _, cx| {
@@ -432,43 +404,16 @@ impl Render for SettingsView {
                     this.navigate(target, cx);
                 });
             },
-            fold_btn,
+            None,
         );
 
-        let search_box = div()
-            .w(px(SEARCH_W))
-            .h(px(34.))
-            .px(px(10.))
-            .rounded(px(8.))
-            .bg(p.surface0)
-            .border_1()
-            .border_color(p.border)
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(page::icon_glyph(glyph::SEARCH, 13.0, p.muted))
-            .child(div().flex_1().min_w_0().child(self.search_field.clone()));
-
-        let content_header = div()
-            .w_full()
-            .px(px(PAGE_PAD))
-            .py(px(12.))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.))
-            .child(
-                div()
-                    .text_size(px(15.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(p.text)
-                    .child(SharedString::from(if searching {
-                        "Search"
-                    } else {
-                        self.section.label()
-                    })),
-            )
-            .child(search_box);
+        let search_focused = self.search_field.read(cx).is_focused(window);
+        let titlebar = main_bar(
+            Some(page_title(if searching { "Search" } else { self.section.label() }, &p).into_any_element()),
+            Some(search_pill(self.search_field.clone(), SEARCH_W, search_focused, &p).into_any_element()),
+            caption_buttons(true, is_maximized, true, &p),
+            &p,
+        );
 
         let body_el = if searching {
             self.render_results(&query, cx)
@@ -512,31 +457,19 @@ impl Render for SettingsView {
             .flex_1()
             .min_w_0()
             .h_full()
+            .bg(p.bg)
             .flex()
             .flex_col()
-            .child(content_header)
-            .child(divider(&p))
+            .child(titlebar)
             .child(scroll_area);
 
         div()
-            .w_full()
-            .h_full()
+            .size_full()
             .flex()
-            .flex_col()
-            .bg(p.bg)
             .font_family("Segoe UI")
             .text_color(p.text)
             .on_key_down(cx.listener(Self::on_key_down))
-            .child(titlebar)
-            .child(divider(&p))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .w_full()
-                    .flex()
-                    .child(sidebar)
-                    .child(right_pane),
-            )
+            .child(sidebar)
+            .child(right_pane)
     }
 }

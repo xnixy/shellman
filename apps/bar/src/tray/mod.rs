@@ -31,8 +31,8 @@ pub struct TrayIcon {
     pub version: u32,
     pub tip: String,
     pub hidden: bool,
-    pub image: Option<Arc<egui::ColorImage>>,
-    /// Bumped whenever the image changes, so the bar re-uploads only changed icons.
+    pub image: Option<Arc<gpui::Image>>,
+    /// Bumped whenever the image changes.
     pub rev: u64,
     /// Where each monitor's top bar last drew it. Answers `Shell_NotifyIconGetRect`, which many
     /// apps (Tauri, `tray-icon`) need before reacting.

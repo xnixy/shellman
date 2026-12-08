@@ -57,7 +57,7 @@ pub fn compositor() -> Option<Compositor> {
     })
 }
 
-fn color(c: egui::Color32) -> Color {
+fn color(c: crate::theme::Color32) -> Color {
     let [r, g, b, a] = c.to_srgba_unmultiplied();
     Color {
         A: a,

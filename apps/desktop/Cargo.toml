@@ -9,7 +9,6 @@ publish = false
 [dependencies]
 shellman-core.workspace = true
 windows.workspace = true
-egui.workspace = true
 shellman-ui.workspace = true
 
 [build-dependencies]

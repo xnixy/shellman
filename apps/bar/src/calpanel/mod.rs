@@ -12,35 +12,18 @@ pub mod month;
 use crate::notify::layout::{self, Area, EDGE, UNDER};
 use crate::notify::target::Clock;
 use crate::shape::surface;
-use crate::{host, place, shape};
-use egui::ViewportId;
-use shellman_ui::glass::{self, Island, Style};
+use crate::ui::{islands, Isle, Ui};
+use crate::{host, place, shape, wake};
+use shellman_ui::glass::{self, Style};
 use std::collections::HashMap;
 use windows::Win32::Foundation::RECT;
 
-const TITLE: &str = "shellman calendar";
+/// The window's title (what the Shell opens it with).
+pub const TITLE: &str = "shellman calendar";
 const WARM_FRAMES: u8 = 2;
-
-pub fn id() -> ViewportId {
-    ViewportId::from_hash_of("shellman calendar")
-}
 
 fn style() -> Style {
     Style::from_theme(layout::RADIUS)
-}
-
-/// The window as the host declares it: hidden, far away and small until placed.
-pub fn builder() -> egui::ViewportBuilder {
-    egui::ViewportBuilder::default()
-        .with_title(TITLE)
-        .with_decorations(false)
-        .with_transparent(true)
-        .with_resizable(false)
-        .with_always_on_top()
-        .with_taskbar(false)
-        .with_visible(false)
-        .with_position([-30000.0, -30000.0])
-        .with_inner_size([64.0, 64.0])
 }
 
 /// The panel's height in points: the island and the room for its shadow.
@@ -49,7 +32,6 @@ pub fn content_height() -> f32 {
 }
 
 pub struct CalPanel {
-    ctx: egui::Context,
     open: bool,
     hwnd: Option<isize>,
     /// Asked to make the window before its first use (see `make_ahead`).
@@ -68,10 +50,15 @@ pub struct CalPanel {
     pub asked_settings: bool,
 }
 
+impl Default for CalPanel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CalPanel {
-    pub fn new(ctx: egui::Context) -> Self {
+    pub fn new() -> Self {
         Self {
-            ctx,
             open: false,
             hwnd: None,
             ahead: false,
@@ -90,8 +77,10 @@ impl CalPanel {
         self.open
     }
 
-    pub fn window_exists(&self) -> bool {
-        self.hwnd.is_some()
+    /// Whether the panel's window should exist: once made it stays; it is made on first use or
+    /// when asked to be made ahead.
+    pub fn wants_window(&self) -> bool {
+        self.hwnd.is_some() || self.open || self.ahead
     }
 
     pub fn set_clock(&mut self, device: &str, clock: Clock) {
@@ -139,7 +128,7 @@ impl CalPanel {
     fn changed(&self) {
         host::request_frame();
         if self.hwnd.is_some() {
-            self.ctx.request_repaint_of(id());
+            wake::wake(wake::CALENDAR);
         }
     }
 
@@ -159,15 +148,15 @@ impl CalPanel {
         }
     }
 
-    /// In the host's frame: place or park the window; whether its viewport is to be declared.
-    pub fn tick(&mut self) -> bool {
+    /// In the host's work: place or park the window.
+    pub fn tick(&mut self) {
         if let Some(hwnd) = self.hwnd {
             if self.open {
                 self.place(hwnd);
                 if !self.out {
                     self.out = true;
                     self.warm = Some(0);
-                    self.ctx.request_repaint_of(id());
+                    wake::wake(wake::CALENDAR);
                 }
             } else if self.out {
                 self.out = false;
@@ -176,22 +165,23 @@ impl CalPanel {
                 surface::set_islands(hwnd, &[], 1.0, true, None);
             }
         }
-        self.hwnd.is_some() || self.open || self.ahead
     }
 
-    /// After the host declared the window: find it once, give it its manners and glass.
-    pub fn adopt(&mut self) -> bool {
-        if self.hwnd.is_some() || !(self.open || self.ahead) {
-            return true;
+    /// The Shell made the window: give it its manners and glass, parked and cloaked.
+    pub fn adopt(&mut self, hwnd: isize) {
+        if self.hwnd.is_some() {
+            return;
         }
-        let Some(hwnd) = shape::own_window(TITLE) else { return false };
         glass::cloak(hwnd, true);
         shape::never_activate(hwnd);
-        shape::see_through(hwnd);
         surface::attach(hwnd, style());
         surface::set_islands(hwnd, &[], 1.0, true, None);
         self.place(hwnd);
-        crate::notify::show_window(hwnd);
+        // Shown (cloaked) outside the toolkit's update, as every show is (see `place::soon`).
+        place::soon(move || {
+            crate::notify::show_window(hwnd);
+            shellman_gpui::surface::keep_glass_under(hwnd);
+        });
         self.hwnd = Some(hwnd);
         shellman_core::timing::mark_with("calendar: window made", || if self.open { "on first use" } else { "ahead" }.to_string());
         if self.open {
@@ -200,8 +190,7 @@ impl CalPanel {
         }
         // Made ahead: it stays cloaked and parked, as after a close; the first open takes the
         // same path as every later one.
-        self.ctx.request_repaint_of(id());
-        true
+        wake::wake(wake::CALENDAR);
     }
 
     /// Make the window now, hidden, so the first open does not wait for it.
@@ -220,35 +209,24 @@ impl CalPanel {
     }
 
     /// The window's frame.
-    pub fn frame(&mut self, ctx: &egui::Context, data: &month::Data) {
+    pub fn frame(&mut self, ui: &mut Ui, data: &month::Data) {
         let Some(hwnd) = self.hwnd else { return };
         if !self.open || !self.out {
-            surface::set_islands(hwnd, &[], ctx.pixels_per_point(), true, None);
-            egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |_| {});
+            surface::set_islands(hwnd, &[], ui.scale(), true, None);
             return;
         }
-        surface::set_style(hwnd, style());
-        let rect = month::rect(UNDER, ctx.screen_rect().width());
-        let island = Island::new(rect, layout::RADIUS);
+        let style = style();
+        surface::set_style(hwnd, style);
+        let rect = month::rect(UNDER, ui.max_rect().width());
+        let isle = Isle::new(rect, layout::RADIUS);
         let composed = surface::composed(hwnd);
-        let asked = egui::CentralPanel::default()
-            .frame(egui::Frame::new())
-            .show(ctx, |ui| {
-                let under = ui.painter().add(egui::Shape::Noop);
-                let style = style();
-                if !composed {
-                    ui.painter().set(under, egui::Shape::Vec(glass::islands::solid_shapes(&[island], &style)));
-                } else if !shellman_ui::theme::colors().light {
-                    let fill = crate::topbar::scrim(style.tint);
-                    ui.painter().set(under, egui::Shape::rect_filled(rect, layout::RADIUS as u8, fill));
-                }
-                month::draw(ui, rect, &mut self.view, data)
-            })
-            .inner;
-        surface::set_islands(hwnd, &[island], ctx.pixels_per_point(), true, None);
+        let under = ui.placeholder();
+        ui.paint_at(under, |ui| islands::paint_under(ui, &[isle], &style, composed));
+        let asked = month::draw(ui, rect, &mut self.view, data);
+        surface::set_islands(hwnd, &[isle.glass()], ui.scale(), true, None);
         if let Some(a) = asked {
             self.asked(a, data.today);
-            ctx.request_repaint();
+            ui.request_repaint();
         }
         if let Some(n) = self.warm {
             if n + 1 >= WARM_FRAMES {
@@ -257,7 +235,7 @@ impl CalPanel {
                 self.warm = None;
             } else {
                 self.warm = Some(n + 1);
-                ctx.request_repaint();
+                ui.request_repaint();
             }
         }
     }

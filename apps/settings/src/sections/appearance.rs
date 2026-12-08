@@ -1,7 +1,7 @@
 //! Appearance: theme (Windows / Light / Dark / Custom hex), accent colour, window glass
-//! style, glass clarity, default sidebar fold, matching window frames, icon packs, and Firefox.
+//! style, glass clarity, default sidebar fold, matching window frames, and icon packs.
 
-use super::{firefox, icon_pack};
+use super::icon_pack;
 use crate::app::SettingsView;
 use crate::page;
 use crate::state::State;
@@ -335,7 +335,7 @@ pub fn show(
     let rail_opts = [(false, "Show names"), (true, "Icons only")];
     let mut shell_rows: Vec<AnyElement> = vec![page::row(
         "Sidebars start with",
-        "The collapse button at the foot of an app's sidebar changes that app only; choosing here sets every app. Narrow windows show icons only.",
+        "The sidebar button at the top left of an app changes that app only; choosing here sets every app. Narrow windows show icons only.",
         page::segmented("app-rail-default", st.look.rail_collapsed, &rail_opts, &p, {
             let v = view.clone();
             move |collapsed, _, cx| {
@@ -409,8 +409,7 @@ pub fn show(
         .into_any_element(),
     );
 
-    let icons_group = icon_pack::group(st, view.clone(), cx);
-    let ff_group = firefox::group(st, view, cx);
+    let icons_group = icon_pack::group(st, view, cx);
 
     div()
         .w_full()
@@ -420,6 +419,5 @@ pub fn show(
         .child(page::group("Window", window_rows, &p))
         .child(page::group("Sidebars and frames", shell_rows, &p))
         .child(icons_group)
-        .child(ff_group)
         .into_any_element()
 }

@@ -22,8 +22,8 @@ write-fonts = "0.54.1"
 kurbo = "0.13.1"
 # Font files are mapped, not read: a large file costs only what is touched.
 memmap2 = "0.9.12"
-# Whether egui can draw a face (its own font loader panics on one it cannot parse). Already in the
-# workspace through egui.
+# Whether a face can be drawn at all (`fonts::usable`), checked before Settings loads it into its
+# text system.
 ab_glyph = "0.2.32"
 # DirectWrite checks every replacement face; the font cache services are stopped while the cache
 # is cleared.

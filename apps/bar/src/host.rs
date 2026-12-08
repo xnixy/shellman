@@ -1,29 +1,23 @@
-//! The bar process's main window: an invisible host that owns every bar window.
-//!
-//! eframe's main window drives the others: only its frames can open and close bar windows. A bar
-//! is hidden while a fullscreen app covers its monitor, and a hidden window gets no frames, so no
-//! bar can be the main window. The host is a 1-pixel window that is "cloaked" (Windows keeps it
-//! visible, so it still gets frames, but never draws it), and it is never hidden.
-//!
-//! It also hears what changes the monitors, without polling: monitors added, removed or
+//! The bar process's host window: an invisible top-level window that hears what Windows tells
+//! every window, so the bars follow without polling: monitors added, removed or
 //! re-arranged and resolution changes (`WM_DISPLAYCHANGE`), work-area changes
-//! (`WM_SETTINGCHANGE`), and scale changes (`WM_DPICHANGED`, which bar windows forward here).
+//! (`WM_SETTINGCHANGE`), scale changes (`WM_DPICHANGED`, which bar windows forward here), the
+//! power status, the clock, and Windows' light or dark mode and colours. It is never shown (a
+//! bar is hidden while a fullscreen app covers its monitor, so no bar could do this).
 //!
 //! Work-area changes and Explorer's `TaskbarCreated` also start a timer: once things are quiet
 //! and no Explorer taskbar runs, shellman's work areas are put back (`workarea::Keeper`).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::OnceLock;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    KillTimer, RegisterWindowMessageW, SetTimer, SPI_SETWORKAREA, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_SETTINGCHANGE, WM_TIMER,
+    CreateWindowExW, DefWindowProcW, KillTimer, RegisterClassW, RegisterWindowMessageW, SetTimer, SPI_SETHIGHCONTRAST,
+    SPI_SETWORKAREA, WINDOW_EX_STYLE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
+    WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
-static CTX: OnceLock<egui::Context> = OnceLock::new();
 /// The monitors (or something about them) changed since the last layout.
 static LAYOUT: AtomicBool = AtomicBool::new(true);
 /// Explorer said app bar positions changed: ask it again where the bars may go.
@@ -38,11 +32,11 @@ const WORK_AREA_TIMER: usize = 0x5741;
 /// Windows said the power status changed (on battery, charging, the level): the top bars read
 /// the battery again.
 static POWER: AtomicBool = AtomicBool::new(false);
-/// Repaints the top bars (set once at the start).
-static TOPS: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 /// The clock jumped (set by hand, a new time zone, daylight saving) or the machine woke: what
 /// shows the time or counts from it is drawn again, and the calendar read again.
 static CLOCK: AtomicBool = AtomicBool::new(false);
+/// Windows' light or dark mode, its colours or high contrast changed: the look is read again.
+static LOOK: AtomicBool = AtomicBool::new(false);
 const WM_POWERBROADCAST: u32 = 0x0218;
 const WM_TIMECHANGE: u32 = 0x001E;
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
@@ -74,50 +68,61 @@ pub fn take_clock() -> bool {
     CLOCK.swap(false, Ordering::AcqRel)
 }
 
-/// How the host repaints the top bars when Windows tells it something they show changed.
-pub fn set_wake_tops(wake: impl Fn() + Send + Sync + 'static) {
-    let _ = TOPS.set(Box::new(wake));
-}
-
-fn wake_tops() {
-    if let Some(wake) = TOPS.get() {
-        wake();
-    }
-}
-
 /// True once after the power status changed.
 pub fn take_power() -> bool {
     POWER.swap(false, Ordering::AcqRel)
 }
 
-/// Make `hwnd`, eframe's main window, the host: never shown, never focused, and listening.
-pub fn start(hwnd: isize, ctx: egui::Context) {
-    let _ = CTX.set(ctx);
-    crate::shape::never_activate(hwnd);
-    let hwnd = HWND(hwnd as *mut _);
-    unsafe {
-        let on: u32 = 1;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, (&raw const on).cast(), 4);
-        let _ = SetWindowSubclass(hwnd, Some(host_proc), 2, 0);
+/// True once after Windows' theme, colours or high contrast changed.
+pub fn take_look() -> bool {
+    LOOK.swap(false, Ordering::AcqRel)
+}
+
+/// Make the host window: never shown, never focused, and listening. Returns its handle.
+pub fn start() -> isize {
+    let hwnd = unsafe {
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(host_proc),
+            hInstance: instance.into(),
+            lpszClassName: w!("shellman bar host"),
+            ..Default::default()
+        };
+        RegisterClassW(&class);
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Release);
+        // A top-level window (a message-only one hears no broadcasts), never shown.
+        CreateWindowExW(
+            WINDOW_EX_STYLE(WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0),
+            w!("shellman bar host"),
+            w!("shellman bar"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+    };
+    let hwnd = hwnd.map_or(0, |h| h.0 as isize);
+    if hwnd != 0 {
+        crate::fullscreen::start(hwnd);
     }
-    crate::fullscreen::start(hwnd.0 as isize);
+    hwnd
 }
 
 /// Lay the bars out again on the next host frame. Safe from any thread.
 pub fn request_layout() {
     LAYOUT.store(true, Ordering::Release);
-    if let Some(ctx) = CTX.get() {
-        ctx.request_repaint_of(egui::ViewportId::ROOT);
-    }
+    request_frame();
 }
 
 /// Run the host's next frame without laying anything out (it opens or closes the preview panel).
 /// Safe from any thread.
 pub fn request_frame() {
-    if let Some(ctx) = CTX.get() {
-        ctx.request_repaint_of(egui::ViewportId::ROOT);
-    }
+    crate::wake::wake(crate::wake::HOST);
 }
 
 /// Ask Explorer again where the app bars may go, on the next host frame.
@@ -165,20 +170,21 @@ fn work_area_timer(hwnd: HWND) {
     }
 }
 
-unsafe extern "system" fn host_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    _id: usize,
-    _data: usize,
-) -> LRESULT {
+unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         crate::fullscreen::WM_CHECK => {
             crate::fullscreen::check();
             return LRESULT(0);
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => request_layout(),
+        WM_SETTINGCHANGE if is_look_change(wparam, lparam) => {
+            LOOK.store(true, Ordering::Release);
+            request_frame();
+        }
+        WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
+            LOOK.store(true, Ordering::Release);
+            request_frame();
+        }
         WM_SETTINGCHANGE if wparam.0 == SPI_SETWORKAREA.0 as usize => {
             crate::workarea::trace("work area changed");
             watch_work_area(hwnd, crate::workarea::QUIET);
@@ -194,7 +200,7 @@ unsafe extern "system" fn host_proc(
                     request_frame();
                 }
             }
-            wake_tops();
+            crate::wake::wake(crate::wake::TOPS);
         }
         WM_TIMER if wparam.0 == crate::fullscreen::FOLLOW_UP_TIMER => {
             crate::fullscreen::on_timer();
@@ -210,7 +216,20 @@ unsafe extern "system" fn host_proc(
         }
         _ => {}
     }
-    DefSubclassProc(hwnd, msg, wparam, lparam)
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Whether a `WM_SETTINGCHANGE` is about the look: Windows' light or dark mode and accent
+/// ("ImmersiveColorSet"), or high contrast.
+fn is_look_change(wparam: WPARAM, lparam: LPARAM) -> bool {
+    if wparam.0 == SPI_SETHIGHCONTRAST.0 as usize {
+        return true;
+    }
+    if lparam.0 == 0 {
+        return false;
+    }
+    let text = unsafe { windows::core::PCWSTR(lparam.0 as *const u16).to_string() };
+    text.is_ok_and(|t| t == "ImmersiveColorSet")
 }
 
 #[cfg(test)]

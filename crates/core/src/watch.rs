@@ -24,6 +24,8 @@ use windows::Win32::System::Threading::{
 /// How long a folder must stay quiet before it is reported, so a big copy re-lists a few times
 /// rather than once per file.
 const QUIET: Duration = Duration::from_millis(250);
+/// The same for a folder of small settings files.
+const QUICK: Duration = Duration::from_millis(40);
 
 /// WaitForMultipleObjects takes at most this many handles; one is the wake event.
 const MAXIMUM_WAIT_OBJECTS: usize = 64;
@@ -53,32 +55,26 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    pub fn new(ctx: egui::Context) -> Self {
-        Self::with_quiet(ctx, QUIET)
-    }
-
-    /// For a folder of small settings files, where a change should show at once (a slider being
-    /// dragged in another app) and there is no flood of files to wait out.
-    pub fn quick(ctx: egui::Context) -> Self {
-        Self::with_quiet(ctx, Duration::from_millis(40))
-    }
-
-    /// Headless folder watcher for GPUI windows that poll periodically.
+    /// A watcher the UI polls (from its own timer).
     pub fn headless() -> Self {
         Self::with_notify(QUIET, || {})
     }
 
-    /// Headless quick folder watcher for GPUI windows that poll from their own timer loop.
+    /// [`Watcher::headless`] for a folder of small settings files, where a change should show at
+    /// once (a slider being dragged in another app) and there is no flood of files to wait out.
     pub fn headless_quick() -> Self {
-        Self::with_notify(Duration::from_millis(40), || {})
+        Self::with_notify(QUICK, || {})
     }
 
-    fn with_quiet(ctx: egui::Context, quiet: Duration) -> Self {
-        Self::with_notify(quiet, move || {
-            // The root by name: from this thread a plain `request_repaint` reaches whichever
-            // viewport was last current, and an app with several (the bars) polls in its root.
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
-        })
+    /// A folder watcher that calls `on_change` (from its own thread) when something settled, for
+    /// a GPUI view woken through `shellman_gpui::wake::Waker`.
+    pub fn notify(on_change: impl Fn() + Send + 'static) -> Self {
+        Self::with_notify(QUIET, on_change)
+    }
+
+    /// [`Watcher::notify`] for a folder of small settings files (see [`Watcher::headless_quick`]).
+    pub fn notify_quick(on_change: impl Fn() + Send + 'static) -> Self {
+        Self::with_notify(QUICK, on_change)
     }
 
     fn with_notify(quiet: Duration, on_change: impl Fn() + Send + 'static) -> Self {
@@ -258,7 +254,7 @@ mod tests {
     fn reports_a_created_file_and_stops_on_drop() {
         let dir = std::env::temp_dir().join(format!("shellman-watch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let w = Watcher::new(egui::Context::default());
+        let w = Watcher::headless();
         w.set_dirs(vec![dir.clone(), dir.join("missing")]);
         std::thread::sleep(Duration::from_millis(300));
         std::fs::write(dir.join("a.txt"), b"hi").unwrap();

@@ -129,7 +129,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
         // Never take focus from the window in front: MA_NOACTIVATE.
         WM_MOUSEACTIVATE => LRESULT(3),
-        // The wallpaper's menu is the shelf process's (egui and glass stay out of this one).
+        // The wallpaper's menu is the shelf process's (GPU drawing and glass stay out of this one).
         WM_RBUTTONUP => {
             let mut pt = POINT::default();
             if GetCursorPos(&mut pt).is_ok() {

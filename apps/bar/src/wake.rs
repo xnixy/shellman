@@ -1,83 +1,91 @@
-//! Repainting bar windows from anywhere.
+//! Waking the bar's windows from anywhere.
 //!
-//! Each bar is its own egui viewport with its own frames; a change several of them show (a window
-//! opened, the app in front, a pin) must repaint each of them. `request_repaint` from another
-//! thread would only reach whichever window happens to be current, so wake-ups go through here.
-//! A frame of a bar window costs several milliseconds, so each change wakes only the windows
-//! that show it: the docks, the top bars, or the top bars with the tray.
+//! Each bar is its own window that draws only when told: a change several of them show (a window
+//! opened, the app in front, a pin) must reach each of them, and a frame costs something, so each
+//! change wakes only the windows that show it: the docks, the top bars, the top bars with the
+//! tray, a panel. Any thread (a watcher, a hook, the tray's) sets what is to wake here and wakes
+//! the shell (`shellman_gpui::wake`), whose handler on the UI thread runs the host's work
+//! (`app::Shell::tick`) when asked and then repaints the windows named.
 
-use std::sync::{Arc, Mutex};
+use shellman_gpui::wake::Waker;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-#[derive(Clone, Default)]
-struct Ids {
-    tops: Vec<egui::ViewportId>,
-    docks: Vec<egui::ViewportId>,
-    /// The top bars that show the tray.
-    tray: Vec<egui::ViewportId>,
-    /// The preview panel and the notifications window, while they exist.
-    others: Vec<egui::ViewportId>,
-    preview: Option<egui::ViewportId>,
+/// The host's work: monitors, settings, the window list, timers.
+pub const HOST: u32 = 1;
+pub const TOPS: u32 = 2;
+pub const DOCKS: u32 = 4;
+/// The top bars that show the tray.
+pub const TRAY: u32 = 8;
+pub const PREVIEW: u32 = 16;
+pub const NOTIFY: u32 = 32;
+pub const CALENDAR: u32 = 64;
+/// Every bar window and panel.
+pub const ALL: u32 = TOPS | DOCKS | PREVIEW | NOTIFY | CALENDAR;
+
+static BITS: AtomicU32 = AtomicU32::new(0);
+static WAKER: OnceLock<Waker> = OnceLock::new();
+/// The earliest time the host asked to run again.
+static DUE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Set once, when the shell exists.
+pub fn set_waker(w: Waker) {
+    let _ = WAKER.set(w);
 }
 
-#[derive(Clone)]
-pub struct Wake {
-    ctx: egui::Context,
-    ids: Arc<Mutex<Ids>>,
+/// Wake what `bits` names. Safe from any thread, as often as needed.
+pub fn wake(bits: u32) {
+    BITS.fetch_or(bits, Ordering::AcqRel);
+    if let Some(w) = WAKER.get() {
+        w.wake();
+    }
 }
 
-impl Wake {
-    pub fn new(ctx: egui::Context) -> Self {
-        Self { ctx, ids: Arc::default() }
-    }
+/// What was asked since the last look.
+pub fn take() -> u32 {
+    BITS.swap(0, Ordering::AcqRel)
+}
 
-    /// The bar viewports there are now.
-    pub fn set(&self, tops: Vec<egui::ViewportId>, docks: Vec<egui::ViewportId>) {
-        let mut ids = self.ids.lock().unwrap();
-        ids.tops = tops;
-        ids.docks = docks;
-    }
-
-    /// The top bar viewports that show the tray.
-    pub fn set_tray(&self, ids: Vec<egui::ViewportId>) {
-        self.ids.lock().unwrap().tray = ids;
-    }
-
-    /// The preview panel (while open), and the notifications and calendar windows (once they exist).
-    pub fn set_others(&self, preview: Option<egui::ViewportId>, notify: Option<egui::ViewportId>, calendar: Option<egui::ViewportId>) {
-        let mut ids = self.ids.lock().unwrap();
-        ids.preview = preview;
-        ids.others = preview.into_iter().chain(notify).chain(calendar).collect();
-    }
-
-    fn repaint(&self, pick: impl Fn(&Ids) -> Vec<egui::ViewportId>) {
-        let ids = pick(&self.ids.lock().unwrap());
-        for id in ids {
-            self.ctx.request_repaint_of(id);
+/// Run the host's work again in `after` (the earliest of all such asks wins).
+pub fn host_after(after: Duration) {
+    let at = Instant::now() + after;
+    if let Ok(mut due) = DUE.lock() {
+        if due.is_none_or(|d| at < d) {
+            *due = Some(at);
         }
     }
+    // The shell sees the new time when it next looks, which this makes soon.
+    wake(0);
+}
 
-    /// Repaint the top bars that show the tray, and nothing else. Safe from any thread.
-    pub fn tray(&self) {
-        self.repaint(|ids| ids.tray.clone());
-    }
+/// The time the host asked to run at, taken.
+pub fn take_due() -> Option<Instant> {
+    DUE.lock().ok()?.take()
+}
 
+/// A handle to the same, for code that kept one.
+#[derive(Clone, Copy, Default)]
+pub struct Wake;
+
+impl Wake {
     /// Repaint the docks. Safe from any thread.
     pub fn docks(&self) {
-        self.repaint(|ids| ids.docks.clone());
+        wake(DOCKS);
     }
 
     /// Repaint the top bars. Safe from any thread.
     pub fn tops(&self) {
-        self.repaint(|ids| ids.tops.clone());
+        wake(TOPS);
     }
 
     /// Repaint the preview panel, if it is open. Safe from any thread.
     pub fn preview(&self) {
-        self.repaint(|ids| ids.preview.into_iter().collect());
+        wake(PREVIEW);
     }
 
     /// Repaint every bar window, and the panels. Safe from any thread.
     pub fn bars(&self) {
-        self.repaint(|ids| ids.tops.iter().chain(&ids.docks).chain(&ids.others).copied().collect());
+        wake(ALL);
     }
 }

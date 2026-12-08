@@ -1,7 +1,7 @@
 #![windows_subsystem = "windows"]
 //! Shellman's session: the one process Windows starts as the user's shell. It starts the other
 //! apps, restarts them when they crash, runs the user's startup items, and ends them in order at
-//! logoff. Plain Win32, no egui, nothing that can wait on anything else: the most robust piece.
+//! logoff. Plain Win32, no UI library, nothing that can wait on anything else: the most robust piece.
 //!
 //! Winlogon starts it as the user's shell after `--install`; by hand (for tests) it runs beside
 //! Explorer.

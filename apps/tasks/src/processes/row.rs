@@ -4,7 +4,7 @@ use super::details;
 use crate::app::{State, TasksView};
 use crate::model::Line;
 use gpui::{
-    div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    div, img, px, ObjectFit, StyledImage, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
 };
 use shellman_core::procs::policy::{self, Verdict};
@@ -106,10 +106,11 @@ fn draw_row(
     label: &str,
     extra: &str,
     n: &Numbers,
-    st: &State,
+    st: &mut State,
     cx: &mut Context<TasksView>,
 ) -> AnyElement {
     let p = st.palette;
+    let icon = st.list.procs[proc_idx].exe.clone().and_then(|exe| st.icons.get(&exe, false));
     let proc_ref: &Proc = &st.list.procs[proc_idx];
     let key: Key = proc_ref.key;
     let member_row = indent > 0.0;
@@ -188,8 +189,15 @@ fn draw_row(
         .items_center()
         .gap(px(6.))
         .child(chevron_slot)
-        .child(
-            div()
+        .child(match icon {
+            // The program's own icon, as Windows' Task Manager shows it.
+            Some(image) => div()
+                .w(px(18.))
+                .h(px(18.))
+                .flex_shrink_0()
+                .child(img(image).size_full().object_fit(ObjectFit::Contain))
+                .into_any_element(),
+            None => div()
                 .w(px(18.))
                 .h(px(18.))
                 .flex_shrink_0()
@@ -201,8 +209,9 @@ fn draw_row(
                 .font_family("Segoe MDL2 Assets")
                 .text_size(px(10.))
                 .text_color(if selected { p.accent_text } else { p.muted })
-                .child("\u{E737}"),
-        )
+                .child("\u{E737}")
+                .into_any_element(),
+        })
         .child(
             div()
                 .text_size(px(12.5))

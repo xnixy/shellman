@@ -192,7 +192,7 @@ impl Bucket {
 mod tests {
     use super::*;
     use crate::glass::style::{Geometry, Luminosity, Shadow, Style};
-    use egui::Color32;
+    use crate::theme::Color32;
     use std::time::Duration;
 
     fn placed(w: i32, h: i32, radius: f32) -> Placed {

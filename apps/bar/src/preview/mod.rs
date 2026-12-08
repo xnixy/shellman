@@ -11,9 +11,10 @@
 //! `RESIZE_GAP`; only the latest size is applied. One panel per dock also means each stays on its
 //! own monitor, at its scale.
 //!
-//! A parked panel is a cloaked window that is still shown (a hidden egui window spins on a
-//! pending frame) and asks for no frames, so it costs nothing. The only timers are the open delay,
-//! the close grace and the watchdog (while a preview shows), asked for from the host's frames.
+//! A parked panel is a cloaked window that is still shown (never hidden: showing it again would
+//! be a visible flash of a fresh window) and asks for no frames, so it costs nothing. The only
+//! timers are the open delay, the close grace and the watchdog (while a preview shows), run by
+//! the host (`wake::host_after`).
 //!
 //! Pieces: `hover` (when to open and close), `close` (the watchdog's rule), `layout` (tile and
 //! panel geometry), `draw` (painting), `window` (Win32). This file ties them to the windows and
@@ -28,15 +29,18 @@ mod window;
 pub use draw::Action;
 use crate::dock::Hover as DockHover;
 use crate::shape::surface;
-use crate::{host, place, shape};
-use egui::ViewportId;
+use crate::ui::{Isle, Ui};
+use crate::{host, place, shape, wake};
+use gpui::Image;
 use hover::{Key, Machine};
 use layout::{Layout, MAX_WINDOWS};
 use shellman_core::live_thumb::{fit, LiveThumb, PxRect};
 use shellman_core::winlist::fullscreen::foreground_covers_monitor_of;
 use shellman_core::winlist::AppWindow;
-use shellman_ui::glass::{self, guard, Island, Style};
+use shellman_ui::glass::{self, guard, Style};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Frames drawn before a newly shown panel is uncloaked: the first is complete, the second is
@@ -70,24 +74,9 @@ fn trace(what: impl FnOnce() -> String) {
     }
 }
 
-fn title_for(device: &str) -> String {
+/// The title of the panel window of `device`'s dock (what the Shell opens it with).
+pub fn title_for(device: &str) -> String {
     format!("shellman preview {device}")
-}
-
-/// The panel window of `device`'s dock as the host declares it. It starts hidden, far away and
-/// small: it is placed and shown once it exists and its size is known.
-pub fn builder(device: &str) -> egui::ViewportBuilder {
-    egui::ViewportBuilder::default()
-        .with_title(title_for(device))
-        .with_decorations(false)
-        .with_transparent(true)
-        .with_resizable(false)
-        .with_always_on_top()
-        .with_taskbar(false)
-        .with_drag_and_drop(false)
-        .with_visible(false)
-        .with_position([-30000.0, -30000.0])
-        .with_inner_size([64.0, 64.0])
 }
 
 /// A fullscreen app may have come to the front: close the preview if it covers its monitor.
@@ -102,15 +91,13 @@ pub fn step_aside() {
     }
 }
 
-/// One dock's panel window: declared from its first preview on, found once it exists.
+/// One dock's panel window: wanted from its first preview on, adopted once the Shell made it.
 pub struct Panel {
     pub device: String,
-    pub id: ViewportId,
     hwnd: Option<isize>,
 }
 
 pub struct Preview {
-    ctx: egui::Context,
     machine: Machine,
     panels: Vec<Panel>,
     /// The dock whose panel shows a preview now.
@@ -140,10 +127,15 @@ pub struct Preview {
     app_windows: Option<usize>,
 }
 
+impl Default for Preview {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Preview {
-    pub fn new(ctx: egui::Context) -> Self {
+    pub fn new() -> Self {
         Self {
-            ctx,
             machine: Machine::new(),
             panels: Vec::new(),
             current: None,
@@ -162,19 +154,13 @@ impl Preview {
         }
     }
 
-    /// The panel windows to declare: every dock that has shown a preview.
-    pub fn panels(&self) -> impl Iterator<Item = &Panel> {
-        self.panels.iter()
+    /// The docks whose panel window should exist: every dock that has shown a preview.
+    pub fn devices(&self) -> Vec<String> {
+        self.panels.iter().map(|p| p.device.clone()).collect()
     }
 
-    /// The panel showing a preview now, to wake when the app's windows change.
-    pub fn current_id(&self) -> Option<ViewportId> {
-        let device = self.current.as_deref()?;
-        self.panels.iter().find(|p| p.device == device).map(|p| p.id)
-    }
-
-    /// Forget the panels of docks that are gone (their monitor went away); the host stops
-    /// declaring them and their windows close.
+    /// Forget the panels of docks that are gone (their monitor went away); the Shell stops
+    /// wanting them and their windows close.
     pub fn keep_docks(&mut self, devices: &[&str]) {
         if self.current.as_deref().is_some_and(|d| !devices.contains(&d)) {
             self.machine.dismiss(None);
@@ -237,13 +223,13 @@ impl Preview {
 
     fn schedule(&self, now: Instant) {
         if let Some(due) = self.machine.deadline(now) {
-            self.ctx.request_repaint_after_for(due, ViewportId::ROOT);
+            wake::host_after(due);
         }
     }
 
-    /// In the host's frame: let the timers run out, and make sure the open preview's dock has a
-    /// panel window to declare. True while a preview shows.
-    pub fn tick(&mut self, now: Instant) -> bool {
+    /// In the host's work: let the timers run out, and make sure the open preview's dock has a
+    /// panel window.
+    pub fn tick(&mut self, now: Instant) {
         if COVERED.swap(false, Ordering::AcqRel) {
             self.machine.dismiss(None);
         }
@@ -267,8 +253,7 @@ impl Preview {
         }
         if let (true, Some(device)) = (open, device) {
             if !self.panels.iter().any(|p| p.device == device) {
-                let id = ViewportId::from_hash_of(("shellman preview panel", &device));
-                self.panels.push(Panel { device: device.clone(), id, hwnd: None });
+                self.panels.push(Panel { device: device.clone(), hwnd: None });
             }
             if self.current.as_deref() != Some(device.as_str()) {
                 self.dirty = true;
@@ -278,9 +263,8 @@ impl Preview {
         self.schedule(now);
         if open {
             // Only while a preview shows; a parked panel costs nothing.
-            self.ctx.request_repaint_after_for(close::WATCH_PERIOD, ViewportId::ROOT);
+            wake::host_after(close::WATCH_PERIOD);
         }
-        open
     }
 
     /// Read the facts and close the panel if they say so. True if it was closed.
@@ -343,27 +327,22 @@ impl Preview {
         self.warm = None;
     }
 
-    /// In the host's frame, after it declared the panels: find windows that were just made and
-    /// give them their looks, cloaked and with no glass shown. False while one is still to come.
-    pub fn adopt(&mut self) -> bool {
-        let mut all = true;
-        for panel in self.panels.iter_mut().filter(|p| p.hwnd.is_none()) {
-            let Some(hwnd) = shape::own_window(&title_for(&panel.device)) else {
-                all = false;
-                continue;
-            };
-            // Cloaked from the first moment, glass and all.
-            glass::cloak(hwnd, true);
-            shape::never_activate(hwnd);
-            shape::see_through(hwnd);
-            surface::attach(hwnd, style());
-            surface::set_islands(hwnd, &[], 1.0, true, None);
+    /// The Shell made `device`'s panel window: give it its looks, cloaked and with no glass shown.
+    pub fn adopt(&mut self, device: &str, hwnd: isize) {
+        let Some(panel) = self.panels.iter_mut().find(|p| p.device == device && p.hwnd.is_none()) else { return };
+        // Cloaked from the first moment, glass and all.
+        glass::cloak(hwnd, true);
+        shape::never_activate(hwnd);
+        surface::attach(hwnd, style());
+        surface::set_islands(hwnd, &[], 1.0, true, None);
+        place::soon(move || {
             window::show(hwnd);
-            panel.hwnd = Some(hwnd);
-            trace(|| format!("adopted {hwnd:#x} for {}", panel.device));
-            self.dirty = true;
-        }
-        all
+            shellman_gpui::surface::keep_glass_under(hwnd);
+        });
+        panel.hwnd = Some(hwnd);
+        trace(|| format!("adopted {hwnd:#x} for {device}"));
+        self.dirty = true;
+        host::request_frame();
     }
 
     /// Take the app's windows as they are now and lay the panel out for them. The host calls this
@@ -392,38 +371,35 @@ impl Preview {
         self.settle();
     }
 
-    /// In `device`'s panel frame: draw, if it shows a preview. `icons` loads app icons. Returns
-    /// what was clicked.
-    pub fn frame(&mut self, ctx: &egui::Context, device: &str, icons: draw::Icons) -> Option<Action> {
+    /// In `device`'s panel frame: draw, if it shows a preview. `icons` loads app icons (None
+    /// until one has arrived). Returns what was clicked.
+    pub fn frame(&mut self, ui: &mut Ui, device: &str, icons: &mut dyn FnMut(&Path) -> Option<Arc<Image>>) -> Option<Action> {
         let mine = self.current.as_deref() == Some(device);
         let hwnd = self.panels.iter().find(|p| p.device == device).and_then(|p| p.hwnd);
-        let (Some(hwnd), Some(anchor), true) = (hwnd, self.machine.anchor(), mine) else {
-            // A parked panel draws nothing.
-            egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |_| {});
-            return None;
-        };
+        // A parked panel draws nothing.
+        let (Some(hwnd), Some(anchor), true) = (hwnd, self.machine.anchor(), mine) else { return None };
         let now = Instant::now();
         let (was_open, epoch) = (self.machine.is_open(), self.machine.epoch());
-        self.machine.panel_pointer(now, ctx.pointer_hover_pos().is_some());
+        self.machine.panel_pointer(now, ui.pointer().is_some());
         self.changed(was_open, epoch, now);
         if !self.shown || self.layout.tiles.len() != self.drawn.len() {
             return None;
         }
         let live: Vec<bool> = self.drawn.iter().map(|w| self.thumb_of(w).is_some()).collect();
-        let k = anchor.scale / ctx.pixels_per_point();
+        let k = anchor.scale / ui.scale();
         surface::set_style(hwnd, style());
         let composed = surface::composed(hwnd);
         let view = draw::View { windows: &self.drawn, layout: &self.layout, live: &live, composed, k };
-        let action = draw::draw(ctx, &view, icons);
+        let action = draw::draw(ui, &view, icons);
         // The glass is the whole window, as one island (none while parked).
-        let full = ctx.screen_rect();
-        surface::set_islands(hwnd, &[Island::new(full, RADIUS)], ctx.pixels_per_point(), true, None);
-        self.warm_up(ctx, hwnd, (k - 1.0).abs() < 0.001);
+        let full = ui.max_rect();
+        surface::set_islands(hwnd, &[Isle::new(full, RADIUS).glass()], ui.scale(), true, None);
+        self.warm_up(ui, hwnd, (k - 1.0).abs() < 0.001);
         action
     }
 
     /// Uncloak once the panel has been drawn, at the right scale, a couple of times.
-    fn warm_up(&mut self, ctx: &egui::Context, hwnd: isize, scaled: bool) {
+    fn warm_up(&mut self, ui: &mut Ui, hwnd: isize, scaled: bool) {
         let Some(n) = self.warm else { return };
         if n + 1 >= WARM_FRAMES && (scaled || n >= WARM_CAP) {
             glass::cloak(hwnd, false);
@@ -431,7 +407,7 @@ impl Preview {
             self.warm = None;
         } else {
             self.warm = Some(n + 1);
-            ctx.request_repaint();
+            ui.request_repaint();
         }
     }
 
@@ -480,7 +456,7 @@ impl Preview {
         if window::rect_of(hwnd) != Some(rect) {
             if let Err(wait) = self.pace.take(Instant::now()) {
                 // Too soon after the last change: try again then, with whatever is latest.
-                self.ctx.request_repaint_after_for(wait, ViewportId::ROOT);
+                wake::host_after(wait);
                 return;
             }
             place::put(hwnd, rect);
@@ -506,13 +482,14 @@ impl Preview {
                 _ => thumb.hide(),
             }
         }
-        window::show(hwnd);
+        place::soon(move || {
+            window::show(hwnd);
+            shellman_gpui::surface::keep_glass_under(hwnd);
+        });
         if !self.shown {
             self.shown = true;
             self.warm = Some(0);
         }
-        if let Some(id) = self.current_id() {
-            self.ctx.request_repaint_of(id);
-        }
+        wake::wake(wake::PREVIEW);
     }
 }

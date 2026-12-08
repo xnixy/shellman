@@ -8,26 +8,31 @@
 //! the piece, its display and where it is now ("Today, main display: 40 pt from the right, 16 pt
 //! from the top").
 //!
-//! eframe gives screen readers only its root window, so the bar has an AccessKit adapter of its
-//! own (`access`) with the same names.
-//!
-//! An immediate viewport of the shelf's, made the first time arrange mode starts and kept: out
-//! of arrange mode it shows nothing and takes no clicks and is cloaked (never hidden: a hidden
-//! window makes the window library retry its frames without pause). Its glass is attached once.
+//! A surface of the shelf's, made the first time arrange mode starts and kept: out of arrange
+//! mode it is hidden. Its glass and its screen reader adapter are attached once.
 
-use super::access::{Access, Asked, Control};
 use super::{place, Item, Piece};
+use crate::app::Shelf;
+use crate::geom::{pos2, vec2, Rect};
 use crate::geometry::SHADOW;
-use egui::{pos2, vec2, Key, Modifiers, Rect, Sense, UiBuilder};
+use crate::ui::{at, line, measure, FONT};
+use shellman_gpui::surface::solid_islands;
+use gpui::{
+    div, px, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Subscription, Window, WindowHandle,
+};
 use shellman_core::monitors::Monitor;
-use shellman_ui::glass::{self, guard, GlassPanel, Island, Style};
-use shellman_ui::theme;
+use shellman_gpui::access::{self, Access, Item as AccessItem, Role};
+use shellman_gpui::surface::{self, glass_style, Backdrop, GlassPanel, Layer, SurfaceOptions};
+use shellman_gpui::theme::Palette;
+use shellman_gpui::wake;
+use shellman_ui::glass::{guard, Island};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
-    HWND_NOTOPMOST, HWND_TOPMOST, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, WM_NCACTIVATE, WM_NCPAINT, WM_STYLECHANGING, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetForegroundWindow, GetWindowLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST,
+    HWND_TOPMOST, STYLESTRUCT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, WM_NCACTIVATE, WM_NCPAINT,
+    WM_STYLECHANGING, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 /// The island's size.
@@ -63,203 +68,200 @@ pub fn window_for(m: &Monitor) -> Option<(RECT, Rect, f32)> {
     Some((rect, Rect::from_min_size(origin, island.size()), s))
 }
 
-pub struct Bar {
-    id: egui::ViewportId,
-    title: String,
-    hwnd: Option<isize>,
+const TITLE: &str = "Arrange the desktop";
+const HELP: &str = "Drag the shelf or a widget to move it. Arrow keys move the chosen one, Shift for 1 pt. Esc cancels.";
+/// The buttons, in the order screen readers and Tab get them.
+const BUTTONS: [(&str, Action); 3] = [("Reset", Action::Reset), ("Cancel", Action::Cancel), ("Done", Action::Done)];
+/// The most chips with a focus stop of their own (three pieces on each of several monitors).
+const MAX_CHIPS: usize = 24;
+
+pub struct BarView {
+    shelf: Entity<Shelf>,
+    hwnd: isize,
+    preview: bool,
     panel: Option<GlassPanel>,
-    /// Declared from now on (arrange mode has started once).
-    made: bool,
-    /// Wanted on screen, and on screen.
+    access: Access,
+    /// Wanted on screen.
     want: bool,
-    shown: bool,
     monitor: Option<Monitor>,
     placed: Option<(RECT, Rect, f32)>,
     /// The window in front before the bar took the focus, to give it back.
     before: Option<isize>,
-    /// Its tree for screen readers.
-    access: Option<Access>,
+    root: FocusHandle,
+    chip_focus: Vec<FocusHandle>,
+    button_focus: Vec<FocusHandle>,
+    _subs: Vec<Subscription>,
 }
 
-const TITLE: &str = "Arrange the desktop";
-const HELP: &str = "Drag the shelf or a widget to move it. Arrow keys move the chosen one, Shift for 1 pt. Esc cancels.";
-/// The buttons, in the order screen readers get them.
-const BUTTONS: [(&str, Action); 3] = [("Reset", Action::Reset), ("Cancel", Action::Cancel), ("Done", Action::Done)];
+/// Opens the bar's window (hidden until arrange mode shows it).
+pub fn open(shelf: Entity<Shelf>, preview: bool, cx: &mut Context<Shelf>) -> Option<WindowHandle<BarView>> {
+    let title = format!("{} arrange", shellman_core::desktop_menu::shelf_title());
+    let opts = SurfaceOptions {
+        title: &title,
+        rect: [0, 0, (W + 2.0 * SHADOW) as i32, (H + 2.0 * SHADOW) as i32],
+        layer: Layer::Top,
+        no_activate: false,
+        show: false,
+        backdrop: Backdrop::Transparent,
+    };
+    let made = surface::open_surface(cx, opts, move |window, cx, hwnd| {
+        if hwnd != 0 {
+            prepare(hwnd);
+        }
+        BarView::new(shelf, hwnd, preview, window, cx)
+    });
+    match made {
+        Ok(h) => {
+            crate::log::line(format!("window for {title}"));
+            Some(h)
+        }
+        Err(e) => {
+            crate::log::line(format!("could not open the arrange bar: {e}"));
+            None
+        }
+    }
+}
 
-impl Bar {
-    pub fn new() -> Self {
+impl BarView {
+    fn new(shelf: Entity<Shelf>, hwnd: isize, preview: bool, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let panel = (hwnd != 0).then(|| {
+            let panel = GlassPanel::attach(hwnd, glass_style(RADIUS));
+            panel.set_islands_only(&[], 1.0, None);
+            panel
+        });
+        let waker = wake::waker(cx, |_: &mut Self, cx| cx.notify());
+        let access = Access::attach(hwnd, TITLE, waker);
+        let subs = vec![cx.observe(&shelf, |_, _, cx| cx.notify())];
+        let stop = |cx: &mut Context<Self>, i: usize| cx.focus_handle().tab_stop(true).tab_index(i as isize);
+        let chip_focus = (0..MAX_CHIPS).map(|i| stop(cx, i)).collect();
+        let button_focus = (0..BUTTONS.len()).map(|i| stop(cx, MAX_CHIPS + i)).collect();
         Self {
-            id: egui::ViewportId::from_hash_of("shellman arrange bar"),
-            title: format!("{} arrange", shellman_core::desktop_menu::shelf_title()),
-            hwnd: None,
-            panel: None,
-            made: false,
+            shelf,
+            hwnd,
+            preview,
+            panel,
+            access,
             want: false,
-            shown: false,
             monitor: None,
             placed: None,
             before: None,
-            access: None,
+            root: cx.focus_handle(),
+            chip_focus,
+            button_focus,
+            _subs: subs,
         }
     }
 
-    /// Show the bar on monitor `m`.
-    pub fn show(&mut self, m: Monitor) {
-        self.made = true;
+    /// Show the bar on monitor `m`, on top with the keyboard focus. False when there is no room
+    /// for it there: without it there are no controls and no keyboard, so arrange mode must not
+    /// go on.
+    pub fn show(&mut self, m: Monitor, window: &mut Window, _cx: &mut Context<Self>) -> bool {
         self.want = true;
         self.monitor = Some(m);
         self.placed = None;
+        if !self.place() {
+            crate::log::line("arrange: no room for the bar");
+            self.want = false;
+            return false;
+        }
+        let front = unsafe { GetForegroundWindow() };
+        if front.0 as isize != self.hwnd && !front.is_invalid() {
+            self.before = Some(front.0 as isize);
+        }
+        let (hwnd, preview) = (self.hwnd, self.preview);
+        shellman_gpui::surface::later_on_ui_thread(move || show_focused(hwnd, preview));
+        window.focus(&self.root);
+        true
+    }
+
+    /// Place the window for its monitor (once GPUI is out of its update); false when it has no
+    /// place there.
+    fn place(&mut self) -> bool {
+        self.placed = self.monitor.as_ref().and_then(window_for);
+        let Some((rect, _, _)) = self.placed else { return false };
+        let hwnd = self.hwnd;
+        shellman_gpui::surface::later_on_ui_thread(move || put(hwnd, rect));
+        true
     }
 
     /// The monitors changed: place it again on the same monitor if it is still there, else on
-    /// the first given.
+    /// the primary or the first given.
     pub fn follow(&mut self, monitors: &[Monitor]) {
         let Some(old) = &self.monitor else { return };
         let same = monitors.iter().find(|m| m.device == old.device).or_else(|| monitors.iter().find(|m| m.primary)).or(monitors.first());
         self.monitor = same.cloned();
-        self.placed = None;
+        if self.want {
+            self.place();
+        }
     }
 
+    /// Hide it, and give the focus back to the window that had it.
     pub fn hide(&mut self) {
-        self.want = false;
-    }
-
-    fn builder(&self) -> egui::ViewportBuilder {
-        egui::ViewportBuilder::default()
-            .with_title(self.title.clone())
-            .with_inner_size([W + 2.0 * SHADOW, H + 2.0 * SHADOW])
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_resizable(false)
-            .with_taskbar(false)
-            .with_visible(false)
-    }
-
-    /// In the shelf's frame: declare the window (once made) and draw it.
-    pub fn frame(&mut self, ctx: &egui::Context) -> Option<Action> {
-        if !self.made {
-            return None;
-        }
-        let mut out = None;
-        ctx.show_viewport_immediate(self.id, self.builder(), |vctx, _| {
-            out = self.view(vctx);
-            shellman_ui::font_atlas::end_frame(vctx);
-        });
-        out
-    }
-
-    fn adopt(&mut self, ctx: &egui::Context) -> bool {
-        if self.hwnd.is_some() {
-            return true;
-        }
-        let Some(hwnd) = crate::own_window(&self.title) else { return false };
-        prepare(hwnd);
-        // Before the window is first shown, as the adapter needs.
-        self.access = Some(Access::attach(hwnd, ctx));
-        let panel = GlassPanel::attach(hwnd, Style::from_theme(RADIUS));
-        panel.set_islands_only(&[], 1.0, None);
-        self.panel = Some(panel);
-        self.hwnd = Some(hwnd);
-        crate::log::line(format!("window for {}", self.title));
-        true
-    }
-
-    fn view(&mut self, ctx: &egui::Context) -> Option<Action> {
-        crate::theme_for(ctx);
-        if !self.adopt(ctx) {
-            ctx.request_repaint();
-            return None;
-        }
-        let hwnd = self.hwnd?;
-        if !self.want {
-            if self.shown {
-                self.shown = false;
-                if let Some(p) = &self.panel {
-                    p.set_islands_only(&[], ctx.pixels_per_point(), None);
-                }
-                glass::cloak(hwnd, true);
-                unsafe {
-                    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-                    let _ = SetWindowPos(HWND(hwnd as *mut _), Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
-                    if GetForegroundWindow().0 as isize == hwnd {
-                        if let Some(b) = self.before.take() {
-                            let _ = SetForegroundWindow(HWND(b as *mut _));
-                        }
-                    }
-                }
-            }
-            return None;
-        }
-        if self.placed.is_none() {
-            self.placed = self.monitor.as_ref().and_then(window_for);
-            if let Some((rect, _, _)) = self.placed {
-                put(hwnd, rect);
-            }
-        }
-        if !self.shown && self.placed.is_some() {
-            self.shown = true;
-            glass::cloak(hwnd, false);
-            let front = unsafe { GetForegroundWindow() };
-            if front.0 as isize != hwnd && !front.is_invalid() {
-                self.before = Some(front.0 as isize);
-            }
-            show_focused(hwnd);
-        }
-        let Some((_, island, scale)) = self.placed else {
-            // No room for the bar on that monitor: without it there are no controls and no
-            // keyboard, so arrange mode does not go on.
-            crate::log::line("arrange: no room for the bar");
-            return Some(Action::Cancel);
-        };
-        if (scale - ctx.pixels_per_point()).abs() > 0.01 {
-            ctx.request_repaint();
-            return None;
-        }
-        let islands = [Island::new(island, RADIUS)];
-        let style = Style::from_theme(RADIUS);
-        let composed = self.panel.as_ref().is_some_and(GlassPanel::composed);
-        let mut out = None;
-        // What a screen reader asked for: a button pressed, or a piece chosen (given the focus).
-        let mut focus_chip = None;
-        for asked in self.access.as_ref().map(Access::take).unwrap_or_default() {
-            match asked {
-                Asked::Button(i) => out = BUTTONS.get(i).map(|b| b.1),
-                Asked::Chip(i) => focus_chip = Some(i),
-            }
-        }
-        let mut drawn = Drawn::default();
-        egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| {
-            let under = ui.painter().add(egui::Shape::Noop);
-            if let Some(a) = content(ui, island, focus_chip, &mut drawn) {
-                out = Some(a);
-            }
-            if !composed {
-                ui.painter().set(under, egui::Shape::Vec(glass::islands::solid_shapes(&islands, &style)));
-            }
-        });
-        if let Some(access) = &mut self.access {
-            access.update(TITLE, HELP, island, &drawn.buttons, &drawn.chips, ctx.pixels_per_point());
+        if !std::mem::take(&mut self.want) {
+            return;
         }
         if let Some(p) = &self.panel {
-            p.set_style(style);
-            p.set_islands_only(&islands, ctx.pixels_per_point(), None);
+            p.set_islands_only(&[], 1.0, None);
         }
-        // With no chip focused (a piece chosen by dragging it), the arrows move the chosen one.
-        if ctx.memory(|m| m.focused().is_none()) {
-            let fine = ctx.input(|i| i.modifiers.shift);
-            let d = ctx.input_mut(super::arrows);
-            if let (true, Some(p)) = (d != vec2(0.0, 0.0), super::chosen()) {
-                super::step(&p, d, fine);
-                ctx.request_repaint_of(egui::ViewportId::ROOT);
+        let (hwnd, before) = (self.hwnd, self.before.take());
+        shellman_gpui::surface::later_on_ui_thread(move || unsafe {
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            let _ = SetWindowPos(HWND(hwnd as *mut _), Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+            let was_front = GetForegroundWindow().0 as isize == hwnd;
+            surface::hide(hwnd);
+            if let (true, Some(b)) = (was_front, before) {
+                let _ = SetForegroundWindow(HWND(b as *mut _));
+            }
+        });
+    }
+
+    /// Ask the shelf for `action` once this bar is out of its update (the shelf hides the bar).
+    fn ask(&self, action: Action, cx: &mut Context<Self>) {
+        let shelf = self.shelf.clone();
+        cx.defer(move |cx| shelf.update(cx, |s, cx| s.arrange_action(action, cx)));
+    }
+
+    /// A piece was chosen or moved: every window draws again.
+    fn changed(&self, cx: &mut Context<Self>) {
+        let shelf = self.shelf.clone();
+        cx.defer(move |cx| shelf.update(cx, |s, cx| s.refresh_all(cx)));
+        cx.notify();
+    }
+
+    fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let pieces = super::pieces();
+        let chip = self.chip_focus.iter().position(|h| h.is_focused(window)).filter(|i| *i < pieces.len());
+        let button = self.button_focus.iter().position(|h| h.is_focused(window));
+        let key = e.keystroke.key.as_str();
+        match key {
+            "escape" => self.ask(Action::Cancel, cx),
+            "tab" if e.keystroke.modifiers.shift => window.focus_prev(),
+            "tab" => window.focus_next(),
+            "enter" | "space" => match (chip, button) {
+                (Some(i), _) => {
+                    super::select(&pieces[i].key, pieces[i].item);
+                    self.changed(cx);
+                }
+                (_, Some(b)) => self.ask(BUTTONS[b].1, cx),
+                // With nothing focused, Enter is Done.
+                _ if key == "enter" => self.ask(Action::Done, cx),
+                _ => {}
+            },
+            _ => {
+                let Some(d) = super::arrow(key) else { return };
+                let fine = e.keystroke.modifiers.shift;
+                // The arrows move the piece whose chip has the focus, else the chosen one.
+                let piece = match chip {
+                    Some(i) => Some(pieces[i].clone()),
+                    None if button.is_none() => super::chosen(),
+                    None => None,
+                };
+                if let Some(p) = piece {
+                    super::step(&p, d, fine);
+                    self.changed(cx);
+                }
             }
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            out = Some(Action::Cancel);
-        }
-        if out.is_none() && ctx.memory(|m| m.focused().is_none()) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
-            out = Some(Action::Done);
-        }
-        out
     }
 }
 
@@ -281,96 +283,214 @@ pub fn chip_name(p: &Piece, several: bool) -> String {
     format!("{}{display}: {at}", p.item.label())
 }
 
-/// The controls as drawn, for screen readers.
-#[derive(Default)]
-struct Drawn {
-    buttons: Vec<Control>,
-    chips: Vec<Control>,
+/// One control as drawn this frame, in the window's points.
+pub struct Control {
+    pub name: String,
+    pub rect: Rect,
+    /// A piece's chip (with whether it is chosen), or a button.
+    pub chip: Option<bool>,
+    pub focused: bool,
 }
 
-fn content(ui: &mut egui::Ui, island: Rect, focus_chip: Option<usize>, drawn: &mut Drawn) -> Option<Action> {
-    let c = theme::colors();
-    let mut out = None;
-    let inner = island.shrink2(vec2(22.0, 16.0));
-    ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(TITLE).font(theme::semibold_font(15.0)).color(c.text));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Right to left: Done first.
-                for (name, action) in BUTTONS.iter().rev() {
-                    let button = if *action == Action::Done { theme::primary_button(name) } else { theme::secondary_button(name) };
-                    let mut resp = ui.add(button);
-                    if *action == Action::Reset {
-                        resp = resp.on_hover_text("Put the shelf and widgets back in their usual places");
-                    }
-                    if resp.clicked() {
-                        out = Some(*action);
-                    }
-                    drawn.buttons.insert(0, Control { name: (*name).to_owned(), rect: resp.rect, chip: None, focused: resp.has_focus() });
-                }
-            });
-        });
-        ui.add_space(8.0);
+/// What a screen reader gets of the bar: a radio button per piece (named with where it is), the
+/// three buttons, and the line of help.
+pub fn access_items(help: &str, help_rect: Rect, buttons: &[Control], chips: &[Control]) -> Vec<AccessItem> {
+    let mut items = Vec::new();
+    for (i, c) in chips.iter().enumerate() {
+        let item = AccessItem::new(access::id_of(("arrange chip", i)), c.rect.ltwh(), Role::RadioButton, c.name.clone());
+        items.push(item.toggled(c.chip == Some(true)).focused(c.focused));
+    }
+    for (i, c) in buttons.iter().enumerate() {
+        items.push(AccessItem::new(access::id_of(("arrange button", i)), c.rect.ltwh(), Role::Button, c.name.clone()).focused(c.focused));
+    }
+    items.push(AccessItem::new(access::id_of("arrange help"), help_rect.ltwh(), Role::Label, help));
+    items
+}
+
+impl Render for BarView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::current();
+        let scale = window.scale_factor();
+        let vs = window.viewport_size();
+        let size = (f32::from(vs.width), f32::from(vs.height));
+        let mut root = div().id("bar").size_full().relative().font_family(FONT).text_color(p.text).track_focus(&self.root).on_key_down(cx.listener(Self::key));
+        let placed = self.placed.filter(|_| self.want && super::active());
+        let Some((_, island, at_scale)) = placed else {
+            self.access.publish(size, scale);
+            return root;
+        };
+        if (at_scale - scale).abs() > 0.01 {
+            // Not yet at its monitor's scale: the next frame is.
+            window.request_animation_frame();
+            return root;
+        }
+        if super::dragging() {
+            // The chips' words follow the piece being dragged.
+            window.request_animation_frame();
+        }
+        let style = glass_style(RADIUS);
+        let islands = [Island::at(island.ltwh(), RADIUS)];
+        let composed = match &self.panel {
+            Some(panel) => {
+                panel.set_style(style);
+                panel.set_islands_only(&islands, scale, None);
+                panel.composed()
+            }
+            None => false,
+        };
+        if !composed {
+            root = root.children(solid_islands(&islands, &style));
+        }
+        let inner = island.shrink2(vec2(22.0, 16.0));
+        // The title, and the buttons right to left: Done first.
+        root = root.child(line(inner.left(), inner.top() + 16.0, inner.width() / 2.0, TITLE, 15.0, FontWeight::SEMIBOLD, p.text));
+        let mut buttons = Vec::new();
+        let mut x = inner.right();
+        for (i, (name, action)) in BUTTONS.iter().enumerate().rev() {
+            let w = (measure(window, name, 14.0, FontWeight::NORMAL) + 32.0).max(80.0);
+            let r = Rect::from_min_size(pos2(x - w, inner.top()), vec2(w, 32.0));
+            x -= w + 8.0;
+            let focus = self.button_focus[i].clone();
+            let focused = focus.is_focused(window);
+            let primary = *action == Action::Done;
+            let (fill, text, hover) = if primary { (p.primary, p.on_primary, p.primary) } else { (gpui::transparent_black().into(), p.text, p.row_hover) };
+            let action = *action;
+            let mut b = at(r)
+                .id(("arrange button", i))
+                .track_focus(&focus)
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.0))
+                .bg(fill)
+                .text_size(px(14.0))
+                .text_color(text)
+                .when_primary(primary, p.border)
+                .cursor_pointer()
+                .hover(move |s| if primary { s.opacity(0.9) } else { s.bg(hover) })
+                .on_click(cx.listener(move |this, _, _, cx| this.ask(action, cx)))
+                .child(*name);
+            if action == Action::Reset {
+                b = b.tooltip(|_, cx| cx.new(|_| Tip("Put the shelf and widgets back in their usual places")).into());
+            }
+            if focused {
+                root = root.child(at(r.expand(2.0)).rounded(px(9.0)).border(px(2.0)).border_color(p.text));
+            }
+            root = root.child(b);
+            buttons.insert(0, Control { name: (*name).to_owned(), rect: r, chip: None, focused });
+        }
+        // A chip per piece: selects it on a click, Enter or Space; with the focus, the arrows
+        // move it.
         let pieces = super::pieces();
-        let several = pieces.iter().any(|p| p.key != pieces[0].key);
-        egui::ScrollArea::horizontal().id_salt("pieces").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for (i, p) in pieces.iter().enumerate() {
-                    drawn.chips.push(chip(ui, p, several, focus_chip == Some(i)));
-                }
-            });
-        });
-        ui.add_space(6.0);
-        ui.label(egui::RichText::new(HELP).size(12.0).color(c.muted));
-    });
-    out
+        let several = pieces.iter().any(|q| q.key != pieces[0].key);
+        let mut chips = Vec::new();
+        let mut x = inner.left();
+        let chip_top = inner.top() + 32.0 + 8.0;
+        let mut row = div().id("pieces").absolute().left(px(inner.left())).top(px(chip_top)).w(px(inner.width())).h(px(34.0)).overflow_x_scroll();
+        let mut changed = false;
+        for (i, q) in pieces.iter().enumerate() {
+            let selected = super::is_selected(&q.key, q.item);
+            let text = if several { format!("{} · {}", q.item.label(), q.display) } else { q.item.label().to_owned() };
+            let w = measure(window, &text, 13.0, FontWeight::NORMAL) + 28.0;
+            let r = Rect::from_min_size(pos2(x, chip_top), vec2(w, 30.0));
+            let focus = self.chip_focus.get(i).cloned();
+            let focused = focus.as_ref().is_some_and(|f| f.is_focused(window));
+            if focused && !selected {
+                // A chip with the focus is the chosen piece.
+                super::select(&q.key, q.item);
+                changed = true;
+            }
+            let (fill, ink, border) = if selected {
+                (p.accent, p.on_accent, if p.high_contrast { p.border } else { p.accent })
+            } else {
+                (gpui::transparent_black().into(), p.text, p.border)
+            };
+            let local = Rect::from_min_size(pos2(x - inner.left(), 2.0), vec2(w, 30.0));
+            let (key, item, hover) = (q.key.clone(), q.item, p.row_hover);
+            let mut c = at(local)
+                .id(("arrange chip", i))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(fill)
+                .border(px(1.0))
+                .border_color(border)
+                .text_size(px(13.0))
+                .text_color(ink)
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                    super::select(&key, item);
+                    if let Some(f) = this.chip_focus.get(i) {
+                        window.focus(f);
+                    }
+                    this.changed(cx);
+                }))
+                .child(text);
+            if !selected {
+                c = c.hover(move |s| s.bg(hover));
+            }
+            if let Some(f) = &focus {
+                c = c.track_focus(f);
+            }
+            if focused {
+                row = row.child(at(local.expand(2.0)).rounded_full().border(px(2.0)).border_color(p.text));
+            }
+            row = row.child(c);
+            chips.push(Control { name: chip_name(q, several), rect: r, chip: Some(selected), focused });
+            x += w + 8.0;
+        }
+        root = root.child(row);
+        if changed {
+            self.changed(cx);
+        }
+        let help_y = chip_top + 30.0 + 6.0 + 10.0;
+        let help_rect = Rect::from_min_size(pos2(inner.left(), help_y - 10.0), vec2(inner.width(), 20.0));
+        root = root.child(line(inner.left(), help_y, inner.width(), HELP, 12.0, FontWeight::NORMAL, p.muted));
+        if self.access.listening() {
+            for item in access_items(HELP, help_rect, &buttons, &chips) {
+                self.access.item(item);
+            }
+        }
+        self.access.publish(size, scale);
+        root
+    }
 }
 
-/// A piece's chip: selects it on a click, Enter or Space; with the focus, the arrows move it.
-fn chip(ui: &mut egui::Ui, p: &Piece, several: bool, focus: bool) -> Control {
-    let c = theme::colors();
-    let selected = super::is_selected(&p.key, p.item);
-    let text = if several { format!("{} · {}", p.item.label(), p.display) } else { p.item.label().to_owned() };
-    let galley = ui.painter().layout_no_wrap(text, egui::FontId::proportional(13.0), if selected { c.on_accent } else { c.text });
-    let size = vec2(galley.size().x + 28.0, 30.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    if focus {
-        resp.request_focus();
-        super::select(&p.key, p.item);
+/// A button's line of explanation, shown while the pointer rests on it.
+struct Tip(&'static str);
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::current();
+        div()
+            .font_family(FONT)
+            .text_size(px(12.0))
+            .text_color(p.text)
+            .bg(p.card)
+            .border(px(1.0))
+            .border_color(p.border)
+            .rounded(px(7.0))
+            .px(px(8.0))
+            .py(px(4.0))
+            .child(self.0)
     }
-    let name = chip_name(p, several);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, name.clone()));
-    let fill = if selected {
-        c.accent_fill
-    } else if resp.hovered() {
-        c.row_hover
-    } else {
-        egui::Color32::TRANSPARENT
-    };
-    let stroke = egui::Stroke::new(1.0_f32, if selected && !c.high_contrast { c.accent_fill } else { c.hairline });
-    ui.painter().rect(rect, theme::shape::pill(rect), fill, stroke, egui::StrokeKind::Inside);
-    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, c.text);
-    theme::focus_ring(ui, &resp, rect, rect.height() / 2.0);
-    if resp.clicked() {
-        super::select(&p.key, p.item);
-        resp.request_focus();
-    }
-    if resp.has_focus() {
-        // The arrows are this chip's while it has the focus, not egui's focus moves.
-        ui.memory_mut(|m| {
-            m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: false, escape: false })
-        });
-        if !selected {
-            super::select(&p.key, p.item);
-        }
-        let fine = ui.input(|i| i.modifiers.shift);
-        let d = ui.input_mut(super::arrows);
-        if d != vec2(0.0, 0.0) {
-            super::step(p, d, fine);
-            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+}
+
+/// A secondary button's 1 pt rim.
+trait Rim {
+    fn when_primary(self, primary: bool, border: gpui::Rgba) -> Self;
+}
+
+impl Rim for gpui::Stateful<gpui::Div> {
+    fn when_primary(self, primary: bool, border: gpui::Rgba) -> Self {
+        if primary {
+            self
+        } else {
+            self.border(px(1.0)).border_color(border)
         }
     }
-    Control { name, rect, chip: Some(selected), focused: resp.has_focus() }
 }
 
 const SUBCLASS: usize = 0x6172_7267;
@@ -385,16 +505,11 @@ fn prepare(hwnd: isize) {
         SetWindowLongPtrW(h, GWL_EXSTYLE, fix_ex(ex) as isize);
         let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
         SetWindowLongPtrW(h, GWL_STYLE, fix_style(style) as isize);
-        let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
-        let _ = SetWindowPos(h, None, 0, 0, 0, 0, flags);
-        let none: u32 = 0xFFFF_FFFE;
-        let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(h, windows::Win32::Graphics::Dwm::DWMWA_BORDER_COLOR, (&raw const none).cast(), 4);
     }
-    crate::window::extend_frame(h);
 }
 
 fn fix_ex(ex: u32) -> u32 {
-    (ex & !WS_EX_APPWINDOW.0) | WS_EX_TOOLWINDOW.0
+    (ex & !(WS_EX_APPWINDOW.0 | WS_EX_NOACTIVATE.0)) | WS_EX_TOOLWINDOW.0
 }
 
 fn fix_style(style: u32) -> u32 {
@@ -430,28 +545,30 @@ fn put(hwnd: isize, rect: RECT) {
         unsafe {
             let _ = SetWindowPos(h, Some(HWND_TOPMOST), rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         }
+        surface::keep_glass_under(hwnd);
     }
 }
 
 /// Shown on top with the keyboard focus (this process was just picked from its menu, so
-/// Windows lets it; if not, one press of an unused key makes it the last input's sender).
-fn show_focused(hwnd: isize) {
+/// Windows lets it; if not, one press of an unused key makes it the last input's sender, but
+/// not for a preview, which sends no input).
+fn show_focused(hwnd: isize, preview: bool) {
     let h = HWND(hwnd as *mut _);
     unsafe {
         let flags = SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
         let _ = SetForegroundWindow(h);
-        if GetForegroundWindow() != h {
+        if GetForegroundWindow() != h && !preview {
             shellman_core::foreground::send_mask();
             let _ = SetForegroundWindow(h);
         }
     }
+    surface::keep_glass_under(hwnd);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shellman_core::settings::desktop::Edge;
 
     fn mon(left: i32, top: i32, w: i32, h: i32, scale: f32) -> Monitor {
         let r = RECT { left, top, right: left + w, bottom: top + h };
@@ -483,6 +600,25 @@ mod tests {
         let t = Rect::from_min_size(pos2(2560.0 - 40.0 - 372.0, 56.0), vec2(372.0, 250.0));
         let p = Piece { key: "x".into(), item: Item::Today, display: "display 2".into(), rect: t, work };
         assert_eq!(chip_name(&p, true), "Today, display 2: 40 pt from the right, 16 pt from the top");
-        let _ = Edge::Left;
+    }
+
+    #[test]
+    fn every_control_is_named_and_the_focus_follows() {
+        let r = Rect::from_min_size(pos2(10.0, 10.0), vec2(80.0, 30.0));
+        let b = |name: &str, focused| Control { name: name.into(), rect: r, chip: None, focused };
+        let chips = vec![Control { name: "Shelf: left edge, centred".into(), rect: r, chip: Some(true), focused: true }];
+        let items = access_items("Drag…", r, &[b("Reset", false), b("Cancel", false), b("Done", false)], &chips);
+        assert_eq!(items.len(), 5);
+        assert!(items.iter().all(|i| !i.name.is_empty()));
+        assert_eq!(items[0].role, Role::RadioButton);
+        assert_eq!(items[0].toggled, Some(true));
+        assert!(items[0].focused);
+        assert_eq!(items[0].bounds, [10.0, 10.0, 80.0, 30.0]);
+        assert_eq!(items.iter().filter(|i| i.role == Role::Button).count(), 3);
+        assert!(items.iter().filter(|i| i.role == Role::Button).all(|i| !i.focused));
+        assert_eq!(items[4].role, Role::Label);
+        // Ids are unique, so a reader's click finds its control.
+        let ids: std::collections::HashSet<u64> = items.iter().map(|i| i.id).collect();
+        assert_eq!(ids.len(), items.len());
     }
 }

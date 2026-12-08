@@ -8,8 +8,8 @@
 
 use std::sync::{Arc, Mutex};
 
-/// Called from a watcher's thread whenever there is something new to show. For an egui app,
-/// `move || ctx.request_repaint()`.
+/// Called from a watcher's thread whenever there is something new to show: it wakes the UI (for
+/// a GPUI view, `shellman_gpui::wake::Waker`).
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// The newest reading a worker has published and the UI has not yet taken. Older readings are

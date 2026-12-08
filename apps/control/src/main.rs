@@ -5,6 +5,11 @@
 //! Run once, it stays resident with its window hidden; run again (the top bar's status group
 //! does), it tells the resident one to show or hide, and exits. `--background` starts the
 //! resident process without showing the panel.
+//!
+//! `--gpui-preview` opens the panel on its own with sample data, to look at: no single instance,
+//! no hooks, nothing live and nothing done to the system; Esc ends it. With it, `--light` shows
+//! the light palette, `--power` the power choices, `--expanded` every sound output and `--focus`
+//! a keyboard focus ring.
 
 mod app;
 mod place;
@@ -13,105 +18,68 @@ mod settings_page;
 mod summon;
 mod views;
 
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use shellman_ui::appearance::{self, Appearance};
-use shellman_ui::glass::{GlassPanel, Style};
-use shellman_ui::theme;
+use gpui::App;
+use shellman_gpui::surface::{self, glass_style, GlassPanel, Layer, SurfaceOptions};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-fn main() -> eframe::Result {
+fn main() {
     shellman_core::timing::init("control");
-    let background = std::env::args().any(|a| a == "--background");
-    let instance = match summon::claim(background) {
-        summon::Claim::Signalled => return Ok(()),
-        summon::Claim::Resident(instance) => instance,
+    let has = |flag: &str| std::env::args().any(|a| a == flag);
+    let preview = has("--gpui-preview");
+    let background = has("--background");
+    // SHELLMAN_FORCE_LIGHT: look at the light palette without changing Windows' setting.
+    if std::env::var_os("SHELLMAN_FORCE_LIGHT").is_some() || (preview && has("--light")) {
+        app::FORCE_LIGHT.store(true, Ordering::Relaxed);
+    }
+    let instance = if preview {
+        None
+    } else {
+        match summon::claim(background) {
+            summon::Claim::Signalled => return,
+            summon::Claim::Resident(instance) => Some(instance),
+        }
     };
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("shellman control centre")
-            .with_inner_size([place::WIDTH, 480.0])
-            .with_visible(false)
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_resizable(false)
-            .with_always_on_top()
-            .with_taskbar(false),
-        // A test copy (SHELLMAN_CONFIG_DIR) keeps its window state beside its settings.
-        persistence_path: shellman_core::config::ui_state_override("control"),
-        ..Default::default()
-    };
-    shellman_core::timing::mark("eframe start (window, GL context)");
-    eframe::run_native(
-        "shellman-control",
-        options,
-        Box::new(move |cc| {
-            shellman_ui::timing::gl_ready(cc.gl.as_deref());
-            theme::install_fonts(&cc.egui_ctx);
-            theme::set_light(cc.egui_ctx.theme() == egui::Theme::Light);
-            theme::apply(&cc.egui_ctx);
-            let look = Appearance::load_or(Appearance::default());
-            look.apply(&cc.egui_ctx);
-            let mut hwnd = 0isize;
-            if let Ok(handle) = cc.window_handle() {
-                if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-                    hwnd = win32.hwnd.get();
+    let sample = (has("--power"), has("--expanded"), has("--focus"));
+    let look = shellman_gpui::init_theme();
+    shellman_core::timing::mark("gpui start");
+    gpui::Application::new().run(move |cx: &mut App| {
+        let opts = SurfaceOptions {
+            title: "shellman control centre",
+            // Placed and sized at each showing (see `summon`).
+            rect: [0, 0, 1, 1],
+            layer: Layer::Top,
+            // The panel takes the keyboard: Esc, Tab and the arrows work in it.
+            no_activate: false,
+            show: false,
+            backdrop: surface::Backdrop::Transparent,
+        };
+        let resident = instance.as_ref();
+        let opened = surface::open_surface(cx, opts, move |window, cx, hwnd| {
+            let waker = shellman_gpui::wake::waker(cx, |this: &mut app::Control, cx| this.on_wake(cx));
+            let shared = Arc::new(summon::Shared::new(waker.clone(), preview));
+            // Rounded glass under the island; without it (not composed), the island paints its
+            // own surface.
+            let panel = (hwnd != 0).then(|| GlassPanel::attach(hwnd, glass_style(place::RADIUS)));
+            if hwnd != 0 {
+                summon::prepare(hwnd, shared.clone());
+            }
+            let mut view = app::Control::new(window, cx, hwnd, shared.clone(), waker, panel, look, preview);
+            if preview {
+                view.sample(sample.0, sample.1, sample.2);
+                summon::request_show(hwnd, &shared);
+            } else if let Some(instance) = resident {
+                instance.serve(hwnd, shared.clone());
+                if !background {
+                    instance.summon();
                 }
             }
-            // Rounded glass under the panel; without it, the panel paints its own surface.
-            let panel = (hwnd != 0).then(|| GlassPanel::attach(hwnd, Style::from_theme(place::RADIUS)));
-            let glass = panel.as_ref().is_some_and(GlassPanel::composed);
-            if hwnd != 0 {
-                summon::prepare(hwnd);
-            }
-            let shared = Arc::new(summon::Shared::default());
-            instance.serve(hwnd, cc.egui_ctx.clone(), shared.clone());
-            if !background {
-                instance.summon();
-            }
-            let look_watch = shellman_core::watch::Watcher::new(cc.egui_ctx.clone());
-            if let Some(dir) = appearance::file().and_then(|f| f.parent().map(|p| p.to_path_buf())) {
-                look_watch.set_dirs(vec![dir]);
-            }
-            Ok(Box::new(Shell {
-                inner: app::Control::new(cc.egui_ctx.clone(), hwnd, glass, shared),
-                panel,
-                look,
-                look_watch,
-                _instance: instance,
-            }))
-        }),
-    )
-}
-
-/// The window's shell: follows the shared look live, and hands each frame to the panel.
-struct Shell {
-    inner: app::Control,
-    /// The panel's rounded glass (None only without a window handle).
-    panel: Option<GlassPanel>,
-    look: Appearance,
-    look_watch: shellman_core::watch::Watcher,
-    /// Holds the single-instance mutex for as long as the process runs.
-    _instance: summon::Instance,
-}
-
-impl eframe::App for Shell {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0, 0.0, 0.0, 0.0]
-    }
-
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if !self.look_watch.poll().is_empty() {
-            let look = Appearance::load_or(self.look);
-            if look != self.look {
-                self.look = look;
-                look.apply(ctx);
-            }
+            view
+        });
+        // The instance's mutex and event stay open for as long as the process runs (nothing
+        // closes them), so the next start finds this one.
+        if opened.is_err() {
+            cx.quit();
         }
-        let islands = self.inner.frame(ctx);
-        // After the frame, which takes the light or dark mode. Both are free when nothing changed.
-        if let Some(panel) = &self.panel {
-            panel.set_style(Style::from_theme(place::RADIUS));
-            panel.set_islands(&islands, ctx.pixels_per_point());
-        }
-    }
+    });
 }

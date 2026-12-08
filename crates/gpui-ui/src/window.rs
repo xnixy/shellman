@@ -15,9 +15,10 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, GetWindowRect, IsZoomed, PostMessageW, SC_MAXIMIZE, SC_MINIMIZE,
+    DefWindowProcW, GetClientRect, GetCursorPos, GetWindowRect, IsZoomed, PostMessageW, SC_MAXIMIZE, SC_MINIMIZE,
     SC_RESTORE, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, WM_CAPTURECHANGED, WM_CLOSE, WM_LBUTTONUP,
-    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_SYSCOMMAND,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
+    WM_SYSCOMMAND,
 };
 
 const SUBCLASS_ID: usize = 0x5348_4D46;
@@ -124,7 +125,9 @@ fn install_frame_subclass(hwnd: isize, resizable: bool) {
                 resizable,
                 caption_h: crate::titlebar::TITLEBAR_H,
                 close_enabled: true,
-                full_titlebar_drag: true,
+                // The title bar's own `WindowControlArea::Drag` strips move the window, so its
+                // buttons, tabs and search fields stay clickable.
+                full_titlebar_drag: false,
                 pressed_nc: None,
             },
         );
@@ -210,6 +213,13 @@ unsafe extern "system" fn gpui_frame_proc(
             }
 
             DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+        // A press or double-click on a drag strip (`WindowControlArea::Drag`) goes straight to
+        // Windows, which moves the window (or maximizes it on a double-click). GPUI would offer it
+        // to the view first, and any focusable view under it (Files' and the terminal's roots)
+        // takes it, so the window would never move.
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if wparam.0 == HTCAPTION as usize => {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_NCLBUTTONDOWN => {
             let hit = wparam.0;

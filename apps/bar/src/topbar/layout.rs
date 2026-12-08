@@ -4,6 +4,8 @@
 //! float `MARGIN` below the screen's top edge, and `BELOW` more is kept free under them so a
 //! maximized window's edge never touches their glass.
 
+use crate::geom::Rect;
+
 /// From the screen's top edge to the islands.
 pub const MARGIN: f32 = 12.0;
 /// The islands' height.
@@ -18,14 +20,14 @@ pub const SIDE: f32 = 16.0;
 pub const SPACE: f32 = 12.0;
 
 /// The band the islands sit in, in a window whose client area is `bar`.
-pub fn row(bar: egui::Rect) -> egui::Rect {
+pub fn row(bar: Rect) -> Rect {
     let top = bar.top() + MARGIN;
-    egui::Rect::from_x_y_ranges(bar.x_range(), top..=top + ISLAND_H)
+    Rect::from_x_y_ranges(bar.x_range(), top..=top + ISLAND_H)
 }
 
 /// The centre island's left edge for content `width` points wide: centred on the bar, unless that
 /// would run into the right island (which begins at `right_starts`), then just left of it.
-pub fn centre_left(bar: egui::Rect, width: f32, right_starts: f32) -> f32 {
+pub fn centre_left(bar: Rect, width: f32, right_starts: f32) -> f32 {
     let centred = bar.center().x - width / 2.0;
     centred.min(right_starts - SPACE - width)
 }
@@ -33,7 +35,7 @@ pub fn centre_left(bar: egui::Rect, width: f32, right_starts: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{pos2, Rect};
+    use crate::geom::pos2;
 
     #[test]
     fn the_islands_float_below_the_edge_and_leave_room_under_them() {

@@ -24,7 +24,7 @@ const ICON_ONLY_W: f32 = 38.0;
 #[cfg_attr(not(test), allow(dead_code))]
 const TOAST_H: f32 = 32.0;
 
-/// Button emphasis level (matches previous Chip semantics without `egui`).
+/// How strongly a button of the bar is drawn.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Chip {
     Soft,
@@ -249,7 +249,7 @@ impl super::FilesView {
                 .id(SharedString::from(format!("band-{}", b.label)))
                 .h(px(30.0))
                 .px(px(if show_label { 11.0 } else { 10.0 }))
-                .rounded(px(15.0))
+                .rounded(px(8.0))
                 .bg(bg)
                 .border_1()
                 .border_color(border)

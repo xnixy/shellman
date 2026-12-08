@@ -26,7 +26,8 @@ pub struct Env {
     pub start_menu: PathBuf,
     pub instance: String,
     pub config_dirs: Vec<PathBuf>,
-    /// Where eframe keeps each app's window state (`<this>\shellman-<app>\data`): `%APPDATA%`.
+    /// Where earlier versions kept each app's window state (`<this>\shellman-<app>\data`), which
+    /// uninstalling still removes: `%APPDATA%`.
     pub state_root: Option<PathBuf>,
     pub reg: Box<dyn Registry>,
 }

@@ -4,29 +4,66 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::Shell::{SHFileOperationW, ShellExecuteW, SHFILEOPSTRUCTW};
+use windows::Win32::UI::Shell::{SHFileOperationW, SHFILEOPSTRUCTW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-/// Open a file with its default app, or run it.
+/// Open a file with its default app, or run it. Returns at once: the shell does it on a thread
+/// of its own (see [`on_shell_thread`]).
 pub fn open(path: &Path) {
-    let p = HSTRING::from(path.as_os_str());
-    let result = unsafe { ShellExecuteW(None, &HSTRING::from("open"), &p, None, None, SW_SHOWNORMAL) };
-    // Above 32 is success. A Store app (a dock pin) is refused when no Explorer runs.
-    if result.0 as usize <= 32 {
-        crate::apps_index::activate::retry(&path.to_string_lossy());
-    }
+    let path = path.to_path_buf();
+    on_shell_thread(move || {
+        // A Store app (a dock pin) is refused when no Explorer runs.
+        if !execute(path.as_os_str(), None, None) {
+            crate::apps_index::activate::retry(&path.to_string_lossy());
+        }
+    });
 }
 
 /// Run a program with a command line after it (a dock pin's saved launch, such as a Squirrel
-/// app's `Update.exe --processStart App.exe`). Its folder is the working folder.
+/// app's `Update.exe --processStart App.exe`). Its folder is the working folder. Returns at once,
+/// as [`open`].
 pub fn open_with_args(program: &Path, args: &str) {
-    let p = HSTRING::from(program.as_os_str());
-    let a = HSTRING::from(args);
-    let dir = program.parent().map(|d| HSTRING::from(d.as_os_str()));
-    let dir = dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr()));
-    unsafe {
-        ShellExecuteW(None, &HSTRING::from("open"), &p, &a, dir, SW_SHOWNORMAL);
-    }
+    let (program, args) = (program.to_path_buf(), args.to_owned());
+    on_shell_thread(move || {
+        let dir = program.parent().map(|d| d.as_os_str().to_owned());
+        execute(program.as_os_str(), Some(&args), dir.as_deref());
+    });
+}
+
+/// Runs `f` on a new thread with COM (single-threaded, as the shell's handlers want). ShellExecute
+/// runs its caller's window messages while it works: on a GPUI app's thread that runs the app's
+/// own tasks in the middle of the update that called it, and the app aborts ("RefCell already
+/// borrowed"). A slow handler or a sleeping drive would freeze the caller too.
+fn on_shell_thread(f: impl FnOnce() + Send + 'static) {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+    let _ = std::thread::Builder::new().name("shell-open".into()).spawn(move || {
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok();
+        f();
+        if com {
+            unsafe { CoUninitialize() };
+        }
+    });
+}
+
+/// ShellExecuteEx "open", done before it returns (`SEE_MASK_NOASYNC`: the thread ends right
+/// after). True when something was started.
+fn execute(file: &std::ffi::OsStr, args: Option<&str>, dir: Option<&std::ffi::OsStr>) -> bool {
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
+    let verb = HSTRING::from("open");
+    let file = HSTRING::from(file);
+    let args = args.map(HSTRING::from);
+    let dir = dir.map(HSTRING::from);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: args.as_ref().map_or(PCWSTR::null(), |a| PCWSTR(a.as_ptr())),
+        lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }.is_ok()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

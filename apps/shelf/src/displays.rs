@@ -10,7 +10,7 @@
 //! reports something sane; no window is made or sized for it.
 
 use crate::geometry::{self, FAN_ITEMS, SHADOW};
-use egui::{pos2, Rect};
+use crate::geom::{pos2, vec2, Rect};
 use shellman_core::monitors::Monitor;
 use shellman_core::settings::desktop::{Edge, Pin, ShelfOn};
 use shellman_ui::glass::guard;
@@ -152,7 +152,7 @@ pub fn place(m: &Monitor, edge: Edge, stacks: usize, pin: Option<Pin>) -> Option
     let rect = RECT { left, top, right, bottom };
     // The area in the window's points: from the window's top, not the monitor's.
     let shift = pt(top - m.rect.top);
-    let area = area.translate(egui::vec2(0.0, -shift));
+    let area = area.translate(vec2(0.0, -shift));
     Some(Placement { rect, area, scale, shelf_top: shelf_top - shift })
 }
 
@@ -254,7 +254,7 @@ mod tests {
         assert!(height(&r) <= height(&m.rect));
         assert_eq!(p.scale, m.scale);
         // Lay out as the frame does, in the window's points.
-        let window = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(geometry::window_width(), height(&r) as f32 / m.scale));
+        let window = Rect::from_min_size(pos2(0.0, 0.0), vec2(geometry::window_width(), height(&r) as f32 / m.scale));
         let layout = geometry::layout_at(window, p.shelf_top, edge, 3);
         assert!((layout.shelf.top() - geometry::layout(window, p.area, edge, 3).shelf.top()).abs() < 0.01);
         assert!(window.contains_rect(layout.shelf), "{:?} in {window:?}", layout.shelf);
@@ -307,7 +307,7 @@ mod tests {
                 let p = place(&m, edge, 3, Some(pin)).expect("a shelf");
                 let r = p.rect;
                 assert!(r.top >= m.rect.top && r.bottom <= m.rect.bottom);
-                let window = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(geometry::window_width(), height(&r) as f32 / m.scale));
+                let window = Rect::from_min_size(pos2(0.0, 0.0), vec2(geometry::window_width(), height(&r) as f32 / m.scale));
                 let layout = geometry::layout_at(window, p.shelf_top, edge, 3);
                 assert!(window.contains_rect(layout.shelf), "{pin:?}: {:?} in {window:?}", layout.shelf);
                 // Inside the work area.
