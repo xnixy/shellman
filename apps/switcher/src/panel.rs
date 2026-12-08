@@ -11,7 +11,7 @@ use shellman_ui::widgets::draw_text;
 /// Windows 11's window corner radius, which the panel's glass is cut to: DWM rounds the frosted
 /// window itself, so the panel follows it rather than Glasshouse's own radii.
 const RADIUS: u8 = 8;
-const TILE_RADIUS: f32 = shape::TILE;
+const TILE_RADIUS: f32 = shape::SHELL_TILE;
 /// The icon plate in the preview's place: concentric with the tile, `INSET` outside it.
 const PLATE_RADIUS: f32 = TILE_RADIUS - crate::layout::INSET;
 const BIG_ICON: f32 = 48.0;

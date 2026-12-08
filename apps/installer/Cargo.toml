@@ -7,18 +7,13 @@ license.workspace = true
 publish = false
 
 [dependencies]
-eframe.workspace = true
-egui.workspace = true
-# The payload is deflated (already in the build for eframe's PNG icons).
 flate2 = "1"
-raw-window-handle.workspace = true
+gpui.workspace = true
 shellman-buildinfo.workspace = true
+shellman-core.workspace = true
+shellman-gpui.workspace = true
 shellman-setup = { path = "../setup" }
 shellman-ui.workspace = true
-# The Firefox look (the wizard's "Also style Firefox", the uninstaller's removal); already built for shellman-ui.
-shellman-core.workspace = true
-# Blurman from the Store: its install service (generated bindings in `blurman/store_api.rs`) and
-# PackageManager, to see whether it is there.
 windows = { workspace = true, features = ["Foundation_Collections", "Management_Deployment", "System", "ApplicationModel"] }
 windows-collections = "0.2"
 windows-core.workspace = true

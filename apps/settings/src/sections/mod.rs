@@ -39,6 +39,7 @@ mod terminal;
 mod updates;
 mod updates_rows;
 
+pub use about::AboutView;
 pub use accessibility::AccessView;
 pub use apps::AppsView;
 pub use desktop_widgets::WidgetsView;
@@ -163,28 +164,34 @@ impl Section {
         }
     }
 
-    pub fn show(self, ui: &mut egui::Ui, state: &mut State) {
+    pub fn show(
+        self,
+        state: &mut State,
+        view: gpui::Entity<crate::app::SettingsView>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<crate::app::SettingsView>,
+    ) -> gpui::AnyElement {
         match self {
-            Section::Appearance => appearance::show(ui, state),
-            Section::Desktop => desktop::show(ui, state),
-            Section::Sound => sound::show(ui, state),
-            Section::Display => display::show(ui, state),
-            Section::Mouse => mouse::show(ui, state),
-            Section::Power => power::show(ui, state),
-            Section::DateTime => datetime::show(ui, state),
-            Section::Storage => storage::show(ui, state),
-            Section::DefaultApps => default_apps::show(ui, state),
-            Section::Accessibility => accessibility::show(ui, state),
-            Section::Privacy => privacy::show(ui, state),
-            Section::Updates => updates::show(ui, state),
-            Section::Apps => apps::show(ui, state),
-            Section::Startup => startup::show(ui, state),
-            Section::Fonts => fonts::show(ui, state),
-            Section::Dock => dock::show(ui, state),
-            Section::TopBar => bar::show(ui, state),
-            Section::Launcher => launcher::show(ui, state),
-            Section::Terminal => terminal::show(ui, state),
-            Section::About => about::show(ui, state),
+            Section::Appearance => appearance::show(state, view, window, cx),
+            Section::Desktop => desktop::show(state, view, window, cx),
+            Section::Sound => sound::show(state, view, window, cx),
+            Section::Display => display::show(state, view, window, cx),
+            Section::Mouse => mouse::show(state, view, window, cx),
+            Section::Power => power::show(state, view, window, cx),
+            Section::DateTime => datetime::show(state, view, window, cx),
+            Section::Storage => storage::show(state, view, window, cx),
+            Section::DefaultApps => default_apps::show(state, view, window, cx),
+            Section::Accessibility => accessibility::show(state, view, window, cx),
+            Section::Privacy => privacy::show(state, view, window, cx),
+            Section::Updates => updates::show(state, view, window, cx),
+            Section::Apps => apps::show(state, view, window, cx),
+            Section::Startup => startup::show(state, view, window, cx),
+            Section::Fonts => fonts::show(state, view, window, cx),
+            Section::Dock => dock::show(state, view, window, cx),
+            Section::TopBar => bar::show(state, view, window, cx),
+            Section::Launcher => launcher::show(state, view, window, cx),
+            Section::Terminal => terminal::show(state, view, window, cx),
+            Section::About => about::show(state, view, window, cx),
         }
     }
 }
@@ -192,6 +199,7 @@ impl Section {
 impl Section {
     /// Whether the page lays itself out in `page::group`s. Any other page is put in one box
     /// by the window, so a new page needs no groups to look right.
+    #[allow(dead_code)]
     pub fn grouped(self) -> bool {
         matches!(
             self,

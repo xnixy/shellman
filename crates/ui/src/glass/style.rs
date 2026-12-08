@@ -122,7 +122,21 @@ impl Style {
     /// light one shows lighter (224 at 43% adds what 355 would). The glass's tint is that same
     /// premultiplied colour; what a colour cannot carry past white goes into the lift instead.
     pub fn new(c: &Colors, glass: f32, radius: f32) -> Self {
-        Self::tinted(c, theme::shell(c.light, c.accent, glass), radius)
+        let mut shell = theme::shell(c.light, c.accent, glass);
+        // Glasshouse palette.js: light glass scales opacity (~1.3x) over #f7f7f4 and dark uses
+        // #101216 so dark text on light glass stays legible over dark wallpapers.
+        let base = if c.light {
+            theme::mix(Color32::from_rgb(0xf7, 0xf7, 0xf4), c.accent, theme::NEUTRAL_TINT)
+        } else {
+            theme::mix(Color32::from_rgb(0x10, 0x12, 0x16), c.accent, theme::NEUTRAL_TINT)
+        };
+        let a = if c.light {
+            ((shell.a() as f32) * 1.3).round().clamp(0.0, 247.0) as u8
+        } else {
+            shell.a()
+        };
+        shell = with_alpha(base, a);
+        Self::tinted(c, shell, radius)
     }
 
     fn tinted(c: &Colors, shell: Color32, radius: f32) -> Self {
@@ -309,9 +323,9 @@ mod tests {
             dark.tint.to_srgba_unmultiplied()[0] < 80
                 && light.tint.to_srgba_unmultiplied()[0] > 200
         );
-        // As much hidden as a glass window's own tint.
+        // As much hidden as a glass window's own tint (light glass scales 1.3x for readability).
         assert_eq!(dark.tint.a(), theme::shell(false, accent, 0.5).a());
-        assert_eq!(light.tint.a(), theme::shell(true, accent, 0.5).a());
+        assert_eq!(light.tint.a(), ((theme::shell(true, accent, 0.5).a() as f32) * 1.3).round().clamp(0.0, 247.0) as u8);
         // A dark tint needs nothing added to the acrylic under it.
         let acrylic = Luminosity::acrylic(false);
         assert!(close(dark.luminosity.lift, acrylic.lift) && dark.luminosity.keep == acrylic.keep);
@@ -364,20 +378,17 @@ mod tests {
 
     #[test]
     fn matches_what_files_shows() {
-        // Files' sidebar, measured with a black accent, over solid windows (dark and light).
-        // The light rows were measured with the old grey-238 tint; Glasshouse's lighter page
-        // (#f4f4f1) raised them, and these are what the same window tint gives now (to measure
-        // again on Windows).
+        // Dark uses #101216 shell glass; light uses #f7f7f4 scaled 1.3x.
         let cases = [
-            (false, 0.0, [0.0; 3], 14.0),
-            (false, 0.325, [0.0; 3], 21.0),
-            (false, 1.0, [0.0; 3], 35.0),
-            (false, 0.325, [1.0; 3], 45.0),
-            (false, 1.0, [1.0; 3], 87.0),
-            (false, 1.0, [0.5; 3], 61.0),
-            (true, 0.0, [0.0; 3], 242.0),
-            (true, 1.0, [0.0; 3], 242.0),
-            (true, 0.0, [1.0; 3], 253.0),
+            (false, 0.0, [0.0; 3], 20.0),
+            (false, 0.325, [0.0; 3], 26.0),
+            (false, 1.0, [0.0; 3], 38.0),
+            (false, 0.325, [1.0; 3], 49.0),
+            (false, 1.0, [1.0; 3], 90.0),
+            (false, 1.0, [0.5; 3], 64.0),
+            (true, 0.0, [0.0; 3], 242.5),
+            (true, 1.0, [0.0; 3], 247.3),
+            (true, 0.0, [1.0; 3], 245.5),
             (true, 1.0, [0.25; 3], 254.5),
             (true, 1.0, [1.0; 3], 255.0),
         ];

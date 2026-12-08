@@ -14,12 +14,12 @@ pub const EDGE_GAP: f32 = 20.0;
 pub const SHELF_W: f32 = 104.0;
 pub const PAD: f32 = 10.0;
 /// The shelf is an island of glass.
-pub const RADIUS: f32 = shellman_ui::theme::shape::ISLAND;
+pub const RADIUS: f32 = shellman_ui::theme::shape::SHELL_POPOVER;
 pub const DROP_H: f32 = 84.0;
 /// The drop well and a stack's highlight are tiles inside it.
-pub const DROP_RADIUS: f32 = shellman_ui::theme::shape::TILE;
+pub const DROP_RADIUS: f32 = shellman_ui::theme::shape::SHELL_CARD;
 pub const STACK_H: f32 = 118.0;
-pub const STACK_RADIUS: f32 = shellman_ui::theme::shape::TILE;
+pub const STACK_RADIUS: f32 = shellman_ui::theme::shape::SHELL_CARD;
 /// The box the three cards of a stack sit in.
 pub const CARDS: f32 = 52.0;
 

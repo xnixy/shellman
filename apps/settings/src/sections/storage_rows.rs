@@ -1,13 +1,8 @@
-//! The list item the Storage page is made of: a name, a line of detail, a usage bar and an "Open in
-//! Files" button at its end. It draws and reports; the page decides what is shown.
+//! The list item the Storage page is made of: a name, detail, usage bar, and "Open in Files".
 
 use crate::page;
-use egui::{Align2, FontId, Rect, Response, Sense, Ui, Vec2};
-use shellman_ui::theme::{self, colors, glyph, icon_font, shape};
-use shellman_ui::widgets::draw_text;
-
-/// The height of an item's content: the name line and the bar under it.
-const HEIGHT: f32 = 36.0;
+use gpui::{div, px, AnyElement, App, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled, Window};
+use shellman_gpui::theme::Palette;
 
 /// What the bar shows.
 pub struct Usage {
@@ -17,43 +12,72 @@ pub struct Usage {
     pub warn: bool,
 }
 
-/// One item of the list. `detail` goes at the right of the name; `usage` is the bar under them
-/// (none while nothing is known yet). True when "Open in Files" was pressed.
-pub fn row(ui: &mut Ui, name: &str, detail: &str, usage: Option<Usage>, can_open: bool) -> bool {
-    let c = colors();
-    page::item(ui, false, |ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), HEIGHT), Sense::hover());
-        let open = Rect::from_min_max(egui::pos2(rect.right() - 34.0, rect.top()), rect.right_bottom());
-        let text_right = if can_open { open.left() } else { rect.right() };
-        let top = Rect::from_min_max(rect.min, egui::pos2(text_right, rect.top() + 20.0));
-        let half = top.width() * 0.5;
-        let name_rect = Rect::from_min_size(top.min, Vec2::new(half, top.height()));
-        let detail_rect = Rect::from_min_max(egui::pos2(top.left() + half, top.top()), top.right_bottom());
-        draw_text(ui, name_rect, name, FontId::proportional(13.5), c.text, false);
-        draw_text(ui, detail_rect, detail, FontId::proportional(12.5), c.muted, true);
-        let bar = Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 8.0), egui::pos2(text_right, rect.bottom()));
-        // Anything that is not empty keeps a dot of the bar.
-        let (fraction, fill) = usage.map_or((0.0, c.accent_fill), |u| (u.fraction, if u.warn { c.danger } else { c.accent_fill }));
-        page::thin_bar(ui, bar, fraction, fill);
-        if !can_open {
-            return false;
-        }
-        let resp: Response = ui.interact(open, ui.id().with(("open", name)), Sense::click());
-        if resp.hovered() {
-            let wash = open.shrink2(Vec2::new(2.0, 4.0));
-            if c.high_contrast {
-                theme::contrast_outline(ui, wash, wash.height() / 2.0, true, false);
-            } else {
-                ui.painter().rect_filled(wash, shape::pill(wash), c.control_hover);
-            }
-        }
-        ui.painter().text(
-            open.center(),
-            Align2::CENTER_CENTER,
-            glyph::OPEN_EXTERNAL,
-            icon_font(14.0),
-            if resp.hovered() { c.text } else { c.muted },
+/// One storage row inside a group. Clicking "Open in Files" invokes `on_open`.
+pub fn row(
+    idx: usize,
+    name: &str,
+    detail: &str,
+    usage: Option<Usage>,
+    can_open: bool,
+    p: &Palette,
+    on_open: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let (fraction, fill) = usage.map_or((0.0, p.accent), |u| {
+        (u.fraction, if u.warn { p.danger } else { p.accent })
+    });
+
+    let header = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(13.5))
+                .text_color(p.text)
+                .child(name.to_owned()),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(p.muted)
+                .child(detail.to_owned()),
         );
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open in Files").clicked()
-    })
+
+    let left_col = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(header)
+        .child(page::thin_bar(fraction, fill, p));
+
+    let mut content = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .child(left_col);
+
+    if can_open {
+        let open_btn = div()
+            .id(("storage-open", idx))
+            .w(px(30.))
+            .h(px(30.))
+            .rounded(px(15.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(p.surface1))
+            .on_click(move |_, window, cx| on_open(window, cx))
+            .child(page::icon_glyph('\u{E8A7}', 13.0, p.subtext));
+        content = content.child(open_btn);
+    }
+
+    page::item(("storage-item", idx), false, content, p).into_any_element()
 }

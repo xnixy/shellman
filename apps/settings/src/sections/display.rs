@@ -1,26 +1,24 @@
-//! Display: the arrangement of the monitors, and for the chosen one its resolution, refresh rate,
-//! orientation, scale, HDR and brightness. Changes are staged here and applied with a button;
-//! a mode, orientation or arrangement change then asks "Keep these display settings?" and goes
-//! back by itself if nobody answers. All system work is done by a worker (`DisplayPage`).
+//! Display: monitor arrangement, resolution, refresh rate, orientation, scale, HDR,
+//! brightness, and Keep/Revert confirmation countdown.
 
-use shellman_ui::menu::dropdown::dropdown;
 use super::display_map::{self, Drag};
 use super::sound_rows::{level_slider, link_row};
+use crate::app::SettingsView;
 use crate::page;
 use crate::state::State;
+use gpui::{div, px, AnyElement, Context, Entity, IntoElement, ParentElement, Styled, Window};
 use shellman_core::system::brightness::{BrightnessWatch, Screen};
 use shellman_core::system::display::identify;
 use shellman_core::system::display::modes::{self, Group};
 use shellman_core::system::display::page::{self as model, Change, Monitor, Orientation, Page, Topology};
 use shellman_core::system::display::{revert, DisplayPage};
-use shellman_ui::theme;
-use shellman_ui::widgets::toggle;
+use shellman_gpui::theme::Palette;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-/// The page's live state. The worker starts when the page is first drawn and ends when another
-/// page is shown, so nothing runs for it otherwise.
+const PICKER_W: f32 = 260.0;
+
 #[derive(Default)]
 pub struct DisplayView {
     handle: Option<Arc<DisplayPage>>,
@@ -28,13 +26,12 @@ pub struct DisplayView {
     screens: Vec<Screen>,
     page: Page,
     loaded: bool,
-    selected: String,
-    /// What the user has changed and not applied yet.
-    staged: Vec<Change>,
+    pub selected: String,
+    pub staged: Vec<Change>,
     primary: String,
     scale: HashMap<String, u32>,
     hdr: HashMap<String, bool>,
-    drag: Option<Drag>,
+    pub drag: Option<Drag>,
 }
 
 impl DisplayView {
@@ -44,31 +41,41 @@ impl DisplayView {
         }
     }
 
-    fn start(&mut self, ctx: &egui::Context) {
+    pub fn has_pending(&self) -> bool {
+        self.page.pending.is_some()
+    }
+
+    fn start(&mut self) {
         if self.handle.is_none() {
-            let c = ctx.clone();
-            self.handle = Some(Arc::new(DisplayPage::start(Arc::new(move || c.request_repaint()))));
-            let c = ctx.clone();
-            self.brightness = Some(BrightnessWatch::start(Arc::new(move || c.request_repaint())));
+            self.handle = Some(Arc::new(DisplayPage::start(Arc::new(|| {}))));
+            self.brightness = Some(BrightnessWatch::start(Arc::new(|| {})));
         }
     }
 
-    fn poll(&mut self) {
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
         if let Some(screens) = self.brightness.as_ref().and_then(BrightnessWatch::take) {
             self.screens = screens;
+            changed = true;
         }
-        let Some(page) = self.handle.as_ref().and_then(|h| h.take()) else { return };
-        // A change from outside (a plug, another tool) or our own apply: start from the truth.
+        let Some(page) = self.handle.as_ref().and_then(|h| h.take()) else {
+            return changed;
+        };
         if !self.loaded || page.monitors != self.page.monitors {
             self.reset_to(&page.monitors);
         }
         self.page = page;
         self.loaded = true;
+        true
     }
 
     fn reset_to(&mut self, monitors: &[Monitor]) {
         self.staged = monitors.iter().map(Change::of).collect();
-        self.primary = monitors.iter().find(|m| m.primary).map(|m| m.id.clone()).unwrap_or_default();
+        self.primary = monitors
+            .iter()
+            .find(|m| m.primary)
+            .map(|m| m.id.clone())
+            .unwrap_or_default();
         self.scale.clear();
         self.hdr.clear();
         self.drag = None;
@@ -81,9 +88,7 @@ impl DisplayView {
         model::plan(&self.page.monitors, &self.staged, &self.primary)
     }
 
-    /// Make the staged corners the planned (normalised) ones, so a new primary or a drag leaves
-    /// every monitor's position consistent.
-    fn settle_positions(&mut self) {
+    pub fn settle_positions(&mut self) {
         let plan = self.plan();
         for (s, p) in self.staged.iter_mut().zip(&plan) {
             s.x = p.x;
@@ -93,7 +98,12 @@ impl DisplayView {
 
     fn dirty(&self) -> bool {
         let plan = self.plan();
-        self.mode_dirty(&plan) || self.page.monitors.iter().any(|m| self.scale_wanted(m).is_some() || self.hdr_wanted(m).is_some())
+        self.mode_dirty(&plan)
+            || self
+                .page
+                .monitors
+                .iter()
+                .any(|m| self.scale_wanted(m).is_some() || self.hdr_wanted(m).is_some())
     }
 
     fn mode_dirty(&self, plan: &[Change]) -> bool {
@@ -111,175 +121,469 @@ impl DisplayView {
     }
 }
 
-pub fn show(ui: &mut egui::Ui, st: &mut State) {
-    page::heading(ui, "Display", "Arrange your screens and set each one's resolution, scale and brightness.");
-    st.display.start(ui.ctx());
+pub fn show(
+    st: &mut State,
+    view: Entity<SettingsView>,
+    _window: &mut Window,
+    _cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let p = st.palette;
+    st.display.start();
     st.display.poll();
-    let v = &mut st.display;
-    let Some(h) = v.handle.clone() else { return };
-    if !v.loaded {
-        page::group(ui, "", |ui| {
-            page::row_with(ui, |ui| {
-                ui.label(theme::muted("Reading the displays..."));
-            });
-        });
-        return;
+
+    if !st.display.loaded {
+        return page::group("", vec![page::muted_row("Reading the displays...", &p)], &p)
+            .into_any_element();
     }
-    if v.page.monitors.is_empty() {
-        page::group(ui, "", |ui| {
-            page::row_with(ui, |ui| {
-                ui.label(theme::muted("Windows reports no active display."));
-            });
-        });
-        return;
+    if st.display.page.monitors.is_empty() {
+        return page::group(
+            "",
+            vec![page::muted_row("Windows reports no active display.", &p)],
+            &p,
+        )
+        .into_any_element();
     }
+
+    let mut groups: Vec<AnyElement> = Vec::new();
+    let v = &st.display;
+
     if let Some(deadline) = v.page.pending {
-        page::group(ui, "Keep these display settings?", |ui| confirm(ui, &h, deadline));
+        let left = revert::seconds_left(deadline, Instant::now());
+        let detail = format!("The previous settings come back in {left} s if you do nothing.");
+        let v_keep = view.clone();
+        let v_rev = view.clone();
+        let row = page::row(
+            "Keep these display settings?",
+            &detail,
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(page::action_button("disp-keep", "Keep changes", true, false, true, &p, move |_, cx| {
+                    v_keep.update(cx, |this, cx| {
+                        if let Some(h) = &this.st.display.handle {
+                            h.keep();
+                        }
+                        cx.notify();
+                    });
+                }))
+                .child(page::action_button("disp-revert", "Revert", false, false, true, &p, move |_, cx| {
+                    v_rev.update(cx, |this, cx| {
+                        if let Some(h) = &this.st.display.handle {
+                            h.revert();
+                        }
+                        cx.notify();
+                    });
+                })),
+            &p,
+        )
+        .into_any_element();
+        groups.push(page::group("Keep these display settings?", vec![row], &p).into_any_element());
     }
+
+    // Arrangement group
     let duplicated = v.page.topology == Some(Topology::Duplicate);
-    page::group(ui, "Arrangement", |ui| arrangement(ui, v, duplicated));
-    if let Some(m) = v.page.monitors.iter().find(|m| m.id == v.selected).cloned() {
-        let main = v.primary == m.id;
-        let title = format!("{} \u{b7} {}{}", m.number, m.name.trim(), if main { " \u{b7} main display" } else { "" });
-        page::group(ui, &title, |ui| monitor_section(ui, v, &m));
-    }
-    page::group(ui, "Apply", |ui| apply_row(ui, v));
-    page::group(ui, "More display settings", links);
-}
-
-/// "Keep these display settings?" with the seconds left. The worker reverts by itself at the end;
-/// this only shows it.
-fn confirm(ui: &mut egui::Ui, h: &DisplayPage, deadline: Instant) {
-    let left = revert::seconds_left(deadline, Instant::now());
-    let detail = format!("The previous settings come back in {left} s if you do nothing.");
-    page::row(ui, "Keep these display settings?", &detail, |ui| {
-        // Right to left: the first button added is the row's last.
-        if ui.button("Revert").clicked() {
-            h.revert();
-        }
-        if ui.button("Keep changes").clicked() {
-            h.keep();
-        }
-    });
-    ui.ctx().request_repaint_after(Duration::from_millis(500));
-}
-
-fn arrangement(ui: &mut egui::Ui, v: &mut DisplayView, duplicated: bool) {
-    let Some(h) = v.handle.clone() else { return };
+    let mut arr_rows: Vec<AnyElement> = Vec::new();
     if duplicated {
-        page::row_with(ui, |ui| {
-            ui.add(egui::Label::new(theme::muted("The screens show the same picture, so there is nothing to arrange.").size(12.5)).wrap());
-        });
+        arr_rows.push(page::muted_row(
+            "The screens show the same picture, so there is nothing to arrange.",
+            &p,
+        ));
     } else {
         let plan = v.plan();
-        let sel = v.page.monitors.iter().position(|m| m.id == v.selected).unwrap_or(0);
-        let out = page::row_with(ui, |ui| {
-            let out = display_map::show(ui, &plan, &v.page.monitors, sel, &v.primary, &mut v.drag);
-            ui.add_space(6.0);
-            ui.label(theme::muted("Drag a screen to move it. Screens snap to each other's edges.").size(12.5));
-            out
-        });
-        if let Some(i) = out.select {
-            v.selected = v.page.monitors[i].id.clone();
-        }
-        if let Some((i, (x, y))) = out.moved {
-            v.staged[i].x = x;
-            v.staged[i].y = y;
-            v.settle_positions();
-        }
+        let sel = v
+            .page
+            .monitors
+            .iter()
+            .position(|m| m.id == v.selected)
+            .unwrap_or(0);
+        arr_rows.push(
+            page::row_with(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(display_map::show(
+                        &plan,
+                        &v.page.monitors,
+                        sel,
+                        &v.primary,
+                        &v.drag,
+                        &p,
+                        view.clone(),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.muted)
+                            .child("Drag a screen to move it. Screens snap to each other's edges."),
+                    ),
+            )
+            .into_any_element(),
+        );
     }
-    let identify_now = page::row(ui, "Identify", "Show each screen's number for a few seconds.", |ui| ui.button("Identify").clicked());
-    if identify_now {
-        identify::show(v.page.monitors.iter().map(|m| (m.rect, m.number)).collect());
-    }
+
+    let id_rects: Vec<_> = v.page.monitors.iter().map(|m| (m.rect, m.number)).collect();
+    arr_rows.push(
+        page::row(
+            "Identify",
+            "Show each screen's number for a few seconds.",
+            page::action_button("disp-identify", "Identify", false, false, true, &p, move |_, _| {
+                identify::show(id_rects.clone());
+            }),
+            &p,
+        )
+        .into_any_element(),
+    );
+
     if v.page.monitors.len() > 1 {
-        let mut layout = v.page.topology.unwrap_or(Topology::Other);
-        let before = layout;
+        let layout = v.page.topology.unwrap_or(Topology::Other);
         let busy = v.page.pending.is_some();
         let opts = [(Topology::Extend, "Extend"), (Topology::Duplicate, "Duplicate")];
-        if page::row(ui, "Multiple displays", "", |ui| page::segmented(ui, &mut layout, &opts)) && layout != before && !busy {
-            h.set_topology(layout);
-        }
+        let v_topo = view.clone();
+        arr_rows.push(
+            page::row(
+                "Multiple displays",
+                "",
+                page::segmented("disp-topology", layout, &opts, &p, move |next, _, cx| {
+                    if next == layout || busy {
+                        return;
+                    }
+                    v_topo.update(cx, |this, cx| {
+                        if let Some(h) = &this.st.display.handle {
+                            h.set_topology(next);
+                        }
+                        cx.notify();
+                    });
+                }),
+                &p,
+            )
+            .into_any_element(),
+        );
     }
+    groups.push(page::group("Arrangement", arr_rows, &p).into_any_element());
+
+    // Selected monitor section
+    if let Some((idx, m)) = v
+        .page
+        .monitors
+        .iter()
+        .enumerate()
+        .find(|(_, m)| m.id == v.selected)
+    {
+        let main = v.primary == m.id;
+        let title = format!(
+            "{} \u{b7} {}{}",
+            m.number,
+            m.name.trim(),
+            if main { " \u{b7} main display" } else { "" }
+        );
+        let m_rows = monitor_rows(st, idx, m, &p, view.clone());
+        groups.push(page::group(&title, m_rows, &p).into_any_element());
+    }
+
+    // Apply row
+    groups.push(apply_group(st, &p, view));
+
+    // Links group
+    let link_rows = vec![
+        link_row("disp-color-cpl", "Colour management", &p, |_, _| {
+            let _ = std::process::Command::new("colorcpl.exe").spawn();
+        }),
+        link_row("disp-cleartype", "Adjust ClearType text", &p, |_, _| {
+            let _ = std::process::Command::new("cttune.exe").spawn();
+        }),
+        page::muted_row(
+            "Night light is kept by Windows in a private format, so it cannot be set from here.",
+            &p,
+        ),
+    ];
+    groups.push(page::group("More display settings", link_rows, &p).into_any_element());
+
+    let mut col = div().w_full().flex().flex_col();
+    for g in groups {
+        col = col.child(g);
+    }
+    col.into_any_element()
 }
 
-/// How wide a row's own drop-down is.
-const PICKER_W: f32 = 260.0;
+fn monitor_rows(
+    st: &State,
+    idx: usize,
+    m: &Monitor,
+    p: &Palette,
+    view: Entity<SettingsView>,
+) -> Vec<AnyElement> {
+    let v = &st.display;
+    let staged = v.staged[idx].clone();
+    let open_dd = st.open_dropdown.as_deref();
+    let mut rows: Vec<AnyElement> = Vec::new();
 
-fn monitor_section(ui: &mut egui::Ui, v: &mut DisplayView, m: &Monitor) {
-    let i = v.page.monitors.iter().position(|x| x.id == m.id).unwrap_or(0);
-    let main = v.primary == m.id;
-    let staged = v.staged[i].clone();
-    resolution_and_rate(ui, m, &staged, &mut v.staged[i]);
-    let mut o = v.staged[i].orientation;
-    let rows: Vec<(String, bool)> = Orientation::ALL.iter().map(|opt| (opt.label().to_string(), *opt == o)).collect();
-    if let Some(k) = page::row(ui, "Orientation", "", |ui| dropdown(ui, ("orient", &m.id), PICKER_W, o.label(), &rows)) {
-        o = Orientation::ALL[k];
-    }
-    if o != v.staged[i].orientation {
-        v.staged[i].orientation = o;
-    }
-    if let Some(s) = m.scale {
-        let now = v.scale.get(&m.id).copied().or(s.current()).unwrap_or(100);
-        let options: Vec<_> = s.options().into_iter().collect();
-        let rows: Vec<(String, bool)> = options
+    // Resolution
+    let find_group = |c: &Change| m.groups.iter().find(|g| g.w == c.w && g.h == c.h);
+    let label_fn = |g: &Group| {
+        format!(
+            "{}{}",
+            g.label(),
+            if g.recommended { " (recommended)" } else { "" }
+        )
+    };
+    let shown_res = find_group(&staged)
+        .map(label_fn)
+        .unwrap_or_else(|| format!("{} \u{d7} {}", staged.w, staged.h));
+    let res_items: Vec<(String, bool)> = m
+        .groups
+        .iter()
+        .map(|g| (label_fn(g), g.w == staged.w && g.h == staged.h))
+        .collect();
+    let groups_c = m.groups.clone();
+    let v_res = view.clone();
+    rows.push(
+        page::row(
+            "Resolution",
+            "",
+            page::dropdown(
+                gpui::SharedString::from(format!("disp-res-dd-{}", m.id)),
+                &format!("disp-res-{}", m.id),
+                open_dd,
+                300.0,
+                &shown_res,
+                res_items,
+                p,
+                v_res.clone(),
+                move |k, _, cx| {
+                    let g = &groups_c[k];
+                    let w = g.w;
+                    let h = g.h;
+                    let hz = modes::rate_for(g, staged.hz);
+                    v_res.update(cx, |this, cx| {
+                        if let Some(s) = this.st.display.staged.get_mut(idx) {
+                            s.w = w;
+                            s.h = h;
+                            s.hz = hz;
+                        }
+                        cx.notify();
+                    });
+                },
+            ),
+            p,
+        )
+        .into_any_element(),
+    );
+
+    // Refresh rate
+    let rates: Vec<u32> = find_group(&staged).map(|g| g.rates.clone()).unwrap_or_default();
+    let hz_items: Vec<(String, bool)> = rates
+        .iter()
+        .map(|&r| (format!("{r} Hz"), r == staged.hz))
+        .collect();
+    let rates_c = rates.clone();
+    let v_hz = view.clone();
+    rows.push(
+        page::row(
+            "Refresh rate",
+            "",
+            page::dropdown(
+                gpui::SharedString::from(format!("disp-hz-dd-{}", m.id)),
+                &format!("disp-hz-{}", m.id),
+                open_dd,
+                PICKER_W,
+                &format!("{} Hz", staged.hz),
+                hz_items,
+                p,
+                v_hz.clone(),
+                move |k, _, cx| {
+                    let r = rates_c[k];
+                    v_hz.update(cx, |this, cx| {
+                        if let Some(s) = this.st.display.staged.get_mut(idx) {
+                            s.hz = r;
+                        }
+                        cx.notify();
+                    });
+                },
+            ),
+            p,
+        )
+        .into_any_element(),
+    );
+
+    // Orientation
+    let o = staged.orientation;
+    let orient_items: Vec<(String, bool)> = Orientation::ALL
+        .iter()
+        .map(|opt| (opt.label().to_owned(), *opt == o))
+        .collect();
+    let v_or = view.clone();
+    rows.push(
+        page::row(
+            "Orientation",
+            "",
+            page::dropdown(
+                gpui::SharedString::from(format!("disp-or-dd-{}", m.id)),
+                &format!("disp-or-{}", m.id),
+                open_dd,
+                PICKER_W,
+                o.label(),
+                orient_items,
+                p,
+                v_or.clone(),
+                move |k, _, cx| {
+                    let next_o = Orientation::ALL[k];
+                    v_or.update(cx, |this, cx| {
+                        if let Some(s) = this.st.display.staged.get_mut(idx) {
+                            s.orientation = next_o;
+                        }
+                        cx.notify();
+                    });
+                },
+            ),
+            p,
+        )
+        .into_any_element(),
+    );
+
+    // Scale
+    if let Some(sc) = m.scale {
+        let now = v.scale.get(&m.id).copied().or(sc.current()).unwrap_or(100);
+        let opts = sc.options().to_vec();
+        let sc_items: Vec<(String, bool)> = opts
             .iter()
-            .map(|&p| {
-                let tag = if Some(p) == s.recommended() { " (recommended)" } else { "" };
-                (format!("{p}%{tag}"), p == now)
+            .map(|&pct| {
+                let tag = if Some(pct) == sc.recommended() {
+                    " (recommended)"
+                } else {
+                    ""
+                };
+                (format!("{pct}%{tag}"), pct == now)
             })
             .collect();
-        if let Some(k) = page::row(ui, "Scale", "", |ui| dropdown(ui, ("scale", &m.id), PICKER_W, &format!("{now}%"), &rows)) {
-            v.scale.insert(m.id.clone(), options[k]);
-        }
+        let mon_id = m.id.clone();
+        let v_sc = view.clone();
+        rows.push(
+            page::row(
+                "Scale",
+                "",
+                page::dropdown(
+                    gpui::SharedString::from(format!("disp-scale-dd-{}", m.id)),
+                    &format!("disp-scale-{}", m.id),
+                    open_dd,
+                    PICKER_W,
+                    &format!("{now}%"),
+                    sc_items,
+                    p,
+                    v_sc.clone(),
+                    move |k, _, cx| {
+                        let pct = opts[k];
+                        let id = mon_id.clone();
+                        v_sc.update(cx, |this, cx| {
+                            this.st.display.scale.insert(id, pct);
+                            cx.notify();
+                        });
+                    },
+                ),
+                p,
+            )
+            .into_any_element(),
+        );
     }
+
+    // HDR
     if let Some(hdr) = m.hdr {
-        let mut on = v.hdr.get(&m.id).copied().unwrap_or(hdr.enabled);
-        if page::row(ui, "HDR", "", |ui| toggle(ui, &mut on, "HDR")).changed() {
-            v.hdr.insert(m.id.clone(), on);
-        }
+        let on = v.hdr.get(&m.id).copied().unwrap_or(hdr.enabled);
+        let mon_id = m.id.clone();
+        let v_hdr = view.clone();
+        rows.push(
+            page::row(
+                "HDR",
+                "",
+                page::toggle(
+                    gpui::SharedString::from(format!("disp-hdr-{}", m.id)),
+                    on,
+                    false,
+                    p,
+                    move |next_on, _, cx| {
+                        let id = mon_id.clone();
+                        v_hdr.update(cx, |this, cx| {
+                            this.st.display.hdr.insert(id, next_on);
+                            cx.notify();
+                        });
+                    },
+                ),
+                p,
+            )
+            .into_any_element(),
+        );
     }
+
+    // Brightness
     if let Some(screen) = v.screens.iter().find(|s| s.id == m.id) {
-        let id = egui::Id::new(("display-brightness", &m.id));
-        let level = page::stacked(ui, screen.label(), screen.hint().unwrap_or(""), |ui| {
-            ui.horizontal(|ui| level_slider(ui, id, "Brightness", screen.percent as f32 / 100.0, false, 0.0)).inner
-        });
-        if let (Some(level), Some(b)) = (level, &v.brightness) {
-            let percent = (level * 100.0).round() as u8;
-            b.set(&m.id, percent);
-            // Kept here too, so the knob stays where it was let go until the watch reads it back.
-            if let Some(s) = v.screens.iter_mut().find(|s| s.id == m.id) {
-                s.percent = percent;
-            }
-        }
+        let mon_id = m.id.clone();
+        let v_br = view.clone();
+        rows.push(
+            page::stacked(
+                screen.label(),
+                screen.hint().unwrap_or(""),
+                div().w_full().flex().child(level_slider(
+                    gpui::SharedString::from(format!("disp-br-{}", m.id)),
+                    500 + idx as u64,
+                    screen.percent as f32 / 100.0,
+                    false,
+                    p,
+                    move |lvl, _, cx| {
+                        let pct = (lvl * 100.0).round() as u8;
+                        let id = mon_id.clone();
+                        v_br.update(cx, |this, cx| {
+                            if let Some(b) = &this.st.display.brightness {
+                                b.set(&id, pct);
+                            }
+                            if let Some(s) = this.st.display.screens.iter_mut().find(|s| s.id == id) {
+                                s.percent = pct;
+                            }
+                            cx.notify();
+                        });
+                    },
+                )),
+                p,
+            )
+            .into_any_element(),
+        );
     }
-    if !main && page::row(ui, "Main display", "Where the taskbar and new windows start.", |ui| ui.button("Make this my main display").clicked()) {
-        v.primary = m.id.clone();
-        v.settle_positions();
+
+    // Main display button
+    if v.primary != m.id {
+        let mon_id = m.id.clone();
+        let v_main = view;
+        rows.push(
+            page::row(
+                "Main display",
+                "Where the taskbar and new windows start.",
+                page::action_button(
+                    gpui::SharedString::from(format!("disp-main-{}", m.id)),
+                    "Make this my main display",
+                    false,
+                    false,
+                    true,
+                    p,
+                    move |_, cx| {
+                        let id = mon_id.clone();
+                        v_main.update(cx, |this, cx| {
+                            this.st.display.primary = id;
+                            this.st.display.settle_positions();
+                            cx.notify();
+                        });
+                    },
+                ),
+                p,
+            )
+            .into_any_element(),
+        );
     }
+
+    rows
 }
 
-/// The resolution and refresh pickers; picking a resolution keeps the rate where it can.
-fn resolution_and_rate(ui: &mut egui::Ui, m: &Monitor, staged: &Change, out: &mut Change) {
-    let group = |c: &Change| m.groups.iter().find(|g| g.w == c.w && g.h == c.h);
-    let text = |g: &Group| format!("{}{}", g.label(), if g.recommended { " (recommended)" } else { "" });
-    let shown = group(staged).map(text).unwrap_or_else(|| format!("{} \u{d7} {}", staged.w, staged.h));
-    let rows: Vec<(String, bool)> = m.groups.iter().map(|g| (text(g), g.w == staged.w && g.h == staged.h)).collect();
-    if let Some(k) = page::row(ui, "Resolution", "", |ui| dropdown(ui, ("res", &m.id), 300.0, &shown, &rows)) {
-        let g = &m.groups[k];
-        out.w = g.w;
-        out.h = g.h;
-        out.hz = modes::rate_for(g, staged.hz);
-    }
-    let rates: Vec<u32> = group(out).map(|g| g.rates.clone()).unwrap_or_default();
-    let rows: Vec<(String, bool)> = rates.iter().map(|&r| (format!("{r} Hz"), r == out.hz)).collect();
-    if let Some(k) = page::row(ui, "Refresh rate", "", |ui| dropdown(ui, ("hz", &m.id), PICKER_W, &format!("{} Hz", out.hz), &rows)) {
-        out.hz = rates[k];
-    }
-}
-
-fn apply_row(ui: &mut egui::Ui, v: &mut DisplayView) {
-    let Some(h) = v.handle.clone() else { return };
+fn apply_group(st: &State, p: &Palette, view: Entity<SettingsView>) -> AnyElement {
+    let v = &st.display;
     let plan = v.plan();
     let fits = model::plan_valid(&plan);
     let busy = v.page.pending.is_some();
@@ -294,40 +598,49 @@ fn apply_row(ui: &mut egui::Ui, v: &mut DisplayView) {
         }
         detail.push_str(n);
     }
-    page::row(ui, "Apply changes", &detail, |ui| {
-        // Right to left: Reset is the row's last control, Apply the one before it.
-        if ui.add_enabled(dirty, egui::Button::new("Reset")).clicked() {
-            let monitors = v.page.monitors.clone();
-            v.reset_to(&monitors);
-        }
-        if ui.add_enabled(dirty && fits && !busy, egui::Button::new("Apply")).clicked() {
-            for m in &v.page.monitors {
-                if let Some(p) = v.scale_wanted(m) {
-                    h.set_scale(&m.id, p);
-                }
-                if let Some(on) = v.hdr_wanted(m) {
-                    h.set_hdr(&m.id, on);
-                }
-            }
-            if v.mode_dirty(&plan) {
-                h.apply(v.staged.clone(), &v.primary);
-            } else {
-                v.scale.clear();
-                v.hdr.clear();
-                h.refresh();
-            }
-        }
-    });
-}
 
-fn links(ui: &mut egui::Ui) {
-    if link_row(ui, "Colour management").clicked() {
-        let _ = std::process::Command::new("colorcpl.exe").spawn();
-    }
-    if link_row(ui, "Adjust ClearType text").clicked() {
-        let _ = std::process::Command::new("cttune.exe").spawn();
-    }
-    page::row_with(ui, |ui| {
-        ui.add(egui::Label::new(theme::muted("Night light is kept by Windows in a private format, so it cannot be set from here.").size(12.5)).wrap());
-    });
+    let v_reset = view.clone();
+    let v_apply = view;
+    let row = page::row(
+        "Apply changes",
+        &detail,
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(page::action_button("disp-apply", "Apply", true, false, dirty && fits && !busy, p, move |_, cx| {
+                v_apply.update(cx, |this, cx| {
+                    let dv = &mut this.st.display;
+                    let Some(h) = dv.handle.clone() else { return };
+                    let plan = dv.plan();
+                    for m in &dv.page.monitors {
+                        if let Some(sc) = dv.scale_wanted(m) {
+                            h.set_scale(&m.id, sc);
+                        }
+                        if let Some(on) = dv.hdr_wanted(m) {
+                            h.set_hdr(&m.id, on);
+                        }
+                    }
+                    if dv.mode_dirty(&plan) {
+                        h.apply(dv.staged.clone(), &dv.primary);
+                    } else {
+                        dv.scale.clear();
+                        dv.hdr.clear();
+                        h.refresh();
+                    }
+                    cx.notify();
+                });
+            }))
+            .child(page::action_button("disp-reset", "Reset", false, false, dirty, p, move |_, cx| {
+                v_reset.update(cx, |this, cx| {
+                    let mons = this.st.display.page.monitors.clone();
+                    this.st.display.reset_to(&mons);
+                    cx.notify();
+                });
+            })),
+        p,
+    )
+    .into_any_element();
+
+    page::group("Apply", vec![row], p).into_any_element()
 }

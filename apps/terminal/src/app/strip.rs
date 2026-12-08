@@ -1,174 +1,402 @@
-//! The tabs in the header bar (drawn by `shellman_ui::tab_strip`, the look Files' tabs have), the +
-//! button and the profile menu beside it.
+//! Header tab strip: scrollable Guesthouse/Glasshouse tabs, `+` new tab button, `▾` profile
+//! menu popover, draggable spacer (`WindowControlArea::Drag`), and flush Windows 11 caption buttons.
 
-use shellman_ui::chips::round_icon;
-use shellman_ui::menu::{self, Icon};
-use shellman_ui::tab_strip::{self as ts, Mark, Tab};
-use shellman_ui::theme::{colors, glyph, shape};
-use egui::{Id, Order, Rect, Sense, Stroke};
+use super::{TABS_GAP, TABS_H, TerminalView};
+use gpui::{
+    transparent_black, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, WindowControlArea,
+    deferred, div, px, rgb,
+};
+use shellman_gpui::Palette;
 
-/// The terminal glyph (Segoe Fluent's command prompt).
-const TERMINAL: char = '\u{E756}';
-const MENU_W: f32 = 260.0;
+/// The terminal glyph (Segoe MDL2 / Fluent command prompt).
+const TERMINAL_GLYPH: &str = "\u{E756}";
+const ADD_GLYPH: &str = "\u{E710}";
+const CHEVRON_DOWN_GLYPH: &str = "\u{E70D}";
+const CLOSE_GLYPH: &str = "\u{E8BB}";
+const CAPTION_W: f32 = 36.0;
+const MENU_W: f32 = 264.0;
 
 #[derive(Default)]
 pub struct StripState {
-    scroll: f32,
-    /// The active tab, count and row width last frame: a change brings the active tab into
-    /// view (find opening narrows the row).
-    seen: (usize, usize, u32),
-    /// The tab being dragged (by its id).
-    dragging: Option<u64>,
-    /// The profile menu, open under this button.
-    menu: Option<Rect>,
-    menu_opened: u64,
+    /// Tab id currently being dragged to reorder.
+    pub dragging: Option<u64>,
+    /// Whether the profile dropdown menu is open.
+    pub menu_open: bool,
 }
 
 impl StripState {
-    pub fn menu_open(&self) -> bool {
-        self.menu.is_some()
-    }
-
     pub fn close_menu(&mut self) {
-        self.menu = None;
+        self.menu_open = false;
     }
 }
 
-enum Do {
-    Select(usize),
-    Close(usize),
-    Move(usize, usize),
+/// Renders the header tab strip row and Windows 11 caption controls.
+pub(super) fn render_strip(
+    view: &mut TerminalView,
+    is_maximized: bool,
+    p: &Palette,
+    cx: &mut Context<TerminalView>,
+) -> Div {
+    let n = view.app.tabs.len();
+    let active = view.app.tabs.active();
+
+    let mut tabs_row = div()
+        .id("terminal-tabs-scroll")
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .overflow_x_scroll()
+        .max_w(px(720.));
+
+    for i in 0..n {
+        let Some(tab) = view.app.tabs.get(i) else { continue };
+        let tab_id = tab.id;
+        let shown = i == active;
+        let title = tab_title(&tab.pane().session);
+        let (activity, bell) = if shown {
+            (false, false)
+        } else {
+            tab.panes
+                .iter()
+                .map(|pane| pane.session.marks())
+                .fold((false, false), |acc, m| (acc.0 || m.0, acc.1 || m.1))
+        };
+
+        let bg = if shown { p.surface0 } else { transparent_black().into() };
+        let fg = if shown { p.text } else { p.subtext };
+        let border = if shown { p.border } else { transparent_black().into() };
+
+        let mut tab_el = div()
+            .id(("term-tab", tab_id as usize))
+            .h(px(30.))
+            .min_w(px(110.))
+            .max_w(px(210.))
+            .px(px(10.))
+            .rounded(px(9.))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .cursor_pointer()
+            .hover(|s| if shown { s } else { s.bg(p.row_hover) })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _window, cx| {
+                    this.app.strip.dragging = Some(tab_id);
+                    this.app.select_tab(i);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _, window, cx| {
+                    this.app.close_tab(i);
+                    if this.app.should_close {
+                        window.remove_window();
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, _, _window, cx| {
+                if let Some(dragged_id) = this.app.strip.dragging {
+                    let from = this.app.tabs.iter().position(|t| t.id == dragged_id);
+                    if let Some(from) = from {
+                        if from != i {
+                            this.app.tabs.move_tab(from, i);
+                            cx.notify();
+                        }
+                    }
+                }
+            }))
+            .child(
+                div()
+                    .font_family("Segoe MDL2 Assets")
+                    .text_size(px(12.))
+                    .text_color(if shown { p.accent } else { p.muted })
+                    .flex_shrink_0()
+                    .child(TERMINAL_GLYPH),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_x_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(12.))
+                    .font_weight(if shown { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                    .text_color(fg)
+                    .child(SharedString::from(title)),
+            );
+
+        if bell || activity {
+            tab_el = tab_el.child(
+                div()
+                    .w(px(6.))
+                    .h(px(6.))
+                    .rounded(px(999.))
+                    .bg(if bell { p.warn } else { p.accent })
+                    .flex_shrink_0(),
+            );
+        }
+
+        tab_el = tab_el.child(
+            div()
+                .id(("term-tab-close", tab_id as usize))
+                .w(px(18.))
+                .h(px(18.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .font_family("Segoe MDL2 Assets")
+                .text_size(px(9.))
+                .text_color(p.muted)
+                .hover(|s| s.bg(p.row_hover).text_color(p.text))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.app.close_tab(i);
+                    if this.app.should_close {
+                        window.remove_window();
+                    }
+                    cx.notify();
+                }))
+                .child(CLOSE_GLYPH),
+        );
+
+        tabs_row = tabs_row.child(tab_el);
+    }
+
+    let plus_btn = div()
+        .id("terminal-new-tab")
+        .w(px(28.))
+        .h(px(28.))
+        .rounded(px(8.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .cursor_pointer()
+        .font_family("Segoe MDL2 Assets")
+        .text_size(px(11.))
+        .text_color(p.subtext)
+        .hover(|s| s.bg(p.row_hover).text_color(p.text))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(|this, _, _window, cx| {
+            this.app.strip.close_menu();
+            this.app.new_tab(None);
+            cx.notify();
+        }))
+        .child(ADD_GLYPH);
+
+    let profiles_btn = div()
+        .id("terminal-profiles-btn")
+        .w(px(28.))
+        .h(px(28.))
+        .rounded(px(8.))
+        .bg(if view.app.strip.menu_open {
+            p.row_hover
+        } else {
+            transparent_black().into()
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .cursor_pointer()
+        .font_family("Segoe MDL2 Assets")
+        .text_size(px(10.))
+        .text_color(p.subtext)
+        .hover(|s| s.bg(p.row_hover).text_color(p.text))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(|this, _, _window, cx| {
+            this.app.strip.menu_open = !this.app.strip.menu_open;
+            cx.notify();
+        }))
+        .child(CHEVRON_DOWN_GLYPH);
+
+    let drag_spacer = div()
+        .flex_1()
+        .min_w(px(32.))
+        .h_full()
+        .window_control_area(WindowControlArea::Drag);
+
+    let max_glyph = if is_maximized { "\u{E923}" } else { "\u{E922}" };
+    let controls = div()
+        .h_full()
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .child(
+            div()
+                .id("term-win-min")
+                .w(px(CAPTION_W))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family("Segoe MDL2 Assets")
+                .text_size(px(10.))
+                .text_color(p.subtext)
+                .window_control_area(WindowControlArea::Min)
+                .hover(|s| s.bg(p.row_hover).text_color(p.text))
+                .on_click(|_, window, _| window.minimize_window())
+                .child("\u{E921}"),
+        )
+        .child(
+            div()
+                .id("term-win-max")
+                .w(px(CAPTION_W))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family("Segoe MDL2 Assets")
+                .text_size(px(10.))
+                .text_color(p.subtext)
+                .window_control_area(WindowControlArea::Max)
+                .hover(|s| s.bg(p.row_hover).text_color(p.text))
+                .on_click(|_, window, _| window.zoom_window())
+                .child(max_glyph),
+        )
+        .child(
+            div()
+                .id("term-win-close")
+                .w(px(CAPTION_W))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family("Segoe MDL2 Assets")
+                .text_size(px(10.))
+                .text_color(p.subtext)
+                .window_control_area(WindowControlArea::Close)
+                .hover(|s| s.bg(rgb(0xc42b1c)).text_color(rgb(0xffffff)))
+                .on_click(|_, window, _| window.remove_window())
+                .child(CLOSE_GLYPH),
+        );
+
+    div()
+        .h(px(TABS_H))
+        .w_full()
+        .pl(px(TABS_GAP))
+        .bg(p.mantle)
+        .border_b_1()
+        .border_color(p.border)
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .child(tabs_row)
+        .child(plus_btn)
+        .child(profiles_btn)
+        .child(drag_spacer)
+        .child(controls)
 }
 
-impl super::TerminalApp {
-    /// Draw the tabs and the + and profile buttons at the left of `row`.
-    pub(super) fn tab_strip(&mut self, ui: &mut egui::Ui, row: Rect) {
-        let n = self.tabs.len();
-        let active = self.tabs.active();
-        let mut s = ts::strip(n, 2, row.width(), row.height(), self.strip.scroll);
-        let seen = (active, n, row.width().round() as u32);
-        if self.strip.seen != seen {
-            self.strip.seen = seen;
-            s.offset = ts::reveal(&s, active);
-        }
-        let pill = Rect::from_min_size(row.min, egui::vec2(s.pill_w.min(row.width()), row.height()));
-        let view = ts::view(&s, pill);
-        if s.max_offset > 0.0 && ui.rect_contains_pointer(pill) {
-            let d = ui.input(|i| i.smooth_scroll_delta);
-            let step = if d.x.abs() > d.y.abs() { d.x } else { d.y };
-            if step != 0.0 {
-                s.offset = (s.offset - step).clamp(0.0, s.max_offset);
-            }
-        }
-        self.strip.scroll = s.offset;
-        let clip = ui.clip_rect().intersect(view);
-        let mut todo = None;
-        let pointer_x = ui.input(|i| i.pointer.interact_pos()).map(|p| p.x - view.left());
-        for i in 0..n {
-            let rect = ts::tab_rect(&s, view, i);
-            if rect.right() < clip.left() || rect.left() > clip.right() {
-                continue;
-            }
-            let tab = self.tabs.get(i).unwrap();
-            let title = tab_title(&tab.pane().session);
-            let shown = i == active;
-            // A tab not shown is marked when any of its panes had output or a bell.
-            let (activity, bell) = if shown { (false, false) } else { tab.panes.iter().map(|p| p.session.marks()).fold((false, false), |a, m| (a.0 || m.0, a.1 || m.1)) };
-            let mark = if bell { Mark::Bell } else if activity { Mark::Activity } else { Mark::None };
-            let id = tab.id;
-            let r = ts::tab(ui, rect, clip, &Tab { id: Id::new(("term-tab", id)), title: &title, icon: Some(TERMINAL), active: shown, closable: true, mark });
-            if r.close || r.resp.middle_clicked() {
-                todo = Some(Do::Close(i));
-            } else if r.resp.drag_started() {
-                self.strip.dragging = Some(id);
-                todo = Some(Do::Select(i));
-            } else if r.resp.clicked() {
-                todo = Some(Do::Select(i));
-            }
-            shellman_ui::hover::label(ui, &r.resp, &title);
-        }
-        // A dragged tab moves to the place under the pointer as it goes.
-        if let Some(id) = self.strip.dragging {
-            if ui.input(|i| !i.pointer.primary_down()) {
-                self.strip.dragging = None;
-            } else if let (Some(x), Some(from)) = (pointer_x, self.tabs.iter().position(|t| t.id == id)) {
-                let to = ts::index_at(&s, n, x);
-                if to != from {
-                    todo = Some(Do::Move(from, to));
-                }
-            }
-        }
-        ts::edges(ui, &s, view);
-        let plus = round_icon(ui, ts::button_rect(&s, pill, 0), Id::new("new-tab"), glyph::ADD, true, false, "New tab");
-        shellman_ui::hover::label(ui, &plus, "New tab\nCtrl+Shift+T");
-        if plus.clicked() {
-            self.new_tab(None);
-        }
-        let more = ts::button_rect(&s, pill, 1);
-        let profiles = round_icon(ui, more, Id::new("profiles"), glyph::SORT_DOWN, true, false, "Open a profile");
-        if self.strip.menu.is_none() {
-            shellman_ui::hover::label(ui, &profiles, "Open a profile");
-        }
-        if profiles.clicked() {
-            if self.strip.menu.is_some() {
-                self.strip.menu = None;
-            } else {
-                self.strip.menu = Some(more);
-                self.strip.menu_opened = ui.ctx().cumulative_pass_nr();
-            }
-        }
-        match todo {
-            Some(Do::Select(i)) => self.select_tab(i),
-            Some(Do::Close(i)) => self.close_tab(ui.ctx(), i),
-            Some(Do::Move(a, b)) => {
-                self.tabs.move_tab(a, b);
-                self.strip.seen = (self.tabs.active(), self.tabs.len(), row.width().round() as u32);
-            }
-            None => {}
-        }
+/// Renders the floating profile switcher popover when `StripState::menu_open` is true.
+pub(super) fn render_profile_menu(
+    view: &mut TerminalView,
+    window: &Window,
+    p: &Palette,
+    cx: &mut Context<TerminalView>,
+) -> Option<impl IntoElement> {
+    if !view.app.strip.menu_open {
+        return None;
+    }
+    let default_name =
+        crate::profiles::pick(&view.app.profiles, &view.app.config.default_profile)
+            .name
+            .clone();
+
+    let mut list = div()
+        .w(px(MENU_W))
+        .p(px(6.))
+        .rounded(px(10.))
+        .bg(gpui::Rgba { a: 0.98, ..p.crust })
+        .border_1()
+        .border_color(p.border)
+        .shadow_md()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+    for (i, prof) in view.app.profiles.iter().enumerate() {
+        let is_default = prof.name == default_name;
+        let keys = if i < 9 {
+            format!("Ctrl+Shift+{}", i + 1)
+        } else {
+            String::new()
+        };
+        let row = div()
+            .id(("term-profile-item", i))
+            .h(px(30.))
+            .px(px(10.))
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .cursor_pointer()
+            .hover(|s| s.bg(p.row_hover))
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                this.app.strip.close_menu();
+                this.app.new_tab(Some(i));
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(14.))
+                    .font_family("Segoe MDL2 Assets")
+                    .text_size(px(12.))
+                    .text_color(if is_default { p.accent } else { p.subtext })
+                    .child(TERMINAL_GLYPH),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(12.))
+                    .font_weight(if is_default {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(p.text)
+                    .child(SharedString::from(prof.name.clone())),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(p.muted)
+                    .child(SharedString::from(keys)),
+            );
+        list = list.child(row);
     }
 
-    /// The profile menu, when open: a glass island under its button. Returns where it is.
-    pub(super) fn profile_menu(&mut self, ctx: &egui::Context) -> Option<Rect> {
-        let anchor = self.strip.menu?;
-        let c = colors();
-        let screen = ctx.screen_rect();
-        let rows = self.profiles.len() as f32;
-        let height = rows * menu::ROW_H + 16.0;
-        let x = anchor.left().clamp(screen.left() + 12.0, (screen.right() - 12.0 - MENU_W).max(screen.left() + 12.0));
-        let rect = Rect::from_min_size(egui::pos2(x, anchor.bottom() + 12.0), egui::vec2(MENU_W, height));
-        let default = crate::profiles::pick(&self.profiles, &self.config.default_profile).name.clone();
-        let mut picked = None;
-        egui::Area::new(Id::new("profile-menu")).order(Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
-            ui.set_min_size(rect.size());
-            ui.set_max_size(rect.size());
-            let _ = ui.interact(rect, Id::new("profile-menu-bg"), Sense::click_and_drag());
-            // Glasshouse's popover: the popup sheet, rounded as every menu is, inside a hairline.
-            ui.painter().rect(rect, shape::corner(shape::POPOVER), c.popup, Stroke::new(1.0_f32, c.hairline), egui::StrokeKind::Inside);
-            let inner = rect.shrink(8.0);
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-            menu::flat_popup(&mut child);
-            for (i, p) in self.profiles.iter().enumerate() {
-                let keys = if i < 9 { format!("Ctrl+Shift+{}", i + 1) } else { String::new() };
-                let icon = if p.name == default { Icon::None } else { Icon::Glyph(TERMINAL) };
-                if menu::flat_item(&mut child, icon, &p.name, &keys, p.name == default, true) {
-                    picked = Some(i);
-                }
-            }
-        });
-        // A press outside closes it (not the press that opened it).
-        let pressed = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
-        if let Some(p) = pressed {
-            if ctx.cumulative_pass_nr() > self.strip.menu_opened && !rect.contains(p) && !anchor.contains(p) {
-                self.strip.menu = None;
-            }
-        }
-        if let Some(i) = picked {
-            self.strip.menu = None;
-            self.new_tab(Some(i));
-        }
-        Some(rect)
-    }
+    let left = (f32::from(window.viewport_size().width) * 0.4).min(240.0);
+    Some(deferred(
+        div()
+            .id("term-profile-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    this.app.strip.close_menu();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(TABS_H + 6.))
+                    .left(px(left.max(12.)))
+                    .child(list),
+            ),
+    ))
 }
 
 /// A tab's title: what the program set (an exe's path, as ConPTY reports a console program's
@@ -180,8 +408,16 @@ pub fn tab_title(s: &crate::session::Session) -> String {
     }
     match s.cwd() {
         Some(dir) => {
-            let leaf = dir.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(&dir);
-            if leaf.is_empty() { format!("{title} {dir}") } else { format!("{title} · {leaf}") }
+            let leaf = dir
+                .trim_end_matches(['\\', '/'])
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&dir);
+            if leaf.is_empty() {
+                format!("{title} {dir}")
+            } else {
+                format!("{title} · {leaf}")
+            }
         }
         None => title,
     }

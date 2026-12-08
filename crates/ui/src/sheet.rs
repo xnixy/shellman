@@ -11,8 +11,8 @@ use crate::glass::Island;
 use crate::theme::{colors, semibold_font, shape};
 use egui::{pos2, vec2, Align2, CornerRadius, Id, Rect, Sense, Stroke, Ui};
 
-/// The header bar's height, and the window buttons' (Windows' tall title bar).
-pub const HEADER_H: f32 = 48.0;
+/// The header bar's height, and the window buttons' (Guesthouse 44 pt titlebar).
+pub const HEADER_H: f32 = 44.0;
 /// Windows 11's window corners.
 pub const RADIUS: f32 = 8.0;
 /// How far in from the sidebar's left its name starts.
@@ -66,6 +66,9 @@ impl Sheet {
             let line = if c.high_contrast { c.text } else { c.hairline };
             p.vline(self.sidebar.right(), self.window.y_range(), Stroke::new(1.0_f32, line));
         }
+        // Full-width 1 pt bottom header hairline (Guesthouse unified titlebar divider).
+        let line = if c.high_contrast { c.text } else { c.hairline };
+        p.hline(self.window.x_range(), self.header.bottom(), Stroke::new(1.0_f32, line));
     }
 
     /// The header bar: dragging it moves the window and a double click maximizes it; `title` in
@@ -108,28 +111,24 @@ fn card_colors() -> (egui::Color32, egui::Color32) {
     if c.high_contrast { (c.bg, c.text) } else { (c.card, c.hairline) }
 }
 
-/// A box on the sheet, Glasshouse's boxed list: the card fill with a hairline and the island's
-/// rounded corners. It is no glass of its own: it sits on the window's.
+/// A box on the sheet, Guesthouse's 12 pt card: the card fill with a 1 pt hairline.
 pub fn card(ui: &Ui, rect: Rect) {
     let (fill, edge) = card_colors();
-    ui.painter().rect(rect, shape::corner(shape::ISLAND), fill, Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
+    ui.painter().rect(rect, shape::corner(shape::CARD), fill, Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
 }
 
 /// A [`card`] as a frame around content, with `margin` inside it.
 pub fn card_frame(margin: egui::Margin) -> egui::Frame {
     let (fill, edge) = card_colors();
-    egui::Frame::new().fill(fill).stroke(Stroke::new(1.0_f32, edge)).corner_radius(shape::corner(shape::ISLAND)).inner_margin(margin)
+    egui::Frame::new().fill(fill).stroke(Stroke::new(1.0_f32, edge)).corner_radius(shape::corner(shape::CARD)).inner_margin(margin)
 }
 
-/// The box behind a text field an app lays out itself (a search box, a path bar): the field fill
-/// rounded as a field. High contrast outlines it in the text colour, as egui's own fields are.
+/// The box behind a text field an app lays out itself (a search box, a path bar): Guesthouse's
+/// 7 pt field in `surface0` with a `border_strong` stroke.
 pub fn field(ui: &Ui, rect: Rect) {
     let c = colors();
-    if c.high_contrast {
-        ui.painter().rect(rect, shape::corner(shape::FIELD), c.bg, Stroke::new(1.0_f32, c.text), egui::StrokeKind::Inside);
-    } else {
-        ui.painter().rect_filled(rect, shape::corner(shape::FIELD), c.field);
-    }
+    let (fill, edge) = if c.high_contrast { (c.bg, c.text) } else { (c.surface0, c.border_strong) };
+    ui.painter().rect(rect, shape::corner(shape::FIELD), fill, Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
 }
 
 #[cfg(test)]

@@ -1,69 +1,204 @@
-//! Top bar: how the clock reads, the "now" pill, where notifications pop up, and the calendar's
-//! week numbers.
+//! Top bar: clock, "Now" pill, tray monitors, notifications, and docks.
 
+use crate::app::SettingsView;
 use crate::page;
 use crate::state::State;
-use shellman_core::settings::bar::{HourCycle, ToastScreen, TrayMonitors, WeekNumbers};
-use shellman_core::system::clock;
-use shellman_ui::theme::{self, colors};
-use shellman_ui::widgets::toggle;
+use gpui::{div, AnyElement, Context, Entity, IntoElement, ParentElement, Styled, Window};
+use shellman_core::settings::bar::{Docks, HourCycle, ToastScreen, TrayMonitors, WeekNumbers};
 
-pub fn show(ui: &mut egui::Ui, st: &mut State) {
-    page::heading(ui, "Top bar", "The clock, the \"now\" pill, notifications and the tray icons along the top of the screen.");
+pub fn show(
+    st: &mut State,
+    view: Entity<SettingsView>,
+    _window: &mut Window,
+    _cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let p = &st.palette;
+    let b = st.bar;
 
-    let mut changed = false;
-    page::group(ui, "Clock", |ui| {
-        let options = HourCycle::ALL.map(|h| (h, h.label()));
-        changed |= page::row(ui, "Hours", "", |ui| page::segmented(ui, &mut st.bar.clock.hour_cycle, &options));
-        let title = "Show the date";
-        changed |= page::row(ui, title, "", |ui| toggle(ui, &mut st.bar.clock.show_date, title)).changed();
-        let title = "Show the weekday";
-        let on = st.bar.clock.show_date;
-        ui.add_enabled_ui(on, |ui| {
-            changed |= page::row(ui, title, "", |ui| toggle(ui, &mut st.bar.clock.show_weekday, title)).changed();
-        });
-        let title = "Show seconds";
-        changed |= page::row(ui, title, "", |ui| toggle(ui, &mut st.bar.clock.show_seconds, title)).changed();
-    });
+    let clock_opts = HourCycle::ALL.map(|c| (c, c.label()));
+    let clock_rows = vec![
+        page::row(
+            "Clock format",
+            "",
+            page::segmented("bar-hour-cycle", b.clock.hour_cycle, &clock_opts, p, {
+                let v = view.clone();
+                move |val, _, cx| {
+                    v.update(cx, |this, cx| {
+                        this.st.bar.clock.hour_cycle = val;
+                        this.st.save_bar();
+                        cx.notify();
+                    });
+                }
+            }),
+            p,
+        )
+        .into_any_element(),
+        page::row(
+            "Show date",
+            "",
+            page::toggle("bar-show-date", b.clock.show_date, false, p, {
+                let v = view.clone();
+                move |on, _, cx| {
+                    v.update(cx, |this, cx| {
+                        this.st.bar.clock.show_date = on;
+                        this.st.save_bar();
+                        cx.notify();
+                    });
+                }
+            }),
+            p,
+        )
+        .into_any_element(),
+        page::row(
+            "Show day of the week",
+            "",
+            page::toggle("bar-show-weekday", b.clock.show_weekday, !b.clock.show_date, p, {
+                let v = view.clone();
+                move |on, _, cx| {
+                    v.update(cx, |this, cx| {
+                        this.st.bar.clock.show_weekday = on;
+                        this.st.save_bar();
+                        cx.notify();
+                    });
+                }
+            }),
+            p,
+        )
+        .into_any_element(),
+        page::row(
+            "Show seconds",
+            "Updates the clock every second.",
+            page::toggle("bar-show-seconds", b.clock.show_seconds, false, p, {
+                let v = view.clone();
+                move |on, _, cx| {
+                    v.update(cx, |this, cx| {
+                        this.st.bar.clock.show_seconds = on;
+                        this.st.save_bar();
+                        cx.notify();
+                    });
+                }
+            }),
+            p,
+        )
+        .into_any_element(),
+    ];
 
-    page::group(ui, "It will read", |ui| {
-        // The sample moves on with the minute (or the second), like the bar's own clock.
-        let next = if st.bar.clock.show_seconds { clock::until_next_second() } else { clock::until_next_minute() };
-        ui.ctx().request_repaint_after(next);
-        page::row_with(ui, |ui| {
-            ui.label(egui::RichText::new(clock::text(&st.bar.clock)).size(15.0).color(colors().text));
-            ui.label(theme::muted("The bar picks this up as soon as you change it.").size(12.5));
-        });
-    });
+    let week_opts = WeekNumbers::ALL.map(|w| (w, w.label()));
+    let tray_opts = TrayMonitors::ALL.map(|t| (t, t.label()));
+    let dock_opts = Docks::ALL.map(|d| (d, d.label()));
+    let toast_opts = ToastScreen::ALL.map(|t| (t, t.label()));
 
-    page::group(ui, "Tray icons", |ui| {
-        let options = TrayMonitors::ALL.map(|t| (t, t.label()));
-        changed |= page::row(ui, "Show tray icons on", "", |ui| page::segmented(ui, &mut st.bar.tray, &options));
-    });
+    let bar_rows = vec![
+        page::row(
+            "Show \"Now\" pill",
+            "Live activity, calendar events, playing media and progress in the top bar.",
+            page::toggle("bar-now-on", b.now.on, false, p, {
+                let v = view.clone();
+                move |on, _, cx| {
+                    v.update(cx, |this, cx| {
+                        this.st.bar.now.on = on;
+                        this.st.save_bar();
+                        cx.notify();
+                    });
+                }
+            }),
+            p,
+        )
+        .into_any_element(),
+        page::row(
+            "Week numbers in calendar",
+            "",
+            page::segmented("bar-week-nums", b.week_numbers, &week_opts, p, {
+                let v = view.clone();
+                move |val, _, cx| {
+                    v.update(cx, |this, cx| {
+                        this.st.bar.week_numbers = val;
+                        this.st.save_bar();
+                        cx.notify();
+                    });
+                }
+            }),
+            p,
+        )
+        .into_any_element(),
+        page::row(
+            "System tray on",
+            "",
+            page::segmented("bar-tray-mons", b.tray, &tray_opts, p, {
+                let v = view.clone();
+                move |val, _, cx| {
+                    v.update(cx, |this, cx| {
+                        this.st.bar.tray = val;
+                        this.st.save_bar();
+                        cx.notify();
+                    });
+                }
+            }),
+            p,
+        )
+        .into_any_element(),
+        page::row(
+            "Dock on",
+            "Every monitor keeps its own top bar.",
+            page::segmented("bar-docks", b.docks, &dock_opts, p, {
+                let v = view.clone();
+                move |val, _, cx| {
+                    v.update(cx, |this, cx| {
+                        this.st.bar.docks = val;
+                        this.st.save_bar();
+                        cx.notify();
+                    });
+                }
+            }),
+            p,
+        )
+        .into_any_element(),
+    ];
 
-    page::group(ui, "\"Now\" pill", |ui| {
-        let title = "Show the pill beside the clock";
-        changed |= page::row(ui, title, "", |ui| toggle(ui, &mut st.bar.now.on, title)).changed();
-        let on = st.bar.now.on;
-        ui.add_enabled_ui(on, |ui| {
-            let title = "Events starting soon";
-            changed |= page::row(ui, title, "Events need a calendar: Settings › Desktop › Calendar.", |ui| toggle(ui, &mut st.bar.now.events, title)).changed();
-            let title = "What is playing";
-            changed |= page::row(ui, title, "", |ui| toggle(ui, &mut st.bar.now.media, title)).changed();
-        });
-    });
+    let notify_rows = vec![
+        page::row(
+            "Do not disturb",
+            "Notifications stay silent and counted in the bell without popping up.",
+            page::toggle("bar-dnd", b.do_not_disturb, false, p, {
+                let v = view.clone();
+                move |on, _, cx| {
+                    v.update(cx, |this, cx| {
+                        this.st.bar.do_not_disturb = on;
+                        if !on {
+                            this.st.bar.dnd_until = None;
+                        }
+                        this.st.save_bar();
+                        cx.notify();
+                    });
+                }
+            }),
+            p,
+        )
+        .into_any_element(),
+        page::row(
+            "Show notification popups on",
+            "",
+            page::segmented("bar-toasts-on", b.toasts_on, &toast_opts, p, {
+                let v = view.clone();
+                move |val, _, cx| {
+                    v.update(cx, |this, cx| {
+                        this.st.bar.toasts_on = val;
+                        this.st.save_bar();
+                        cx.notify();
+                    });
+                }
+            }),
+            p,
+        )
+        .into_any_element(),
+    ];
 
-    page::group(ui, "Notifications", |ui| {
-        let options = ToastScreen::ALL.map(|t| (t, t.label()));
-        changed |= page::row(ui, "Show notifications on", "", |ui| page::segmented(ui, &mut st.bar.toasts_on, &options));
-    });
-
-    page::group(ui, "Calendar", |ui| {
-        let options = WeekNumbers::ALL.map(|w| (w, w.label()));
-        changed |= page::row(ui, "Week numbers in the calendar", "", |ui| page::segmented(ui, &mut st.bar.week_numbers, &options));
-    });
-
-    if changed {
-        st.save_bar();
-    }
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(page::group("Clock", clock_rows, p))
+        .child(page::group("Top bar and monitors", bar_rows, p))
+        .child(page::group("Notifications", notify_rows, p))
+        .into_any_element()
 }

@@ -19,10 +19,11 @@ const WORKER_URL = "resource://shellman-islands/shellman-watch.worker.js";
 const FALLBACK_MS = 3000;
 const DEBOUNCE_MS = 150;
 
-// crates/ui/src/theme/mod.rs PRESETS, same order.
+// crates/ui/src/theme/mod.rs PRESETS, same order (13 entries including Guesthouse).
 const PRESETS = [
   [196, 54, 78], [214, 82, 52], [204, 132, 0], [28, 138, 76], [0, 128, 128],
   [0, 103, 192], [84, 82, 214], [136, 64, 200], [96, 108, 128],
+  [43, 89, 195], [30, 102, 245], [136, 57, 239], [114, 135, 253],
 ];
 const FILL_CONTRAST = 1.6;
 

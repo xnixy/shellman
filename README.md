@@ -2,9 +2,15 @@
 
 I wanted Windows 11 to look and feel the way I want, so I'm replacing the shell. shellman takes
 the place of `explorer.exe`: its own top bar, dock, desktop, launcher, Alt+Tab, Task View,
-control centre, file manager, terminal, settings and task manager. The look comes from my
-Glasshouse GTK theme: app windows are one sheet of frosted glass with a sidebar and boxed rows,
-the bar, dock and panels float as islands of glass, all in one accent colour. It's written in Rust.
+control centre, file manager, terminal, settings and task manager, written in Rust.
+
+The look pairs two shared layers, all following one accent colour and light/dark mode:
+
+- **Glasshouse shell surfaces** (`bar`, `dock`, `control`, `launcher`, `switcher`, `taskview`,
+  `shelf`): frosted-glass pills and popovers sitting directly on the desktop.
+- **Guesthouse GPUI apps** (`Files`, `Terminal`, `Settings`, `Task Manager`, `Installer`): native
+  GPU-accelerated `gpui` windows built on a shared component library (`crates/gpui-ui`) with
+  unified sidebars, rounded cards, header chrome, and crisp custom typography.
 
 I use it every day as my real shell. It's still a personal project and a lot is unfinished, so
 expect rough edges. What's done, what's not and why things work the way they do is in
@@ -14,15 +20,45 @@ expect rough edges. What's done, what's not and why things work the way they do 
 
 ### Files
 
-Tabs, a sidebar that folds down to icons, thumbnails, tags, and glass context menus.
+GPUI file manager with tabs, collapsible Places sidebar, grid/list views, thumbnails, metadata
+badges, tags, and native drag-and-drop.
 
-![Files in a folder, in grid view](docs/screenshots/files.png)
+![Files home view in GPUI](docs/screenshots/files.png)
 
 ### Terminal
 
-Tabs, split panes, profiles, find, selection and mouse support, on a bundled ConPTY.
+GPUI terminal on a bundled ConPTY with split panes, tabs, profile switcher, scrollback find,
+selection, and mouse reporting.
 
-![Terminal split in two, with the find bar open](docs/screenshots/terminal.png)
+![Terminal split in two with the find bar open](docs/screenshots/terminal.png)
+
+### Task Manager
+
+Processes, live performance graphs, services, and startup apps in a unified GPUI sidebar layout.
+
+![Task Manager, Processes page](docs/screenshots/task-manager.png)
+
+### Settings
+
+Appearance (theme, accent, frosted/subtle/opaque clarity, sidebar mode), display, sound, default
+apps, Windows Update, startup apps, accessibility, privacy, and configuration for the dock, top
+bar, launcher and terminal.
+
+![Settings, Appearance page](docs/screenshots/settings.png)
+
+### Installer
+
+Self-contained GPUI setup wizard for install folder selection, Start Menu shortcuts, Open/Save
+dialog hooks, default terminal registration, shell replacement, and Firefox theming.
+
+![shellman Installer wizard](docs/screenshots/installer.png)
+
+### Control centre
+
+Wi-Fi, Bluetooth, audio output and microphone controls, per-monitor brightness sliders, media
+transport, and lock, sleep, restart, shut down and sign out from the top bar's right end.
+
+![Control centre](docs/screenshots/control-centre.png)
 
 ### Dock
 
@@ -44,31 +80,11 @@ notifications under the bell.
 |---|---|
 | ![Calendar panel](docs/screenshots/calendar.png) | ![Notifications panel](docs/screenshots/notifications.png) |
 
-### Control centre
-
-Wi-Fi, Bluetooth, the sound output and microphone, brightness for each monitor, and lock, sleep,
-restart, shut down and sign out, from the top bar's right end.
-
-![Control centre](docs/screenshots/control-centre.png)
-
 ### Desktop widgets
 
 Today (calendar and weather) and Now playing, under the tray.
 
 ![The Today widget under the tray](docs/screenshots/widgets.png)
-
-### Task Manager
-
-Processes, performance graphs, services and startup apps.
-
-![Task Manager, Performance page](docs/screenshots/task-manager.png)
-
-### Settings
-
-Appearance, display, sound, default apps, Windows Update, startup apps, accessibility, privacy,
-and the dock, top bar, launcher and terminal.
-
-![Settings, Appearance page](docs/screenshots/settings.png)
 
 ## Before you try it
 
@@ -94,7 +110,7 @@ below). Run it:
 - Pick a folder. The default is `%LOCALAPPDATA%\Programs\shellman`, no admin rights needed.
 - Optional switches, all off by default: make shellman your shell from the next sign-in,
   make shellman Terminal the default terminal, use shellman Files for other apps' Open and
-  Save dialogs, and, when Firefox is installed, give Firefox the Islands look (see below).
+  Save dialogs, and, when Firefox is installed, give Firefox the Glasshouse chrome look (see below).
 - "Also install Blurman" (on unless it is already there) gets Blurman from the Microsoft Store
   without opening the Store. It is an app of its own: uninstalling shellman keeps it unless you
   tick "Also remove Blurman".
@@ -115,7 +131,7 @@ process itself switches over the next time you sign in. It never signs you out.
 
 You can turn this off in Settings > About > Update automatically. The same page has Check now,
 the version you're running and a link to the release notes. What it did each time is in
-`%LOCALAPPDATA%\shellman\session.log`.
+%LOCALAPPDATA%\shellman\session.log.
 
 A copy you built and ran from `target\release` never updates itself; only an installed one does.
 
@@ -126,21 +142,22 @@ Settings > Apps > Installed apps > shellman > Uninstall.
 It puts back everything it changed (the shell, the default terminal, the Open and Save dialogs),
 closes shellman's apps and removes its files and shortcuts. You can also tell it to remove your
 settings. If shellman is the shell running right then, it keeps running until you sign out and
-the files go when you sign back in. If Firefox has the Islands look, it offers to take it out too
-(on by default) and puts back what it replaced; close Firefox first.
+the files go when you sign back in. If Firefox has shellman styling installed, it offers to take it
+out too (on by default) and puts back what it replaced; close Firefox first.
 
 ## Firefox
 
-shellman can give Firefox its Islands look: floating glass pills and rounded islands, no window
-frame. Settings > Appearance > Firefox shows whether Firefox is installed, lets you pick the
-profile (the one Firefox opens by default is preselected), says whether the look is installed
-there, and has Install, Update and Remove. Close Firefox first; it is changed from its next start.
-Install backs up the profile's `chrome` folder and `user.js`, and Remove puts them back exactly.
+shellman can give Firefox unified Glasshouse chrome styling synced to your active accent colour
+and theme—clean browser chrome without floating per-element islands. Settings > Appearance > Firefox
+shows whether Firefox is installed, lets you pick the profile (the one Firefox opens by default is
+preselected), says whether the look is installed there, and has Install, Update and Remove. Close
+Firefox first; it takes effect on its next start. Install backs up the profile's `chrome` folder and
+`user.js`, and Remove restores them cleanly.
 
-"With scripts" (on by default) adds the live look (accent and glass follow shellman without a restart) and more,
-smaller islands. Firefox then runs shellman's script files from your profile with full browser
-rights, and their small loader goes into Firefox's own folder, which asks for administrator rights
-once. Details, and the same thing as PowerShell scripts, in
+"With scripts" (on by default) enables live accent and theme synchronization without restarting
+Firefox. Firefox then runs shellman's script files from your profile with browser rights, and
+their small autoconfig loader goes into Firefox's own folder (asks for administrator rights once).
+Details, plus standalone PowerShell installers, live in
 [integrations/firefox](integrations/firefox/README.md).
 
 ## Building
@@ -174,18 +191,20 @@ GitHub with `--publish`. The signing key is in my password manager, not in the r
 | Folder | What it is |
 |---|---|
 | `apps/session` | The shell process Windows starts at sign-in. Starts and watches over everything else |
-| `apps/bar` | Top bar, tray, dock, notifications, calendar |
-| `apps/desktop`, `apps/shelf` | Wallpaper, the file shelf and the widgets |
+| `apps/bar` | Top bar, tray, dock, notifications, calendar (Glasshouse shell) |
+| `apps/desktop`, `apps/shelf` | Wallpaper, file shelf and desktop widgets |
 | `apps/launcher`, `apps/switcher`, `apps/taskview` | App launcher, Alt+Tab, and Task View (Win+Tab) |
-| `apps/files`, `apps/pickhook` | File manager, and the hook that gives other apps its Open and Save dialogs |
-| `apps/terminal` | Terminal |
-| `apps/settings`, `apps/control`, `apps/tasks` | Settings, the control centre, task manager |
-| `apps/elevate` | The administrator helper: the few things that need admin rights, behind a UAC prompt |
-| `apps/setup`, `apps/installer` | Install, update and uninstall, and the one-file setup |
+| `apps/control` | Control centre popover from the top bar |
+| `apps/files`, `apps/pickhook` | File manager (GPUI), and the hook that gives other apps its Open and Save dialogs |
+| `apps/terminal` | Terminal (GPUI + bundled ConPTY) |
+| `apps/settings`, `apps/tasks` | Settings and Task Manager (GPUI) |
+| `apps/elevate` | The administrator helper: actions needing admin rights behind a UAC prompt |
+| `apps/setup`, `apps/installer` | Command-line setup (`shellman-setup`) and GPUI one-file installer/updater |
 | `apps/update`, `crates/update` | Automatic updates: finding, checking and installing a new release |
 | `xtask` | The release command (`cargo xtask release`) |
-| `crates/core`, `crates/ui` | Shared Windows code, and the shared look (glass, colours, controls) |
-| `integrations/firefox` | The Firefox look's files (shipped in the install folder's `firefox`); `crates/core/src/firefox` installs them |
+| `crates/gpui-ui` | Shared Guesthouse GPUI theme palette and components for standalone apps |
+| `crates/core`, `crates/ui` | Shared Windows helpers, Glasshouse tokens, glass surfaces, and theme state |
+| `integrations/firefox` | Non-island Glasshouse Firefox theme files; `crates/core/src/firefox` installs them |
 
 ## Known problems
 

@@ -2,17 +2,18 @@
 //! (Settings, Lock, Sleep, Power). Power opens Restart / Shut down / Sign out inline, each asking
 //! for a second click.
 
-use super::kit::{self, chip, clipped_text, label_font, small_font, CHIP, GAP};
+use super::kit::{self, small_font, GAP};
 use crate::power_menu::{self, PowerMenu, CHOICES};
 use egui::{Align2, CornerRadius, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use shellman_core::system::power::Action;
 use shellman_core::system::status::Battery;
 use shellman_ui::chips::soft_colors;
 use shellman_ui::glass::islands::shows_as;
-use shellman_ui::theme::{colors, glyph, with_alpha};
+use shellman_ui::theme::{colors, glyph, icon_font, with_alpha};
 use std::time::Instant;
 
-const BUTTON: f32 = 38.0;
+const UTILITY_BTN: f32 = 34.0;
+const UTILITY_GAP: f32 = 8.0;
 const CHOICE_HEIGHT: f32 = 32.0;
 
 /// What a footer click asks for.
@@ -21,38 +22,49 @@ pub enum Asked {
     Power(Action),
 }
 
-pub fn battery(ui: &mut Ui, b: Battery) {
-    let c = colors();
-    kit::tile(ui, |ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), CHIP), Sense::hover());
-        let center = Pos2::new(rect.left() + CHIP / 2.0, rect.center().y);
-        chip(ui, center, if b.charging { glyph::CHARGING } else { glyph::BATTERY }, b.charging, false);
-        let left = rect.left() + CHIP + 10.0;
-        let width = rect.right() - left;
-        clipped_text(ui, Pos2::new(left, rect.center().y - 1.0), Align2::LEFT_BOTTOM, "Battery", label_font(), c.text, width);
-        let detail = format!("{}%{}", b.percent, if b.charging { " · Charging" } else { "" });
-        clipped_text(ui, Pos2::new(left, rect.center().y + 1.0), Align2::LEFT_TOP, &detail, small_font(), c.muted, width);
-        let resp = ui.interact(rect, egui::Id::new("battery"), Sense::hover());
-        shellman_ui::theme::speak(&resp, egui::WidgetType::Label, || format!("Battery, {}%{}", b.percent, if b.charging { ", charging" } else { "" }));
-    });
-}
-
-pub fn show(ui: &mut Ui, menu: &mut PowerMenu, restart_pending: bool) -> Option<Asked> {
+/// Compact top utility bar (Glasshouse Quick Settings): `[Settings] [Battery%] ... [Lock] [Sleep] [Power]`,
+/// with inline power confirmation pills expanding underneath when Power is toggled.
+pub fn header_row(ui: &mut Ui, battery: Option<Battery>, menu: &mut PowerMenu, restart_pending: bool) -> Option<Asked> {
     let mut asked = None;
     let width = ui.available_width();
-    let (row, _) = ui.allocate_exact_size(Vec2::new(width, BUTTON), Sense::hover());
-    let buttons: [(char, &str, Option<Asked>); 4] = [
-        (glyph::SETTINGS, "shellman Settings", Some(Asked::Settings)),
+    let (row, _) = ui.allocate_exact_size(Vec2::new(width, UTILITY_BTN), Sense::hover());
+
+    // Left: Settings round button.
+    let settings_r = Rect::from_min_size(row.min, Vec2::splat(UTILITY_BTN));
+    if ui.put(settings_r, |ui: &mut Ui| kit::round_button(ui, glyph::SETTINGS, UTILITY_BTN, false, "shellman Settings")).clicked() {
+        asked = Some(Asked::Settings);
+    }
+
+    // Optional battery pill badge beside Settings.
+    if let Some(b) = battery {
+        let c = colors();
+        let label = format!("{}%", b.percent);
+        let font = small_font();
+        let galley = ui.painter().layout_no_wrap(label, font, c.text);
+        let pill_h = 28.0;
+        let pill_w = (12.0 + 14.0 + 5.0 + galley.size().x + 12.0).max(56.0);
+        let pill = Rect::from_center_size(Pos2::new(settings_r.right() + 8.0 + pill_w / 2.0, row.center().y), Vec2::new(pill_w, pill_h));
+        let (_, _, line) = soft_colors(c.light);
+        ui.painter().rect(pill, CornerRadius::same((pill_h / 2.0) as u8), kit::field(false), line, egui::StrokeKind::Inside);
+        let g = if b.charging { glyph::CHARGING } else { glyph::BATTERY };
+        let g_color = if b.charging && !c.high_contrast { c.accent_text } else { c.text };
+        ui.painter().text(Pos2::new(pill.left() + 14.0, pill.center().y), Align2::CENTER_CENTER, g, icon_font(13.0), g_color);
+        ui.painter().galley(Pos2::new(pill.left() + 26.0, pill.center().y - galley.size().y / 2.0), galley, c.text);
+        let resp = ui.interact(pill, egui::Id::new("battery"), Sense::hover());
+        shellman_ui::theme::speak(&resp, egui::WidgetType::Label, || format!("Battery, {}%{}", b.percent, if b.charging { ", charging" } else { "" }));
+    }
+
+    // Right: Lock, Sleep, Power buttons.
+    let right_buttons: [(char, &str, Option<Asked>); 3] = [
         (glyph::LOCK, "Lock", Some(Asked::Power(Action::Lock))),
         (glyph::MOON, "Sleep", Some(Asked::Power(Action::Sleep))),
         (glyph::POWER, "Restart, shut down or sign out", None),
     ];
-    // Spread evenly across the row.
-    let step = (width - BUTTON) / (buttons.len() - 1) as f32;
-    for (i, (g, tip, what)) in buttons.into_iter().enumerate() {
-        let r = Rect::from_min_size(Pos2::new(row.left() + i as f32 * step, row.top()), Vec2::splat(BUTTON));
+    for (idx, (g, tip, what)) in right_buttons.into_iter().enumerate() {
+        let from_right = (2 - idx) as f32 * (UTILITY_BTN + UTILITY_GAP) + UTILITY_BTN;
+        let r = Rect::from_min_size(Pos2::new(row.right() - from_right, row.top()), Vec2::splat(UTILITY_BTN));
         let power = what.is_none();
-        let resp = ui.put(r, |ui: &mut Ui| kit::round_button(ui, g, BUTTON, power && menu.is_open(), tip));
+        let resp = ui.put(r, |ui: &mut Ui| kit::round_button(ui, g, UTILITY_BTN, power && menu.is_open(), tip));
         if resp.clicked() {
             match what {
                 Some(a) => asked = Some(a),
@@ -60,6 +72,7 @@ pub fn show(ui: &mut Ui, menu: &mut PowerMenu, restart_pending: bool) -> Option<
             }
         }
     }
+
     if menu.is_open() {
         ui.add_space(GAP - ui.spacing().item_spacing.y);
         if let Some(action) = choices(ui, menu, restart_pending) {

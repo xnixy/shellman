@@ -1,22 +1,84 @@
 //! Win32 and DWM window frame: frosted glass, no caption, resize edges, and caption buttons.
 
 use crate::theme;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmDefWindowProc, DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmSetWindowAttribute,
     DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_CAPTION_COLOR,
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
 };
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, GetWindowRect, IsZoomed, SetWindowLongPtrW, SetWindowPos, GWL_STYLE,
-    NCCALCSIZE_PARAMS, SM_CXPADDEDBORDER, SM_CYFRAME, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WS_CAPTION, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+    EnumThreadWindows, GetWindowLongPtrW, GetWindowRect, IsZoomed, PostMessageW, SetWindowLongPtrW,
+    SetWindowPos, GWL_STYLE, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_RESTORE, SM_CXPADDEDBORDER,
+    SM_CYFRAME, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_NCACTIVATE,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_SYSCOMMAND, WS_CAPTION,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
+
+fn max_rects() -> &'static Mutex<HashMap<isize, RECT>> {
+    static MAP: OnceLock<Mutex<HashMap<isize, RECT>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Register the Maximize/Restore button's rectangle in client physical pixels so `WM_NCHITTEST`
+/// returns `HTMAXBUTTON` (enabling Windows 11 Snap Layouts on hover).
+pub fn set_max_button_rect(hwnd: isize, rect: Option<RECT>) {
+    if let Ok(mut map) = max_rects().lock() {
+        match rect {
+            Some(r) => { map.insert(hwnd, r); }
+            None => { map.remove(&hwnd); }
+        }
+    }
+}
+
+/// Bind an `egui::Context` to its `HWND` so shared caption buttons can report `HTMAXBUTTON`.
+pub fn bind_ctx(ctx: &egui::Context, hwnd: isize) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("shellman-hwnd"), hwnd));
+}
+
+pub(crate) fn set_max_button_rect_for_ctx(ctx: &egui::Context, rect: egui::Rect) {
+    let bound = ctx.data(|d| d.get_temp::<isize>(egui::Id::new("shellman-hwnd")));
+    let hwnd = bound.or_else(current_thread_frameless_hwnd);
+    let Some(hwnd) = hwnd else { return };
+    let ppp = ctx.pixels_per_point();
+    let r = RECT {
+        left: (rect.left() * ppp).round() as i32,
+        top: (rect.top() * ppp).round() as i32,
+        right: (rect.right() * ppp).round() as i32,
+        bottom: (rect.bottom() * ppp).round() as i32,
+    };
+    set_max_button_rect(hwnd, Some(r));
+}
+
+fn current_thread_frameless_hwnd() -> Option<isize> {
+    let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    let mut found: isize = 0;
+    let map = max_rects().lock().ok()?;
+    if map.is_empty() {
+        return None;
+    }
+    drop(map);
+    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        let out = &mut *(lparam.0 as *mut isize);
+        let h = hwnd.0 as isize;
+        if max_rects().lock().is_ok_and(|m| m.contains_key(&h)) {
+            *out = h;
+            return windows::core::BOOL(0);
+        }
+        windows::core::BOOL(1)
+    }
+    unsafe {
+        let _ = EnumThreadWindows(tid, Some(visit), LPARAM((&raw mut found) as isize));
+    }
+    (found != 0).then_some(found)
+}
 
 fn set_dwm_u32(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: u32) {
     unsafe {
@@ -105,6 +167,7 @@ pub fn remove_caption(hwnd: HWND, glass: bool) {
 /// (`chips::window_buttons`). Call before attaching its `GlassPanel`, which takes away the
 /// rest of what Windows draws (border, corners, shadow, backdrop).
 pub fn frameless(hwnd: isize) {
+    set_max_button_rect(hwnd, Some(RECT::default()));
     remove_caption(HWND(hwnd as *mut _), false);
 }
 
@@ -170,15 +233,42 @@ unsafe extern "system" fn frame_proc(
         }
         WM_NCHITTEST => {
             const HTCLIENT: isize = 1;
+            const HTMAXBUTTON: isize = 9;
             let hit = DefSubclassProc(hwnd, msg, wparam, lparam);
-            if hit.0 != HTCLIENT || IsZoomed(hwnd).as_bool() {
+            if hit.0 != HTCLIENT {
                 return hit;
             }
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let mut rc = RECT::default();
-            let _ = GetWindowRect(hwnd, &mut rc);
-            LRESULT(edge_hit(x, y, &rc, frame_thickness(hwnd)).unwrap_or(HTCLIENT))
+            if !IsZoomed(hwnd).as_bool() {
+                let mut rc = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut rc);
+                if let Some(edge) = edge_hit(x, y, &rc, frame_thickness(hwnd)) {
+                    return LRESULT(edge);
+                }
+            }
+            if let Ok(map) = max_rects().lock() {
+                if let Some(max_rc) = map.get(&(hwnd.0 as isize)) {
+                    if max_rc.right > max_rc.left {
+                        let mut pt = POINT { x, y };
+                        if unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool()
+                            && pt.x >= max_rc.left
+                            && pt.x < max_rc.right
+                            && pt.y >= max_rc.top
+                            && pt.y < max_rc.bottom
+                        {
+                            return LRESULT(HTMAXBUTTON);
+                        }
+                    }
+                }
+            }
+            hit
+        }
+        WM_NCLBUTTONDOWN if wparam.0 == 9 => LRESULT(0),
+        WM_NCLBUTTONUP if wparam.0 == 9 => {
+            let cmd = if IsZoomed(hwnd).as_bool() { SC_RESTORE } else { SC_MAXIMIZE };
+            let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(cmd as usize), LPARAM(0));
+            LRESULT(0)
         }
         _ => DefSubclassProc(hwnd, msg, wparam, lparam),
     }

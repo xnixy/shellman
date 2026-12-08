@@ -12,7 +12,7 @@ use shellman_ui::chips;
 use shellman_ui::theme::{self, colors, glyph, icon_font, semibold_font, shape};
 use shellman_ui::widgets::draw_text;
 
-const TILE_RADIUS: f32 = shape::TILE;
+const TILE_RADIUS: f32 = shape::SHELL_CARD;
 /// The plate behind a minimized window's icon, in its preview frame: concentric with the tile,
 /// which is `layout::PAD` outside it.
 const PLATE_RADIUS: f32 = TILE_RADIUS - crate::layout::PAD;
@@ -146,7 +146,7 @@ fn draw_tile(ui: &mut egui::Ui, window: &AppWindow, app: &str, tile: &Tile, sele
     paint_icon(ui, icon, tile.icon.center(), tile.icon.width());
     let title = if window.title.trim().is_empty() { app } else { window.title.as_str() };
     draw_text(ui, tile.title, title, egui::FontId::proportional(13.0), c.text, false);
-    let close = chips::round_icon(ui, tile.close, close_id(window.hwnd), glyph::CLOSE, true, true, &format!("Close {title}"));
+    let close = white_disc_close(ui, tile.close, close_id(window.hwnd), &format!("Close {title}"));
     lock_arrows(ui, &close);
     if close.clicked() {
         return Some(TileAction::Close);
@@ -176,11 +176,39 @@ fn pill(ui: &egui::Ui, r: egui::Rect, radius: f32, selected: bool, hovered: bool
         return;
     }
     if selected {
-        p.rect_filled(r, radius, c.control_hover);
+        p.rect(r, radius, c.control_hover, egui::Stroke::new(2.0_f32, c.accent_fill), egui::StrokeKind::Inside);
+        return;
     } else if hovered {
         p.rect_filled(r, radius, c.row_hover);
     }
     p.rect_stroke(r, radius, egui::Stroke::new(1.0_f32, c.hairline), egui::StrokeKind::Inside);
+}
+
+/// Glasshouse's high-contrast white disc close button (`#f4f5f7` / `#07080a`) over window tiles.
+fn white_disc_close(ui: &mut egui::Ui, rect: egui::Rect, id: egui::Id, label: &str) -> egui::Response {
+    let c = colors();
+    if c.high_contrast {
+        return chips::round_icon(ui, rect, id, glyph::CLOSE, true, true, label);
+    }
+    let resp = ui.interact(rect, id, egui::Sense::click());
+    theme::speak(&resp, egui::WidgetType::Button, || label.to_owned());
+    let r = rect.width().min(rect.height()) / 2.0;
+    theme::focus_ring(ui, &resp, rect, r);
+    let disc = if resp.is_pointer_button_down_on() {
+        egui::Color32::from_rgb(0xe2, 0xe4, 0xe8)
+    } else if resp.hovered() {
+        egui::Color32::WHITE
+    } else {
+        egui::Color32::from_rgb(0xf4, 0xf5, 0xf7)
+    };
+    let ink = egui::Color32::from_rgb(0x07, 0x08, 0x0a);
+    let p = ui.painter();
+    p.circle_filled(rect.center(), r, disc);
+    if c.light || resp.hovered() {
+        p.circle_stroke(rect.center(), r - 0.5, egui::Stroke::new(1.0_f32, theme::with_alpha(ink, if c.light { 36 } else { 55 })));
+    }
+    p.text(rect.center(), egui::Align2::CENTER_CENTER, glyph::CLOSE, icon_font(12.0), ink);
+    resp
 }
 
 /// Painted text a screen reader should read: a label node over where it was drawn.

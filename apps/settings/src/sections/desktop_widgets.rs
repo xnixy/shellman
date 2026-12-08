@@ -1,339 +1,470 @@
-//! Desktop › the widgets: which are shown and on which displays, the calendar account the Today
-//! widget reads (a CalDAV server, Fastmail's unless changed; the app password goes straight
-//! into Windows Credential Manager and is never shown or written to a file), and the place and
-//! units of its weather. Everything is saved to `desktop.json`, which the shelf follows live.
-//! "Test connection" and "Find" run on worker threads.
+//! The desktop's widget rows: Today (calendar and weather) and Now playing, drawn under Shelf
+//! on the Desktop page (`desktop.rs`).
 
+use crate::app::SettingsView;
 use crate::page;
 use crate::state::State;
-use egui::{pos2, vec2, Align, FontId, Rect, Sense, Ui};
-use shellman_core::calendar::{self, CalError, CalendarRef};
-use shellman_core::credentials;
+use gpui::{div, px, rgb, AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, StatefulInteractiveElement, Styled};
 use shellman_core::settings::desktop::ShelfOn;
 use shellman_core::weather::{self, Place, Units};
-use shellman_ui::theme::{self, colors, shape};
-use shellman_ui::widgets::toggle;
+use shellman_core::{calendar, credentials};
+use shellman_gpui::TextField;
 use std::sync::mpsc::{channel, Receiver};
 
-/// The page's own state: what is being typed, and the jobs running.
 #[derive(Default)]
 pub struct WidgetsView {
-    started: bool,
-    server: String,
-    username: String,
-    /// Typed, not yet saved; cleared once saved. Never filled from the saved one.
-    password: String,
-    /// A password is saved in Credential Manager.
-    has_password: bool,
-    testing: Option<Receiver<Result<Vec<CalendarRef>, CalError>>>,
-    /// The last test's outcome: true for success, and the words.
-    test_line: Option<(bool, String)>,
-    city: String,
-    finding: Option<Receiver<Result<Vec<Place>, String>>>,
-    found: Vec<Place>,
-    find_line: Option<String>,
-}
-
-fn now() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+    pub started: bool,
+    pub server: String,
+    pub username: String,
+    pub password: String,
+    pub has_password: bool,
+    pub testing: Option<Receiver<Result<Vec<shellman_core::calendar::CalendarRef>, calendar::client::CalError>>>,
+    pub test_line: Option<(bool, String)>,
+    pub city: String,
+    pub finding: Option<Receiver<Result<Vec<Place>, String>>>,
+    pub found: Vec<Place>,
+    pub find_line: Option<String>,
+    pub fields: Option<[Entity<TextField>; 4]>,
 }
 
 impl WidgetsView {
-    fn start(&mut self, st: &State) {
-        if self.started {
-            return;
-        }
-        self.started = true;
+    pub fn ensure_started(
+        st: &mut State,
+        cx: &mut Context<SettingsView>,
+    ) {
         let cal = &st.desktop.widgets.calendar;
-        self.server = cal.server.clone();
-        self.username = cal.username.clone();
-        self.has_password = credentials::read(calendar::CREDENTIAL).is_some_and(|s| !s.secret.is_empty());
-        self.city = st.desktop.widgets.weather.place.clone();
-    }
-}
-
-/// How wide a row's text box is, at most.
-const FIELD_W: f32 = 300.0;
-
-/// A text box for the end of a row, as wide as the row has room for, at most [`FIELD_W`].
-/// `secret` hides what is typed.
-fn field(ui: &mut Ui, id: &str, text: &mut String, hint: &str, secret: bool) -> egui::Response {
-    let c = colors();
-    let w = FIELD_W.min(ui.available_width() * 0.6);
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 32.0), Sense::hover());
-    page::field_fill(ui, rect);
-    let inner = Rect::from_min_max(pos2(rect.left() + 12.0, rect.top()), pos2(rect.right() - 10.0, rect.bottom()));
-    let edit = egui::TextEdit::singleline(text)
-        .id(egui::Id::new(("desktop-widgets", id)))
-        .font(FontId::proportional(13.0))
-        .frame(false)
-        .password(secret)
-        .margin(egui::Margin::ZERO)
-        .vertical_align(Align::Center)
-        .hint_text(egui::RichText::new(hint).color(c.muted))
-        .desired_width(inner.width());
-    let resp = ui.put(inner, edit);
-    shellman_ui::widgets::name_field(&resp, hint, (!secret).then_some(text.as_str()));
-    resp
-}
-
-/// A quiet pill button; true when pressed.
-fn button(ui: &mut Ui, label: &str, enabled: bool) -> bool {
-    ui.add_enabled(enabled, page::row_button(label, false, 32.0)).clicked()
-}
-
-/// A muted line as a row of the group, or in the good or the bad colour for an outcome.
-fn note(ui: &mut Ui, text: &str, good: Option<bool>) {
-    let c = colors();
-    let color = match good {
-        Some(true) => c.text,
-        Some(false) => c.danger_text,
-        None => c.muted,
-    };
-    page::row_with(ui, |ui| {
-        ui.add(egui::Label::new(egui::RichText::new(text).size(12.5).color(color)).wrap());
-    });
-}
-
-/// A calendar's row: a colour dot before its name, and a switch.
-fn calendar_row(ui: &mut Ui, name: &str, dot: Option<egui::Color32>, on: &mut bool) -> bool {
-    page::row_with(ui, |ui| {
-        theme::trailing(
-            ui,
-            |ui| toggle(ui, on, name).changed(),
-            |ui| {
-                if let Some(d) = dot {
-                    let (rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                    ui.painter().circle_filled(rect.center(), 5.0, d);
-                    ui.add_space(8.0);
-                }
-                ui.add(egui::Label::new(egui::RichText::new(name).size(13.5).color(colors().text)).wrap());
-            },
-        )
-    })
-}
-
-pub fn show(ui: &mut Ui, st: &mut State, clean: bool) {
-    let mut view = std::mem::take(&mut st.widgets_view);
-    view.start(st);
-    let mut changed = false;
-    page::group(ui, "Widgets", |ui| {
-        if clean {
-            note(ui, "Clean shows no widgets. Pick Shelf + widgets to use them.", None);
-        }
-        ui.add_enabled_ui(!clean, |ui| {
-            let w = &mut st.desktop.widgets;
-            changed |= page::row(ui, "Show widgets", "", |ui| toggle(ui, &mut w.show, "Show widgets")).changed();
-            changed |= page::row(ui, "Show widgets on", "", |ui| {
-                let options = ShelfOn::ALL.map(|o| (o, o.label()));
-                // Its own id: the shelf's row above has the same choices.
-                ui.push_id("widgets-on", |ui| page::segmented(ui, &mut w.on, &options)).inner
-            });
-            ui.add_enabled_ui(w.show, |ui| {
-                changed |= page::row(ui, "Today", "Date, weather and next events", |ui| toggle(ui, &mut w.today, "Today")).changed();
-                changed |= page::row(ui, "Now playing", "Media from any app", |ui| toggle(ui, &mut w.now_playing, "Now playing")).changed();
-            });
-        });
-    });
-    let off = clean || !st.desktop.widgets.show || !st.desktop.widgets.today;
-    page::group(ui, "Calendar", |ui| {
-        ui.add_enabled_ui(!off, |ui| changed |= calendar_rows(ui, st, &mut view));
-    });
-    page::group(ui, "Weather", |ui| {
-        ui.add_enabled_ui(!off, |ui| changed |= weather_rows(ui, st, &mut view));
-    });
-    if changed {
-        st.save_desktop();
-    }
-    if view.testing.is_some() || view.finding.is_some() {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
-    }
-    st.widgets_view = view;
-}
-
-fn calendar_rows(ui: &mut Ui, st: &mut State, v: &mut WidgetsView) -> bool {
-    let mut changed = false;
-    let cal = &mut st.desktop.widgets.calendar;
-    changed |= page::row(ui, "Server", "", |ui| {
-        let r = field(ui, "server", &mut v.server, calendar::client::FASTMAIL, false);
-        if r.lost_focus() && v.server.trim() != cal.server {
-            cal.server = if v.server.trim().is_empty() { calendar::client::FASTMAIL.to_owned() } else { v.server.trim().to_owned() };
+        let weather_place = st.desktop.widgets.weather.place.clone();
+        let v = &mut st.widgets_view;
+        if !v.started {
+            v.started = true;
             v.server = cal.server.clone();
-            return true;
+            v.username = cal.username.clone();
+            v.has_password = credentials::read(calendar::CREDENTIAL).is_some();
+            v.city = weather_place;
         }
-        false
-    });
-    changed |= page::row(ui, "User name", "", |ui| {
-        let r = field(ui, "user", &mut v.username, "you@fastmail.com", false);
-        if r.lost_focus() && v.username.trim() != cal.username {
-            cal.username = v.username.trim().to_owned();
-            return true;
+        if v.fields.is_none() {
+            let p = st.palette;
+            let srv = v.server.clone();
+            let usr = v.username.clone();
+            let pwd = v.password.clone();
+            let cty = v.city.clone();
+            let pass_hint = if v.has_password {
+                "Saved (type a new one to replace it)"
+            } else {
+                "App password"
+            };
+            let f_srv = cx.new(|cx| TextField::new(srv, calendar::client::FASTMAIL, p, cx));
+            let f_usr = cx.new(|cx| TextField::new(usr, "you@fastmail.com", p, cx));
+            let f_pwd = cx.new(|cx| TextField::new(pwd, pass_hint, p, cx));
+            let f_cty = cx.new(|cx| TextField::new(cty, "London", p, cx));
+            v.fields = Some([f_srv, f_usr, f_pwd, f_cty]);
         }
-        false
-    });
-    let hint = if v.has_password { "Saved (type a new one to replace it)" } else { "App password" };
-    page::row(ui, "App password", "", |ui| {
-        field(ui, "password", &mut v.password, hint, true);
-    });
-    let mut test = false;
-    let mut forget = false;
-    page::row(ui, "Connection", "", |ui| {
-        // Right to left: Test connection is the row's first button.
-        if v.has_password && button(ui, "Forget password", v.testing.is_none()) {
-            forget = true;
-        }
-        let ready = v.testing.is_none() && !v.username.trim().is_empty() && (v.has_password || !v.password.is_empty());
-        test = button(ui, if v.testing.is_some() { "Testing…" } else { "Test connection" }, ready);
-    });
-    if forget {
-        credentials::delete(calendar::CREDENTIAL);
-        calendar::clear_cache();
-        v.has_password = false;
-        v.test_line = Some((false, "Password removed from Credential Manager".into()));
-        cal.saved = now();
-        changed = true;
     }
-    if test {
-        // The fields as typed count, saved first; the password goes to Credential Manager only.
-        cal.server = if v.server.trim().is_empty() { calendar::client::FASTMAIL.to_owned() } else { v.server.trim().to_owned() };
-        cal.username = v.username.trim().to_owned();
-        changed = true;
-        let mut ok = true;
-        if !v.password.is_empty() {
-            match credentials::write(calendar::CREDENTIAL, &cal.username, &v.password) {
-                Ok(()) => {
-                    v.has_password = true;
-                    cal.saved = now();
-                }
-                Err(e) => {
-                    v.test_line = Some((false, e));
-                    ok = false;
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn parse_hex(s: &str) -> Option<u32> {
+    u32::from_str_radix(s.trim().strip_prefix('#')?.get(..6)?, 16).ok()
+}
+
+pub fn show(
+    st: &mut State,
+    view: Entity<SettingsView>,
+    clean: bool,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let p = st.palette;
+    WidgetsView::ensure_started(st, cx);
+
+    // Poll testing & geocoding workers
+    {
+        let mut cal_dirty = false;
+        let v = &mut st.widgets_view;
+        if let Some(rx) = &v.testing {
+            if let Ok(res) = rx.try_recv() {
+                v.testing = None;
+                match res {
+                    Ok(list) => {
+                        v.test_line = Some((
+                            true,
+                            format!("Connected · {} calendar{}", list.len(), if list.len() == 1 { "" } else { "s" }),
+                        ));
+                        st.desktop.widgets.calendar.calendars = list;
+                        cal_dirty = true;
+                    }
+                    Err(e) => v.test_line = Some((false, e.line())),
                 }
             }
-            v.password.clear();
         }
-        if ok {
-            if let Some(account) = calendar::account(&cal.server, &cal.username) {
-                let (tx, rx) = channel();
-                std::thread::spawn(move || {
-                    let _ = tx.send(account.discover());
+        if let Some(rx) = &v.finding {
+            if let Ok(res) = rx.try_recv() {
+                v.finding = None;
+                match res {
+                    Ok(list) if list.is_empty() => {
+                        v.find_line = Some("No place of that name found".into())
+                    }
+                    Ok(list) => v.found = list,
+                    Err(e) => v.find_line = Some(format!("Can't reach the weather service: {e}")),
+                }
+            }
+        }
+        if cal_dirty {
+            st.save_desktop();
+        }
+    }
+
+    // Sync typed fields back into WidgetsView
+    if let Some([f_srv, f_usr, f_pwd, f_cty]) = &st.widgets_view.fields {
+        st.widgets_view.server = f_srv.read(cx).text().to_owned();
+        st.widgets_view.username = f_usr.read(cx).text().to_owned();
+        st.widgets_view.password = f_pwd.read(cx).text().to_owned();
+        st.widgets_view.city = f_cty.read(cx).text().to_owned();
+    }
+
+    let w = st.desktop.widgets.clone();
+    let on_opts = ShelfOn::ALL.map(|o| (o, o.label()));
+
+    let mut w_rows: Vec<AnyElement> = Vec::new();
+    if clean {
+        w_rows.push(page::muted_row(
+            "Clean shows no widgets. Pick Shelf + widgets to use them.",
+            &p,
+        ));
+    }
+    w_rows.push(
+        page::row(
+            "Show widgets",
+            "",
+            page::toggle("widgets-show", w.show, clean, &p, {
+                let v = view.clone();
+                move |on, _, cx| {
+                    v.update(cx, |this, cx| {
+                        this.st.desktop.widgets.show = on;
+                        this.st.save_desktop();
+                        cx.notify();
+                    });
+                }
+            }),
+            &p,
+        )
+        .into_any_element(),
+    );
+    w_rows.push(
+        page::row(
+            "Show widgets on",
+            "",
+            page::segmented("widgets-on", w.on, &on_opts, &p, {
+                let v = view.clone();
+                move |val, _, cx| {
+                    v.update(cx, |this, cx| {
+                        this.st.desktop.widgets.on = val;
+                        this.st.save_desktop();
+                        cx.notify();
+                    });
+                }
+            }),
+            &p,
+        )
+        .into_any_element(),
+    );
+    w_rows.push(
+        page::row(
+            "Today",
+            "Date, weather and next events",
+            page::toggle("widgets-today", w.today, clean || !w.show, &p, {
+                let v = view.clone();
+                move |on, _, cx| {
+                    v.update(cx, |this, cx| {
+                        this.st.desktop.widgets.today = on;
+                        this.st.save_desktop();
+                        cx.notify();
+                    });
+                }
+            }),
+            &p,
+        )
+        .into_any_element(),
+    );
+    w_rows.push(
+        page::row(
+            "Now playing",
+            "Media from any app",
+            page::toggle("widgets-np", w.now_playing, clean || !w.show, &p, {
+                let v = view.clone();
+                move |on, _, cx| {
+                    v.update(cx, |this, cx| {
+                        this.st.desktop.widgets.now_playing = on;
+                        this.st.save_desktop();
+                        cx.notify();
+                    });
+                }
+            }),
+            &p,
+        )
+        .into_any_element(),
+    );
+
+    // Calendar group
+    let [f_srv, f_usr, f_pwd, f_cty] = st.widgets_view.fields.clone().unwrap();
+    let v_state = &st.widgets_view;
+    let cal_off = clean || !w.show || !w.today;
+    let ready_test = !cal_off
+        && v_state.testing.is_none()
+        && !v_state.username.trim().is_empty()
+        && (v_state.has_password || !v_state.password.is_empty());
+
+    let mut cal_btns = div().flex().items_center().gap(px(8.));
+    if v_state.has_password {
+        let v_forget = view.clone();
+        cal_btns = cal_btns.child(page::action_button(
+            "cal-forget",
+            "Forget password",
+            false,
+            false,
+            !cal_off && v_state.testing.is_none(),
+            &p,
+            move |_, cx| {
+                v_forget.update(cx, |this, cx| {
+                    credentials::delete(calendar::CREDENTIAL);
+                    calendar::clear_cache();
+                    this.st.widgets_view.has_password = false;
+                    this.st.widgets_view.test_line =
+                        Some((false, "Password removed from Credential Manager".into()));
+                    this.st.desktop.widgets.calendar.saved = now_secs();
+                    this.st.save_desktop();
+                    cx.notify();
                 });
-                v.testing = Some(rx);
-                v.test_line = None;
-            }
-        }
+            },
+        ));
     }
-    if let Some(rx) = &v.testing {
-        if let Ok(result) = rx.try_recv() {
-            v.testing = None;
-            match result {
-                Ok(list) => {
-                    v.test_line = Some((true, format!("Connected · {} calendar{}", list.len(), if list.len() == 1 { "" } else { "s" })));
-                    cal.calendars = list;
-                    changed = true;
+    let v_test = view.clone();
+    cal_btns = cal_btns.child(page::action_button(
+        "cal-test",
+        if v_state.testing.is_some() {
+            "Testing…"
+        } else {
+            "Test connection"
+        },
+        false,
+        false,
+        ready_test,
+        &p,
+        move |_, cx| {
+            v_test.update(cx, |this, cx| {
+                let wv = &mut this.st.widgets_view;
+                let cal = &mut this.st.desktop.widgets.calendar;
+                cal.server = if wv.server.trim().is_empty() {
+                    calendar::client::FASTMAIL.to_owned()
+                } else {
+                    wv.server.trim().to_owned()
+                };
+                cal.username = wv.username.trim().to_owned();
+                let mut ok = true;
+                if !wv.password.is_empty() {
+                    match credentials::write(calendar::CREDENTIAL, &cal.username, &wv.password) {
+                        Ok(()) => {
+                            wv.has_password = true;
+                            cal.saved = now_secs();
+                        }
+                        Err(e) => {
+                            wv.test_line = Some((false, e));
+                            ok = false;
+                        }
+                    }
+                    wv.password.clear();
+                    if let Some([_, _, f_pwd, _]) = &wv.fields {
+                        f_pwd.update(cx, |f, cx| f.set_text("", cx));
+                    }
                 }
-                Err(e) => v.test_line = Some((false, e.line())),
-            }
+                if ok {
+                    if let Some(account) = calendar::account(&cal.server, &cal.username) {
+                        let (tx, rx) = channel();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(account.discover());
+                        });
+                        wv.testing = Some(rx);
+                        wv.test_line = None;
+                    }
+                }
+                this.st.save_desktop();
+                cx.notify();
+            });
+        },
+    ));
+
+    let mut cal_rows: Vec<AnyElement> = vec![
+        page::row("Server", "", div().w(px(260.)).child(f_srv), &p).into_any_element(),
+        page::row("User name", "", div().w(px(260.)).child(f_usr), &p).into_any_element(),
+        page::row("App password", "", div().w(px(260.)).child(f_pwd), &p).into_any_element(),
+        page::row("Connection", "", cal_btns, &p).into_any_element(),
+    ];
+
+    match &v_state.test_line {
+        Some((good, line)) => cal_rows.push(page::note_row(line, Some(*good), &p)),
+        None if v_state.testing.is_none() && w.calendar.calendars.is_empty() => {
+            cal_rows.push(page::muted_row(
+                "For Fastmail, make an app password in Fastmail › Settings › Privacy & Security › App passwords (access: Calendars, CalDAV), and use your Fastmail address as the user name.",
+                &p,
+            ));
         }
-    }
-    match &v.test_line {
-        Some((good, line)) => note(ui, line, Some(*good)),
-        None if v.testing.is_none() && cal.calendars.is_empty() => note(
-            ui,
-            "For Fastmail, make an app password in Fastmail › Settings › Privacy & Security › App passwords (access: Calendars, CalDAV), and use your Fastmail address as the user name.",
-            None,
-        ),
         None => {}
     }
-    if !cal.calendars.is_empty() {
-        page::row_with(ui, |ui| {
-            ui.label(theme::muted("Calendars to show").size(12.5));
-        });
-        let list = cal.calendars.clone();
-        for c in &list {
-            let mut on = cal.shows(&c.href);
-            if calendar_row(ui, &c.name, c.color.as_deref().and_then(hex), &mut on) {
-                cal.hidden.retain(|h| h != &c.href);
-                if !on {
-                    cal.hidden.push(c.href.clone());
-                }
-                changed = true;
+
+    if !w.calendar.calendars.is_empty() {
+        cal_rows.push(page::muted_row("Calendars to show", &p));
+        for (idx, c_ref) in w.calendar.calendars.iter().enumerate() {
+            let on = w.calendar.shows(&c_ref.href);
+            let dot_color = c_ref.color.as_deref().and_then(parse_hex);
+            let href = c_ref.href.clone();
+            let mut left = div().flex().items_center().gap(px(8.));
+            if let Some(col) = dot_color {
+                left = left.child(div().w(px(10.)).h(px(10.)).rounded(px(5.)).bg(rgb(col)));
             }
+            left = left.child(div().text_size(px(13.5)).text_color(p.text).child(c_ref.name.clone()));
+            let v_cal = view.clone();
+            cal_rows.push(
+                page::row_with(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(left)
+                        .child(page::toggle(("cal-tog", idx), on, cal_off, &p, move |next_on, _, cx| {
+                            v_cal.update(cx, |this, cx| {
+                                let cal = &mut this.st.desktop.widgets.calendar;
+                                cal.hidden.retain(|h| h != &href);
+                                if !next_on {
+                                    cal.hidden.push(href.clone());
+                                }
+                                this.st.save_desktop();
+                                cx.notify();
+                            });
+                        })),
+                )
+                .into_any_element(),
+            );
         }
     }
-    changed
-}
 
-/// `#3A87AD` as a colour.
-fn hex(s: &str) -> Option<egui::Color32> {
-    let n = u32::from_str_radix(s.trim().strip_prefix('#')?.get(..6)?, 16).ok()?;
-    Some(egui::Color32::from_rgb((n >> 16) as u8, (n >> 8) as u8, n as u8))
-}
+    // Weather group
+    let find_ready = !cal_off && v_state.finding.is_none() && !v_state.city.trim().is_empty();
+    let v_find = view.clone();
+    let city_right = div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(div().w(px(210.)).child(f_cty))
+        .child(page::action_button(
+            "weather-find",
+            if v_state.finding.is_some() {
+                "Finding…"
+            } else {
+                "Find"
+            },
+            false,
+            false,
+            find_ready,
+            &p,
+            move |_, cx| {
+                v_find.update(cx, |this, cx| {
+                    let name = this.st.widgets_view.city.trim().to_owned();
+                    let (tx, rx) = channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(weather::geocode(&name));
+                    });
+                    this.st.widgets_view.finding = Some(rx);
+                    this.st.widgets_view.find_line = None;
+                    this.st.widgets_view.found.clear();
+                    cx.notify();
+                });
+            },
+        ));
 
-fn weather_rows(ui: &mut Ui, st: &mut State, v: &mut WidgetsView) -> bool {
-    let mut changed = false;
-    let w = &mut st.desktop.widgets.weather;
-    let mut find = false;
-    page::row(ui, "City", "", |ui| {
-        // Right to left: the button at the row's end, the box before it.
-        let ready = v.finding.is_none() && !v.city.trim().is_empty();
-        find |= button(ui, if v.finding.is_some() { "Finding…" } else { "Find" }, ready);
-        ui.add_space(8.0);
-        let r = field(ui, "city", &mut v.city, "London", false);
-        find |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && ready;
-    });
-    if find {
-        let name = v.city.trim().to_owned();
-        let (tx, rx) = channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(weather::geocode(&name));
-        });
-        v.finding = Some(rx);
-        v.find_line = None;
-        v.found.clear();
-    }
-    if let Some(rx) = &v.finding {
-        if let Ok(result) = rx.try_recv() {
-            v.finding = None;
-            match result {
-                Ok(list) if list.is_empty() => v.find_line = Some("No place of that name found".into()),
-                Ok(list) => v.found = list,
-                Err(e) => v.find_line = Some(format!("Can't reach the weather service: {e}")),
-            }
-        }
-    }
-    let mut picked = None;
-    for (i, p) in v.found.iter().enumerate() {
-        let label = if p.area.is_empty() { p.name.clone() } else { format!("{} · {}", p.name, p.area) };
-        let clicked = page::item(ui, false, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
-            shellman_ui::widgets::draw_text(ui, rect, &label, FontId::proportional(13.5), colors().text, false);
-            theme::speak(&resp, egui::WidgetType::Button, || label.clone());
-            theme::focus_ring(ui, &resp, rect.expand2(vec2(6.0, 4.0)), shape::TILE);
-            resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-        });
-        if clicked {
-            picked = Some(i);
-        }
-    }
-    if let Some(i) = picked {
-        let p = v.found[i].clone();
-        w.place = p.name.clone();
-        w.lat = p.lat;
-        w.lon = p.lon;
-        v.city = p.name;
-        v.found.clear();
-        changed = true;
-    }
-    changed |= page::row(ui, "Units", "", |ui| {
-        let options = Units::ALL.map(|u| (u, u.label()));
-        ui.push_id("weather-units", |ui| page::segmented(ui, &mut w.units, &options)).inner
-    });
-    match (&v.find_line, w.is_set()) {
-        (Some(line), _) => note(ui, line, Some(false)),
-        (None, true) => note(ui, &format!("Showing the weather for {} ({:.2}, {:.2}), from Open-Meteo.", w.place, w.lat, w.lon), None),
-        (None, false) => note(ui, "Type a city and press Find. Only the place's coordinates are sent to Open-Meteo.", None),
-    }
-    changed
-}
+    let mut weather_rows: Vec<AnyElement> = vec![page::row("City", "", city_right, &p).into_any_element()];
 
+    for (i, place) in v_state.found.iter().enumerate() {
+        let label = if place.area.is_empty() {
+            place.name.clone()
+        } else {
+            format!("{} · {}", place.name, place.area)
+        };
+        let place_cloned = place.clone();
+        let v_pick = view.clone();
+        weather_rows.push(
+            page::item(
+                ("weather-hit", i),
+                false,
+                div().text_size(px(13.5)).text_color(p.text).child(label),
+                &p,
+            )
+            .on_click(move |_, _, cx| {
+                let p_picked = place_cloned.clone();
+                v_pick.update(cx, |this, cx| {
+                    let weather = &mut this.st.desktop.widgets.weather;
+                    weather.place = p_picked.name.clone();
+                    weather.lat = p_picked.lat;
+                    weather.lon = p_picked.lon;
+                    this.st.widgets_view.city = p_picked.name.clone();
+                    if let Some([_, _, _, f_cty]) = &this.st.widgets_view.fields {
+                        let nm = p_picked.name;
+                        f_cty.update(cx, |f, cx| f.set_text(nm, cx));
+                    }
+                    this.st.widgets_view.found.clear();
+                    this.st.save_desktop();
+                    cx.notify();
+                });
+            })
+            .into_any_element(),
+        );
+    }
+
+    let unit_opts = Units::ALL.map(|u| (u, u.label()));
+    let v_unit = view;
+    weather_rows.push(
+        page::row(
+            "Units",
+            "",
+            page::segmented("weather-units", w.weather.units, &unit_opts, &p, move |u, _, cx| {
+                v_unit.update(cx, |this, cx| {
+                    this.st.desktop.widgets.weather.units = u;
+                    this.st.save_desktop();
+                    cx.notify();
+                });
+            }),
+            &p,
+        )
+        .into_any_element(),
+    );
+
+    match (&v_state.find_line, w.weather.is_set()) {
+        (Some(line), _) => weather_rows.push(page::note_row(line, Some(false), &p)),
+        (None, true) => weather_rows.push(page::muted_row(
+            &format!(
+                "Showing the weather for {} ({:.2}, {:.2}), from Open-Meteo.",
+                w.weather.place, w.weather.lat, w.weather.lon
+            ),
+            &p,
+        )),
+        (None, false) => weather_rows.push(page::muted_row(
+            "Type a city and press Find. Only the place's coordinates are sent to Open-Meteo.",
+            &p,
+        )),
+    }
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(page::group("Widgets", w_rows, &p))
+        .child(page::group("Calendar", cal_rows, &p))
+        .child(page::group("Weather", weather_rows, &p))
+        .into_any_element()
+}

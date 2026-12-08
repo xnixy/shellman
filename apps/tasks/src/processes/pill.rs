@@ -1,61 +1,24 @@
-//! The command pill under the list: the selection's commands, and the inline questions ending
-//! asks ("End <name>?"), instead of dialogs.
+//! Bottom inline command card for Process actions (End task, End tree, Open location, Copy, Details,
+//! and inline confirmation / elevation / closing prompts).
 
 use crate::actions::{self, Act, Ask};
-use crate::app::State;
-use egui::{pos2, vec2, Align2, Color32, FontId, Rect};
+use crate::app::{State, TasksView};
+use gpui::{div, px, AnyElement, ClipboardItem, Context, IntoElement, ParentElement, SharedString, Styled};
 use shellman_core::procs::policy::Verdict;
-use shellman_ui::chips::{self, Chip};
-use shellman_ui::theme::{colors, glyph};
+use shellman_gpui::components::{card, danger_button, primary_button, secondary_button};
 
-const INFO: char = '\u{E946}';
-const TREE: char = '\u{E9F5}';
-
-/// Lays chips and text out from the left of the pill.
-struct Row<'a> {
-    ui: &'a mut egui::Ui,
-    x: f32,
-    y: f32,
-    right: f32,
-}
-
-impl Row<'_> {
-    /// A chip; true when clicked. A disabled one says why when hovered.
-    fn chip(&mut self, label: &str, icon: Option<char>, kind: Chip, enabled: bool, tip: Option<&str>) -> bool {
-        let w = chips::chip_width(self.ui, label, icon.is_some(), kind);
-        if self.x + w > self.right {
-            return false;
-        }
-        let rect = Rect::from_min_size(pos2(self.x, self.y - chips::CHIP_H / 2.0), vec2(w, chips::CHIP_H));
-        self.x += w + 8.0;
-        self.ui
-            .scope(|ui| {
-                if !enabled {
-                    ui.disable();
-                }
-                let resp = chips::chip(ui, rect, egui::Id::new(("pill", label)), label, icon, kind);
-                let resp = match tip {
-                    Some(t) if enabled => resp.on_hover_text(t),
-                    Some(t) => resp.on_disabled_hover_text(t),
-                    None => resp,
-                };
-                enabled && resp.clicked()
-            })
-            .inner
-    }
-
-    fn text(&mut self, s: &str, color: Color32) {
-        let room = (self.right - self.x).max(0.0);
-        let painter = self.ui.painter().with_clip_rect(Rect::from_min_max(pos2(self.x, self.y - 14.0), pos2(self.x + room, self.y + 14.0)));
-        let r = painter.text(pos2(self.x, self.y), Align2::LEFT_CENTER, s, FontId::proportional(13.0), color);
-        self.x = r.right() + 12.0;
-    }
-}
-
-pub fn show(ui: &mut egui::Ui, rect: Rect, st: &mut State) {
-    let c = colors();
+pub fn render(st: &mut State, cx: &mut Context<TasksView>) -> AnyElement {
+    let p = st.palette;
     let ask = st.actions.ask.clone();
-    let mut row = Row { ui, x: rect.left() + 12.0, y: rect.center().y, right: rect.right() - 14.0 };
+    let mut row = card(&p)
+        .h(px(52.))
+        .px(px(14.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.));
+
     match ask {
         Ask::Confirm { act, keys, name, warning } => {
             let q = match act {
@@ -64,93 +27,113 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, st: &mut State) {
                 Act::Tree if keys.len() > 1 => format!("End {name} and the {} processes it started?", keys.len() - 1),
                 Act::Tree => format!("End {name}? It started no other processes."),
             };
-            row.x += 6.0;
-            row.text(&q, c.text);
             let yes = if warning.is_some() { "End anyway" } else { "End" };
-            if row.chip(yes, None, Chip::Danger, true, None) {
-                st.actions.confirm(&st.list, &st.control);
-            }
-            if row.chip("Cancel", None, Chip::Soft, true, None) {
-                st.actions.cancel();
-            }
+            let mut left = div().flex().items_center().gap(px(10.))
+                .child(div().text_size(px(13.)).text_color(p.text).child(q));
             if let Some(w) = warning {
-                row.text(w, c.warn);
+                left = left.child(div().text_size(px(12.)).text_color(p.warn).child(w));
             }
+            let right = div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(secondary_button("ask-cancel", "Cancel", false, &p, cx.listener(|this, _, _, cx| {
+                    this.st.actions.cancel();
+                    cx.notify();
+                })))
+                .child(danger_button("ask-confirm", yes, false, &p, cx.listener(|this, _, _, cx| {
+                    this.st.actions.confirm(&this.st.list, &this.st.control);
+                    cx.notify();
+                })));
+            row = row.child(left).child(right);
         }
         Ask::Closing { name, .. } => {
-            row.x += 6.0;
-            row.text(&format!("Asked {name} to close."), c.text);
-            if row.chip("End now", None, Chip::Danger, true, Some("End it at once, without waiting; unsaved work is lost")) {
-                st.actions.end_now(&st.control);
-            }
-            if row.chip("Done", None, Chip::Plain, true, None) {
-                st.actions.cancel();
-            }
+            row = row
+                .child(div().text_size(px(13.)).text_color(p.text).child(format!("Asked {name} to close.")))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(secondary_button("ask-done", "Done", false, &p, cx.listener(|this, _, _, cx| {
+                            this.st.actions.cancel();
+                            cx.notify();
+                        })))
+                        .child(danger_button("ask-end-now", "End now", false, &p, cx.listener(|this, _, _, cx| {
+                            this.st.actions.end_now(&this.st.control);
+                            cx.notify();
+                        }))),
+                );
         }
         Ask::Waiting { name } => {
-            row.x += 6.0;
-            row.text(&format!("Waiting for Windows' permission to end {name}..."), c.text);
+            row = row.child(div().text_size(px(13.)).text_color(p.muted).child(format!("Waiting for Windows' permission to end {name}...")));
         }
         Ask::Note(note) => {
-            row.x += 6.0;
-            row.text(&note, c.warn);
-            if row.chip("OK", None, Chip::Soft, true, None) {
-                st.actions.cancel();
-            }
+            row = row
+                .child(div().text_size(px(13.)).text_color(p.warn).child(SharedString::from(note)))
+                .child(primary_button("ask-ok", "OK", false, &p, cx.listener(|this, _, _, cx| {
+                    this.st.actions.cancel();
+                    cx.notify();
+                })));
         }
-        Ask::Nothing => commands(&mut row, st),
-    }
-}
+        Ask::Nothing => {
+            let Some(t) = st.list.target() else {
+                let apps = st.list.groups.iter().filter(|g| g.app).count();
+                let left = format!("{} processes, {apps} apps. Select one to end it or see its details.", st.list.procs.len());
+                let took = format!("Read in {:.1} ms", st.took.as_secs_f64() * 1000.0);
+                return row
+                    .child(div().text_size(px(12.5)).text_color(p.muted).child(left))
+                    .child(div().text_size(px(12.)).text_color(p.muted).child(took))
+                    .into_any_element();
+            };
 
-/// The commands for the selection, or a line about the list when nothing is selected.
-fn commands(row: &mut Row, st: &mut State) {
-    let c = colors();
-    let Some(t) = st.list.target() else {
-        let apps = st.list.groups.iter().filter(|g| g.app).count();
-        row.x += 6.0;
-        row.text(&format!("{} processes, {apps} apps. Select one to end it or see its details.", st.list.procs.len()), c.muted);
-        // What reading them all took, for keeping an eye on this window's own cost.
-        let took = format!("Read in {:.1} ms", st.took.as_secs_f64() * 1000.0);
-        let p = row.ui.painter();
-        p.text(pos2(row.right, row.y), Align2::RIGHT_CENTER, took, FontId::proportional(12.0), c.muted);
-        return;
-    };
-    let end = actions::verdict(&st.list, &actions::affected(&st.list, t, Act::End), st.own_pid);
-    let tree = actions::verdict(&st.list, &actions::affected(&st.list, t, Act::Tree), st.own_pid);
-    let tip = |v: &Verdict, fallback: &'static str| v.reason().unwrap_or(fallback).to_owned();
-    let has_windows = st.list.target_procs(t).iter().any(|&i| !st.list.procs[i].windows.is_empty());
-    let end_tip = tip(&end, if has_windows { "Ask its windows to close (Delete)" } else { "End it at once (Delete)" });
-    if row.chip("End task", Some(glyph::CLOSE), Chip::Danger, end.can_end(), Some(&end_tip)) {
-        st.actions.start(&st.list, Act::End, &st.control, st.own_pid);
-    }
-    let tree_tip = tip(&tree, "End it and every process it started");
-    if row.chip("End tree", Some(TREE), Chip::Soft, tree.can_end(), Some(&tree_tip)) {
-        st.actions.start(&st.list, Act::Tree, &st.control, st.own_pid);
-    }
-    let p = &st.list.procs[t.proc];
-    let exe = p.exe.clone();
-    let folder = exe.as_ref().and_then(|e| e.parent().map(|d| d.to_path_buf()));
-    if row.chip("Open location", Some(glyph::FOLDER), Chip::Soft, folder.is_some(), Some(if folder.is_some() { "Show it in Files" } else { "Its path cannot be read" })) {
-        if let Some(exe) = exe.as_ref().filter(|_| folder.is_some()) {
-            if !shellman_core::sibling::start_with("files", &["--select", &exe.to_string_lossy()]) {
-                st.actions.ask = Ask::Note("Files (shellman-files.exe) was not found next to Task Manager.".into());
+            let end = actions::verdict(&st.list, &actions::affected(&st.list, t, Act::End), st.own_pid);
+            let tree = actions::verdict(&st.list, &actions::affected(&st.list, t, Act::Tree), st.own_pid);
+            let proc_ref = &st.list.procs[t.proc];
+            let exe = proc_ref.exe.clone();
+            let exe_copy = exe.clone();
+            let pid = proc_ref.key.pid;
+            let has_folder = exe.as_ref().and_then(|e| e.parent()).is_some();
+            let details_label = if st.list.details { "Hide details" } else { "Details" };
+
+            let mut btns = div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(danger_button("cmd-end", "End task", !end.can_end(), &p, cx.listener(|this, _, _, cx| {
+                    this.st.actions.start(&this.st.list, Act::End, &this.st.control, this.st.own_pid);
+                    cx.notify();
+                })))
+                .child(secondary_button("cmd-tree", "End tree", !tree.can_end(), &p, cx.listener(|this, _, _, cx| {
+                    this.st.actions.start(&this.st.list, Act::Tree, &this.st.control, this.st.own_pid);
+                    cx.notify();
+                })))
+                .child(secondary_button("cmd-loc", "Open location", !has_folder, &p, cx.listener(move |this, _, _, cx| {
+                    if let Some(e) = &exe {
+                        if !shellman_core::sibling::start_with("files", &["--select", &e.to_string_lossy()]) {
+                            this.st.actions.ask = Ask::Note("Files (shellman-files.exe) was not found next to Task Manager.".into());
+                            cx.notify();
+                        }
+                    }
+                })))
+                .child(secondary_button("cmd-copy-path", "Copy path", exe_copy.is_none(), &p, move |_, _, cx| {
+                    if let Some(e) = &exe_copy {
+                        cx.write_to_clipboard(ClipboardItem::new_string(e.display().to_string()));
+                    }
+                }))
+                .child(secondary_button("cmd-copy-pid", "Copy PID", false, &p, move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(pid.to_string()));
+                }))
+                .child(secondary_button("cmd-details", details_label, false, &p, cx.listener(|this, _, _, cx| {
+                    this.st.list.toggle_details();
+                    cx.notify();
+                })));
+
+            if let Verdict::Protected(r) | Verdict::Critical(r) | Verdict::Denied(r) = end {
+                btns = btns.child(div().pl(px(6.)).text_size(px(12.)).text_color(p.muted).truncate().child(r));
             }
+            row = row.child(btns);
         }
     }
-    if row.chip("Copy path", Some(glyph::COPY), Chip::Soft, exe.is_some(), Some("Copy the program's full path")) {
-        if let Some(e) = &exe {
-            row.ui.ctx().copy_text(e.display().to_string());
-        }
-    }
-    let pid = p.key.pid;
-    if row.chip("Copy PID", None, Chip::Soft, true, Some("Copy the process ID")) {
-        row.ui.ctx().copy_text(pid.to_string());
-    }
-    let details = if st.list.details { "Hide details" } else { "Details" };
-    if row.chip(details, Some(INFO), Chip::Plain, true, Some("Command line, user, start time, threads, handles... (Enter)")) {
-        st.list.toggle_details();
-    }
-    if let Some(reason) = end.reason() {
-        row.text(reason, c.muted);
-    }
+    row.into_any_element()
 }

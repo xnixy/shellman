@@ -36,6 +36,7 @@ pub struct ColorGlyph {
 }
 
 /// Pixels for the colour page: x, y, w, h and four bytes a pixel (premultiplied BGRA).
+#[allow(dead_code)]
 pub struct Upload {
     pub x: i32,
     pub y: i32,

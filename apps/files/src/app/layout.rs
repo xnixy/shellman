@@ -1,130 +1,217 @@
-//! The window's layout: one sheet of glass (`shellman_ui::sheet::Sheet`), its parts placed by
-//! `plan`: the rail in the sidebar, the header bar, the row of tabs, the folder straight on the
-//! pane with the details box at its right, and the bar along the bottom. The sheet is handed to
-//! the glass panel every frame (free while nothing moves).
+//! The window's layout: sidebar rail on the left (`p.mantle`), header bar, tab strip (or picker
+//! title), folder body (`pc_page`, `file_list`, or `file_grid`), optional details box on the
+//! right, and the command band (or picker band) at the bottom.
 
 use super::actions::Action;
-use super::plan::{Plan, SIDEBAR_MIN};
+use super::dnd::{self, Dest};
+use super::geom::{pos2, vec2, Rect};
+use super::interact;
+use super::plan::{Plan, INSET};
+use super::select;
 use super::tab::Loc;
 use crate::settings::ViewMode;
-use egui::{Align, Id, Layout, Rect, Sense, Shape, Stroke, Ui, UiBuilder, Vec2};
-use shellman_ui::glass::{islands, Island, Style};
-use shellman_ui::sheet::{self, Sheet};
-use shellman_ui::theme::{colors, shape};
-use shellman_ui::widgets::window_drag;
+use gpui::{
+    canvas, div, px, AnyElement, Context, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Styled, Window,
+};
+use shellman_gpui::Palette;
+use shellman_ui::theme::shape;
 
 impl super::FileMan {
-    pub(super) fn layout(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        let screen = ctx.screen_rect();
-        let rows = self.rail_rows(ctx);
-        let mode = self.rail_mode(screen.width());
-        // Read every frame, so the glass follows the theme, accent and glass amount live.
-        let style = Style::from_theme(sheet::RADIUS);
-        let composed = self.panel.as_ref().is_some_and(|p| p.composed());
-        if let Some(panel) = &self.panel {
-            panel.set_style(style);
-        }
-        let mut list: Vec<Island> = Vec::with_capacity(4);
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new())
-            .show(ctx, |ui| {
-                // Under everything: the sheet itself when nothing composes it.
-                let under = ui.painter().add(Shape::Noop);
-                let rail_w = shellman_ui::rail::width(ui, &rows.entries, mode);
-                let side_w = if mode.icons_only() { rail_w } else { rail_w.max(SIDEBAR_MIN) };
-                let sheet = Sheet::new(ctx, screen, side_w);
-                list.push(sheet.island());
-                sheet.paint(ui);
-                let plan = Plan::new(screen, self.details_on(), self.details_alone, side_w);
-                self.narrow = plan.one_pane;
-                if !plan.one_pane {
-                    // Wide again: next time it narrows, the folder shows first.
-                    self.details_alone = false;
-                }
-                self.take_focus = std::mem::take(&mut self.row_focus);
-
-                let column = sheet.sidebar_head(ui, if mode.icons_only() { "" } else { "Files" });
-                let solid = (!composed).then_some(&style);
-                self.rail(ui, &mut list, column, screen, &rows, mode, solid, actions);
-                self.toolbar(ui, &plan, sheet.radius, actions);
-
-                // The tabs row's empty space moves the window, as the header's does. Made before
-                // what is on it, so that wins.
-                let drag = ui.interact(plan.tabs, Id::new("tabs-drag"), Sense::click_and_drag());
-                window_drag(ui, &drag);
-                let strip = if self.pick.is_some() {
-                    self.pick_title(ui, plan.tabs_row, actions)
-                } else {
-                    self.tab_strip(ui, plan.tabs_row, actions)
-                };
-
-                // The folder, straight on the pane. Its ground is the whole of `content`, so a
-                // click or a drop beside the items still lands in the folder.
-                self.folder_rect = plan.content;
-                // With the details in the folder's place (a narrow window), no folder this frame.
-                if !plan.alone {
-                    let mut child = ui.new_child(
-                        UiBuilder::new()
-                            .id_salt("folder")
-                            .max_rect(plan.folder)
-                            .layout(Layout::top_down(Align::Min)),
-                    );
-                    child.set_clip_rect(plan.content);
-                    self.folder_body(&mut child, actions);
-                }
-
-                if let Some(d) = plan.details {
-                    details_box(ui, d);
-                    self.details_pane(ui, d, plan.alone, actions);
-                }
-
-                // The free end of the tabs row, right of the tabs, for messages.
-                let top_free = Rect::from_min_max(egui::pos2(strip.right(), plan.tabs.top()), plan.tabs_row.max);
-                if self.pick.is_some() {
-                    self.pick_band(ui, plan.band);
-                    // Messages go up beside the title, the bottom being the picker's.
-                    self.toast_text(ui, Rect::from_min_size(plan.band.right_top(), Vec2::ZERO), top_free);
-                } else {
-                    let free = self.band(ui, plan.band, actions);
-                    self.toast_text(ui, free, top_free);
-                }
-                // The rail's hover labels are glass too.
-                list.extend(shellman_ui::hover::islands(ui.ctx()));
-                // An open dialog floats on glass of its own.
-                list.extend(super::dialogs::island(ui.ctx()));
-                if !composed {
-                    ui.painter()
-                        .set(under, Shape::Vec(islands::under(screen, &list, &style)));
-                }
-            });
-        if let Some(panel) = &self.panel {
-            panel.set_islands(&list, ctx.pixels_per_point());
-        }
-    }
-
     /// Whether the folder shows as rows rather than cards.
     fn listed(&self) -> bool {
         let loc = &self.tabs[self.active].loc;
         *loc == Loc::Bin || (*loc != Loc::Pc && self.settings.view == ViewMode::List)
     }
-
-    /// This PC, or the folder in the chosen view. The bin is always a list: its columns (original
-    /// location, date deleted) have no place on a card.
-    fn folder_body(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        if self.tabs[self.active].loc == Loc::Pc {
-            self.pc_page(ui, actions);
-        } else if self.listed() {
-            self.file_list(ui, actions);
-        } else {
-            self.file_grid(ui, actions);
-        }
-    }
 }
 
-/// The details' box on the sheet: Glasshouse's card inside a hairline; in high contrast the
-/// window colour inside a text-coloured outline.
-fn details_box(ui: &Ui, rect: Rect) {
-    let c = colors();
-    let (fill, edge) = if c.high_contrast { (c.bg, c.text) } else { (c.card, c.hairline) };
-    ui.painter().rect(rect, shape::corner(shape::ISLAND), fill, Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
+impl super::FilesView {
+    pub(super) fn render_layout(
+        &mut self,
+        p: &Palette,
+        now: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let vw = self.viewport_w();
+        let vh = self.viewport_h();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(vw, vh));
+        self.app.viewport_rect = screen;
+
+        let rows = self.app.rail_rows(now, self.app.scale);
+        let folded = self.app.rail_folded(vw);
+        let side_w = self.app.sidebar_width(vw);
+        let plan = Plan::new(screen, self.app.details_on(), self.app.details_alone, side_w);
+        self.app.narrow = plan.one_pane;
+        if !plan.one_pane {
+            self.app.details_alone = false;
+        }
+        self.app.folder_rect = plan.content;
+        self.app.tabs[self.app.active].view_rect = plan.content;
+
+        let rail_el = self.render_rail(&rows, folded, side_w, p, window, cx);
+        let header_el = self.render_toolbar(&plan, p, window, cx);
+        let toast = self.active_toast(now);
+        let tabs_el = if self.app.pick.is_some() {
+            self.render_pick_title(p, toast.clone(), cx)
+        } else {
+            self.render_tab_strip(plan.tabs_row.width(), p, window, cx)
+        };
+
+        let mut body = div()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .px(px(INSET))
+            .pt(px(4.0))
+            .flex()
+            .gap(px(INSET));
+
+        if !plan.alone {
+            let folder_w = plan.folder.width().max(120.0);
+            let folder_el = if self.app.tabs[self.app.active].loc == Loc::Pc {
+                self.pc_page(folder_w, p, window, cx)
+            } else if self.app.listed() {
+                self.render_list(folder_w, p, window, cx)
+            } else {
+                self.render_grid(folder_w, p, window, cx)
+            };
+            body = body.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(folder_el),
+            );
+        }
+
+        if let Some(d_rect) = plan.details {
+            body = body.child(self.render_details_pane(d_rect.width(), plan.alone, p, cx));
+        }
+
+        let band_el = if self.app.pick.is_some() {
+            self.render_pick_band(plan.band, p, window, cx)
+        } else {
+            self.render_band(plan.band, p, toast, cx)
+        };
+
+        let right_pane = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(p.bg)
+            .flex()
+            .flex_col()
+            .child(header_el)
+            .child(tabs_el)
+            .child(body)
+            .child(band_el);
+
+        div()
+            .size_full()
+            .flex()
+            .child(rail_el)
+            .child(right_pane)
+            .into_any_element()
+    }
+
+    /// Wraps the scrollable folder view with backdrop click/right-click, OLE drop zone, and
+    /// rubber-band box painting.
+    pub(super) fn wrap_folder_backdrop(
+        &mut self,
+        inner: AnyElement,
+        layout: Option<select::Layout>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.active_layout = layout;
+        let loc = self.app.tabs[self.app.active].loc.clone();
+        let empty_bin = self.app.tabs[self.app.active].view.is_empty();
+        let band_rect = self.active_band_rect;
+
+        let p = shellman_gpui::Palette::current();
+        let mut wrap = div()
+            .id("folder-backdrop")
+            .relative()
+            .flex_1()
+            .size_full()
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        let r = Rect::from_min_size(
+                            pos2(f32::from(bounds.origin.x), f32::from(bounds.origin.y)),
+                            vec2(f32::from(bounds.size.width), f32::from(bounds.size.height)),
+                        );
+                        match &loc {
+                            Loc::Dir(dir) => dnd::zone(r, Dest::Dir(dir.clone()), shape::TILE),
+                            Loc::Bin => dnd::zone(r, Dest::Bin, shape::TILE),
+                            _ => {}
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(inner)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    window.focus(&this.focus_handle);
+                    if this.app.rename.is_some() {
+                        this.app.commit_rename();
+                    }
+                    let pt = pos2(f32::from(ev.position.x), f32::from(ev.position.y));
+                    if !interact::click_mods(ev.modifiers).ctrl {
+                        this.app.tabs[this.app.active].selected.clear();
+                        this.app.tabs[this.app.active].cursor = None;
+                    }
+                    interact::begin_band(&mut this.app.tabs[this.app.active], pt, ev.modifiers);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let pt = pos2(f32::from(ev.position.x), f32::from(ev.position.y));
+                    if this.app.tabs[this.app.active].loc == Loc::Bin {
+                        super::menu::request(
+                            super::popup::Anchor::in_window(pt),
+                            "bin-background",
+                            super::bin::backdrop_entries(empty_bin),
+                        );
+                    } else {
+                        this.queue_action(Action::MenuPress(None));
+                        this.queue_action(Action::MenuOpen(None, pt, ev.modifiers.shift));
+                    }
+                }),
+            );
+
+        if let Some(r) = band_rect {
+            let mut fill = p.accent_bg;
+            fill.a = 40.0 / 255.0;
+            let mut edge = p.accent;
+            edge.a = 220.0 / 255.0;
+            let view = self.app.tabs[self.app.active].view_rect;
+            let rel_x = (r.left() - view.left()).max(0.0);
+            let rel_y = (r.top() - view.top()).max(0.0);
+            wrap = wrap.child(
+                div()
+                    .absolute()
+                    .left(px(rel_x))
+                    .top(px(rel_y))
+                    .w(px(r.width().max(1.0)))
+                    .h(px(r.height().max(1.0)))
+                    .rounded(px(4.0))
+                    .bg(fill)
+                    .border_1()
+                    .border_color(edge),
+            );
+        }
+
+        wrap.into_any_element()
+    }
 }

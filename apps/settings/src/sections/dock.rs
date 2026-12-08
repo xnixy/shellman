@@ -1,120 +1,161 @@
-//! Dock: the icon size, which monitors have one, and the pinned apps with their order.
+//! Dock: icon size and pinned apps, reorderable and unpinnable.
 
+use crate::app::SettingsView;
 use crate::page;
 use crate::state::State;
-use egui::{Align, FontId, Layout, Sense, UiBuilder, Vec2};
-use shellman_core::settings::bar::Docks;
+use gpui::{div, img, px, AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled, Window};
 use shellman_core::settings::dock::IconSize;
-use shellman_ui::theme::{self, colors, glyph, icon_font};
-use shellman_ui::widgets::{draw_text, round_button};
+use shellman_ui::theme::glyph;
 
-/// The height of a pin item's content; the list adds its own padding around it.
-const ROW_H: f32 = 36.0;
-const ICON: f32 = 28.0;
-/// Segoe Fluent's down arrow, which the shared glyph list has no name for.
-const DOWN: char = '\u{E74B}';
+pub fn show(
+    st: &mut State,
+    view: Entity<SettingsView>,
+    _window: &mut Window,
+    _cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let p = st.palette;
+    let accent = st.accent_rgb();
+    let size_opts = IconSize::ALL.map(|s| (s, s.label()));
+    let mut rows: Vec<AnyElement> = Vec::new();
 
-/// What an item's buttons asked for.
-enum Edit {
-    Up(usize),
-    Down(usize),
-    Unpin(usize),
-}
+    rows.push(
+        page::row(
+            "Icon size",
+            "The dock grows around its icons.",
+            page::segmented("dock-icon-size", st.dock.icon_size, &size_opts, &p, {
+                let v = view.clone();
+                move |val, _, cx| {
+                    v.update(cx, |this, cx| {
+                        this.st.dock.icon_size = val;
+                        this.st.save_dock();
+                        cx.notify();
+                    });
+                }
+            }),
+            &p,
+        )
+        .into_any_element(),
+    );
 
-pub fn show(ui: &mut egui::Ui, st: &mut State) {
-    page::heading(ui, "Dock", "The icons at the bottom of the screen.");
+    let pin_count = st.dock.pins.len();
+    if pin_count == 0 {
+        rows.push(page::muted_row("No pinned apps yet. Right-click an icon on the dock to pin it.", &p));
+    } else {
+        for i in 0..pin_count {
+            let name = st.dock_names.get(i).cloned().unwrap_or_else(|| format!("App {}", i + 1));
+            let icon_img = st
+                .pin_icon(i)
+                .and_then(|path| st.thumbs.get_exe(&path, false, accent));
 
-    page::group(ui, "Icons", |ui| {
-        let options = IconSize::ALL.map(|s| (s, s.label()));
-        if page::row(ui, "Icon size", "", |ui| page::segmented(ui, &mut st.dock.icon_size, &options)) {
-            st.save_dock();
-        }
-        // Kept with the bar's settings, since it decides which bar windows each monitor gets.
-        let options = Docks::ALL.map(|d| (d, d.label()));
-        if page::row(ui, "Show the dock on", "", |ui| page::segmented(ui, &mut st.bar.docks, &options)) {
-            st.save_bar();
-        }
-    });
-
-    page::group(ui, "Pinned apps", |ui| pinned(ui, st));
-}
-
-fn pinned(ui: &mut egui::Ui, st: &mut State) {
-    if st.dock.pins.is_empty() {
-        page::row_with(ui, |ui| {
-            ui.add(egui::Label::new(theme::muted("Nothing is pinned. Right-click an app in the dock and choose Pin to dock.").size(12.5)).wrap());
-        });
-        return;
-    }
-    let mut edit = None;
-    for i in 0..st.dock.pins.len() {
-        if let Some(e) = pin_row(ui, st, i) {
-            edit = Some(e);
-        }
-    }
-    if let Some(edit) = edit {
-        apply(st, edit);
-    }
-}
-
-/// Carry out one button press, and save.
-fn apply(st: &mut State, edit: Edit) {
-    let moved = match edit {
-        Edit::Up(i) => st.dock.shift(i, false),
-        Edit::Down(i) => st.dock.shift(i, true),
-        Edit::Unpin(i) => {
-            if i < st.dock.pins.len() {
-                st.dock.pins.remove(i);
-                true
+            let icon_el = if let Some(image) = icon_img {
+                img(image).w(px(24.)).h(px(24.)).into_any_element()
             } else {
-                false
-            }
+                page::icon_glyph(glyph::APP, 16.0, p.muted).w(px(24.)).h(px(24.)).into_any_element()
+            };
+
+            let btn = |id: (&'static str, usize), glyph_ch: char, enabled: bool, on_click: Box<dyn Fn(&mut SettingsView, &mut Context<SettingsView>)>| {
+                let v = view.clone();
+                let mut el = div()
+                    .id(id)
+                    .w(px(28.))
+                    .h(px(28.))
+                    .rounded(px(14.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(page::icon_glyph(glyph_ch, 12.0, if enabled { p.text } else { p.muted }));
+                if enabled {
+                    el = el
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.surface1))
+                        .on_click(move |_, _, cx| v.update(cx, |this, cx| on_click(this, cx)));
+                } else {
+                    el = el.opacity(0.4);
+                }
+                el
+            };
+
+            let up_btn = btn(
+                ("pin-up", i),
+                glyph::UP,
+                i > 0,
+                Box::new(move |this, cx| {
+                    if i > 0 && i < this.st.dock.pins.len() {
+                        this.st.dock.pins.swap(i - 1, i);
+                        this.st.dock_names.swap(i - 1, i);
+                        this.st.save_dock();
+                        cx.notify();
+                    }
+                }),
+            );
+            let down_btn = btn(
+                ("pin-down", i),
+                '\u{E74B}',
+                i + 1 < pin_count,
+                Box::new(move |this, cx| {
+                    if i + 1 < this.st.dock.pins.len() {
+                        this.st.dock.pins.swap(i, i + 1);
+                        this.st.dock_names.swap(i, i + 1);
+                        this.st.save_dock();
+                        cx.notify();
+                    }
+                }),
+            );
+            let remove_btn = btn(
+                ("pin-unpin", i),
+                glyph::CLOSE,
+                true,
+                Box::new(move |this, cx| {
+                    if i < this.st.dock.pins.len() {
+                        this.st.dock.pins.remove(i);
+                        if i < this.st.dock_names.len() {
+                            this.st.dock_names.remove(i);
+                        }
+                        this.st.save_dock();
+                        cx.notify();
+                    }
+                }),
+            );
+
+            let line = div()
+                .w_full()
+                .py(px(6.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(icon_el)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_x_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(13.5))
+                                .text_color(p.text)
+                                .child(name),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(up_btn)
+                        .child(down_btn)
+                        .child(remove_btn),
+                );
+            rows.push(page::item(("dock-pin-row", i), false, line, &p).into_any_element());
         }
-    };
-    if moved {
-        st.rebuild_names();
-        st.save_dock();
     }
-}
 
-/// One pin, an item of the list: its icon, its name, and move up, move down and unpin.
-fn pin_row(ui: &mut egui::Ui, st: &mut State, i: usize) -> Option<Edit> {
-    page::item(ui, false, |ui| {
-        let c = colors();
-        let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::hover());
-        let icon = egui::Rect::from_center_size(egui::pos2(row.left() + ICON / 2.0, row.center().y), Vec2::splat(ICON));
-        let image = st
-            .pin_icon(i)
-            .and_then(|p| shellman_ui::app_icon::get(ui.ctx(), &p, true, &mut st.thumbs));
-        match image {
-            Some((id, size)) => {
-                let scale = (ICON / size.x).min(ICON / size.y);
-                egui::Image::from_texture((id, size)).paint_at(ui, egui::Rect::from_center_size(icon.center(), size * scale));
-            }
-            None => {
-                ui.painter().text(icon.center(), egui::Align2::CENTER_CENTER, glyph::APP, icon_font(18.0), c.muted);
-            }
-        }
-
-        // The buttons take the right end; the name gets what is left.
-        let buttons = egui::Rect::from_min_max(egui::pos2(row.right() - 3.0 * 36.0, row.top()), row.max);
-        let name = egui::Rect::from_min_max(egui::pos2(icon.right() + 12.0, row.top()), egui::pos2(buttons.left() - 8.0, row.bottom()));
-        let label = st.dock_names.get(i).map_or("", String::as_str);
-        draw_text(ui, name, label, FontId::proportional(13.5), c.text, false);
-
-        let mut edit = None;
-        let last = st.dock.pins.len() - 1;
-        let mut child = ui.new_child(UiBuilder::new().max_rect(buttons).layout(Layout::right_to_left(Align::Center)));
-        child.spacing_mut().item_spacing.x = 4.0;
-        if round_button(&mut child, glyph::CLOSE, true, "Unpin").clicked() {
-            edit = Some(Edit::Unpin(i));
-        }
-        if round_button(&mut child, DOWN, i < last, "Move later").clicked() {
-            edit = Some(Edit::Down(i));
-        }
-        if round_button(&mut child, glyph::UP, i > 0, "Move earlier").clicked() {
-            edit = Some(Edit::Up(i));
-        }
-        edit
-    })
+    page::group("Pinned apps", rows, &p).into_any_element()
 }

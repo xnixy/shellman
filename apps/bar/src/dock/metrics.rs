@@ -48,7 +48,7 @@ impl Metrics {
             icon,
             pad: PAD,
             height: icon + 2.0 * PAD,
-            radius: (icon * 0.22 + PAD + 2.0).round(),
+            radius: (icon * 0.22 + PAD + 4.0).round(),
         }
     }
 }
@@ -153,14 +153,14 @@ mod tests {
         Item::new(section, "", None)
     }
 
-    const M: Metrics = Metrics { icon: 48.0, pad: 11.0, height: 70.0, radius: 24.0 };
+    const M: Metrics = Metrics { icon: 48.0, pad: 11.0, height: 70.0, radius: 26.0 };
 
     #[test]
     fn sizes_follow_the_icon() {
         assert_eq!(Metrics::new(IconSize::Medium), M);
         let [s, l] = [IconSize::Small, IconSize::Large].map(Metrics::new);
         assert_eq!((s.height, l.height), (62.0, 78.0));
-        assert_eq!((s.radius, l.radius), (22.0, 25.0));
+        assert_eq!((s.radius, l.radius), (24.0, 27.0));
     }
 
     #[test]

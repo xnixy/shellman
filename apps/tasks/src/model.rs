@@ -58,13 +58,17 @@ pub struct List {
     /// Scroll the selection (and its details) into view on the next frame.
     pub reveal: bool,
     /// A row has the keyboard this frame (set while drawing).
+    #[allow(dead_code)]
     pub row_focus: bool,
     /// A row had the keyboard last frame: the newly selected row takes it over.
+    #[allow(dead_code)]
     pub take_focus: bool,
     /// The arrows moved the selection while a row had the keyboard, and the selected row has not
     /// taken it yet (it may be drawn only once scrolled into view).
+    #[allow(dead_code)]
     pub focus_pending: bool,
     /// With nothing selected, the row that Tab stops at (the first one), so the list is reachable.
+    #[allow(dead_code)]
     pub tab_stop: Option<Key>,
     held: bool,
     shown: HashMap<Parent, Vec<Key>>,
@@ -310,6 +314,7 @@ impl List {
 }
 
 /// Each line's top, from the top of the list, and the list's height. Details lines are taller.
+#[allow(dead_code)]
 pub fn tops(lines: &[Line], row: f32, details: f32) -> (Vec<f32>, f32) {
     let mut y = 0.0;
     let tops = lines
@@ -324,6 +329,7 @@ pub fn tops(lines: &[Line], row: f32, details: f32) -> (Vec<f32>, f32) {
 }
 
 /// Which lines overlap `from..to` (offsets from the list's top), given each line's top.
+#[allow(dead_code)]
 pub fn visible(tops: &[f32], height: f32, from: f32, to: f32) -> std::ops::Range<usize> {
     let first = tops.partition_point(|&t| t <= from).saturating_sub(1);
     let end = tops.partition_point(|&t| t < to);

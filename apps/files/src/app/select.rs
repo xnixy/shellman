@@ -8,7 +8,7 @@
 //! - Ctrl+Space toggles the item under the cursor.
 //! - A rectangle selects every item it touches; with Ctrl held, on top of what was selected.
 
-use egui::{Pos2, Rect};
+use super::geom::{pos2, Pos2, Rect, Vec2};
 use std::collections::BTreeSet;
 
 /// The keys held during a gesture.
@@ -85,8 +85,8 @@ pub(super) struct Layout {
     /// Items per line: the grid's columns, or 1 for the list.
     pub(super) cols: usize,
     /// One item's size, and the distance from one item to the next across and down.
-    pub(super) item: egui::Vec2,
-    pub(super) step: egui::Vec2,
+    pub(super) item: Vec2,
+    pub(super) step: Vec2,
 }
 
 impl Layout {
@@ -95,7 +95,7 @@ impl Layout {
         let cols = self.cols.max(1);
         let (line, col) = (i / cols, i % cols);
         Rect::from_min_size(
-            egui::pos2(col as f32 * self.step.x, line as f32 * self.step.y),
+            pos2(col as f32 * self.step.x, line as f32 * self.step.y),
             self.item,
         )
     }
@@ -156,6 +156,7 @@ pub(super) fn with_band(before: &BTreeSet<usize>, hits: &[usize], add: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::geom::vec2;
 
     const NONE: Mods = Mods {
         ctrl: false,
@@ -238,8 +239,8 @@ mod tests {
         Layout {
             count: 8,
             cols: 3,
-            item: egui::vec2(100.0, 80.0),
-            step: egui::vec2(110.0, 90.0),
+            item: vec2(100.0, 80.0),
+            step: vec2(110.0, 90.0),
         }
     }
 
@@ -247,17 +248,17 @@ mod tests {
     fn a_rectangle_selects_every_card_it_touches() {
         let g = grid();
         // Inside the first card only.
-        assert_eq!(g.hits(band(egui::pos2(5.0, 5.0), egui::pos2(20.0, 20.0))), [0]);
+        assert_eq!(g.hits(band(pos2(5.0, 5.0), pos2(20.0, 20.0))), [0]);
         // Across the gap between cards 0 and 1 and down into the second line.
-        let r = band(egui::pos2(90.0, 70.0), egui::pos2(115.0, 95.0));
+        let r = band(pos2(90.0, 70.0), pos2(115.0, 95.0));
         assert_eq!(g.hits(r), [0, 1, 3, 4]);
         // Only in a gap: nothing.
-        assert!(g.hits(band(egui::pos2(101.0, 5.0), egui::pos2(108.0, 60.0))).is_empty());
+        assert!(g.hits(band(pos2(101.0, 5.0), pos2(108.0, 60.0))).is_empty());
         // Dragged from below and right, past the last item: the last line's items.
-        let r = band(egui::pos2(500.0, 400.0), egui::pos2(0.0, 185.0));
+        let r = band(pos2(500.0, 400.0), pos2(0.0, 185.0));
         assert_eq!(g.hits(r), [6, 7]);
         // Above the content.
-        assert!(g.hits(band(egui::pos2(0.0, -50.0), egui::pos2(10.0, -10.0))).is_empty());
+        assert!(g.hits(band(pos2(0.0, -50.0), pos2(10.0, -10.0))).is_empty());
     }
 
     #[test]
@@ -265,10 +266,10 @@ mod tests {
         let list = Layout {
             count: 100,
             cols: 1,
-            item: egui::vec2(600.0, 32.0),
-            step: egui::vec2(600.0, 32.0),
+            item: vec2(600.0, 32.0),
+            step: vec2(600.0, 32.0),
         };
-        let r = band(egui::pos2(300.0, 40.0), egui::pos2(10.0, 130.0));
+        let r = band(pos2(300.0, 40.0), pos2(10.0, 130.0));
         assert_eq!(list.hits(r), [1, 2, 3, 4]);
     }
 

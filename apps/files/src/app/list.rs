@@ -1,32 +1,33 @@
-//! The details view, straight on the pane: a slim row of column titles (click one to sort by it,
-//! again to reverse) over a hairline, and one row per item.
+//! The details view, straight on the pane: sortable column header over a hairline, and one
+//! virtualized row per item with inline rename, tag dots, selection highlight, and OLE drop zones.
 
 use super::actions::Action;
-use super::interact::{self, ItemEvents};
+use super::dnd::{self, Dest};
+use super::geom::{pos2, vec2, Rect};
+use super::interact;
 use super::rows::list_icon;
 use super::select;
-use super::tab::{Loc, SortKey, Tab};
+use super::tab::{Loc, SortKey};
 use super::text;
 use super::ROW_H;
-use egui::{Align2, Color32, FontId, Id, Rect, Sense, Stroke, Ui, Vec2};
+use gpui::{
+    canvas, div, point, px, AnyElement, Context, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Rgba, SharedString, StatefulInteractiveElement, Styled, Window,
+};
 use shellman_core::fsops;
 use shellman_core::thumbs;
-use shellman_ui::theme::{self, colors, glyph, icon_font, shape, Colors};
-use shellman_ui::widgets::draw_text;
+use shellman_gpui::Palette;
+use shellman_ui::theme::{glyph, shape};
 
 const HEADER_H: f32 = 26.0;
-/// Under the header, before the first row.
 const HEADER_GAP: f32 = 4.0;
 
-/// Where each column starts and how wide it is. The name takes what the others leave; the type
-/// column goes first when the window is narrow.
+/// Where each column starts and how wide it is.
 pub(super) struct Columns {
     pub(super) name: f32,
     pub(super) modified: f32,
     pub(super) kind: f32,
     pub(super) size: f32,
-    /// The Recycle Bin's columns: the type slot holds the original location and comes first, and
-    /// the date is the day it was deleted.
     bin: bool,
 }
 
@@ -55,22 +56,13 @@ impl Columns {
     }
 
     fn x_modified(&self) -> f32 {
-        if self.bin {
-            self.name + self.kind
-        } else {
-            self.name
-        }
+        if self.bin { self.name + self.kind } else { self.name }
     }
 
     fn x_kind(&self) -> f32 {
-        if self.bin {
-            self.name
-        } else {
-            self.name + self.modified
-        }
+        if self.bin { self.name } else { self.name + self.modified }
     }
 
-    /// (sort key, label, x, width) for each column.
     fn each(&self) -> [(SortKey, &'static str, f32, f32); 4] {
         let (modified, kind) = if self.bin {
             ("Date deleted", "Original location")
@@ -81,31 +73,23 @@ impl Columns {
             (SortKey::Name, "Name", 0.0, self.name),
             (SortKey::Modified, modified, self.x_modified(), self.modified),
             (SortKey::Kind, kind, self.x_kind(), self.kind),
-            (
-                SortKey::Size,
-                "Size",
-                self.name + self.modified + self.kind,
-                self.size,
-            ),
+            (SortKey::Size, "Size", self.name + self.modified + self.kind, self.size),
         ]
     }
 }
 
-/// A row's fill, by its state: the selection's accent wash when selected, Glasshouse's faint hover
-/// when hovered. Given as they should show over the glass (see `shows_as`).
-pub(super) fn row_fill(c: &Colors, selected: bool, hovered: bool) -> Option<Color32> {
-    // High contrast: no washes; the selected row is outlined where it is drawn.
-    if c.high_contrast {
+/// A row's fill, by its state.
+pub(super) fn row_fill(p: &Palette, selected: bool, hovered: bool) -> Option<Rgba> {
+    if p.high_contrast {
         return None;
     }
     if selected {
-        return Some(c.row_selected);
+        return Some(p.accent_bg);
     }
-    hovered.then(|| c.row_hover)
+    hovered.then_some(p.row_hover)
 }
 
-/// What a click on a column title does to the sort: the same column reverses it; another sorts
-/// by it, names and types A to Z, dates and sizes newest and largest first.
+/// What a click on a column title does to the sort.
 pub(super) fn click_sort(sort: SortKey, ascending: bool, clicked: SortKey) -> (SortKey, bool) {
     if sort == clicked {
         (sort, !ascending)
@@ -114,302 +98,398 @@ pub(super) fn click_sort(sort: SortKey, ascending: bool, clicked: SortKey) -> (S
     }
 }
 
-impl super::FileMan {
-    pub(super) fn file_list(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        let c = colors();
-        let clip = &self.clip;
+impl super::FilesView {
+    pub(super) fn render_list(
+        &mut self,
+        width: f32,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let days = text::today();
-        let tab = &mut self.tabs[self.active];
-        let rename = &mut self.rename;
-        let thumbs = &mut self.thumbs;
-        let tags = &self.tags;
-        let mut ev = ItemEvents::default();
-
-        if interact::error_state(ui, tab) {
-            return;
+        let tab = &self.app.tabs[self.app.active];
+        if let Some(err) = interact::error_state(tab, p) {
+            return err;
         }
-        let width = ui.available_width();
         let bin = tab.loc == Loc::Bin;
         let tagged = matches!(tab.loc, Loc::Tag(_));
         let cols = Columns::fit(width, bin);
-        header(ui, tab, &cols, width);
-        interact::folder_backdrop(ui, self.folder_rect, tab, actions);
-        if interact::loading_state(ui, tab) || interact::empty_state(ui, tab) {
-            return;
+        let header_el = self.list_header(&cols, p, cx);
+
+        if let Some(el) = interact::loading_state(tab, p).or_else(|| interact::empty_state(tab, p)) {
+            return div()
+                .flex_1()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(header_el)
+                .child(self.wrap_folder_backdrop(el, None, cx))
+                .into_any_element();
         }
+
+        let view_h = f32::from(self.list_scroll.bounds().size.height).max(200.0);
+        if let Some(off) = interact::next_scroll_offset(&mut self.app.tabs[self.app.active], ROW_H, 1) {
+            self.list_scroll.set_offset(point(px(0.0), px(-off)));
+        }
+        let scroll_y = (-f32::from(self.list_scroll.offset().y)).max(0.0);
+        let tab = &mut self.app.tabs[self.app.active];
+        tab.list_offset = scroll_y;
+        tab.list_height = view_h;
+
+        let n = tab.view.len();
+        let first = (scroll_y / ROW_H).floor().max(0.0) as usize;
+        let visible = (view_h / ROW_H).ceil() as usize + 3;
+        let last = (first + visible).min(n);
+
         let many = tab.selected.len() > 1;
-        let take_focus = self.take_focus;
-        let mut has_focus = false;
-        let mut tabbed_in = None;
+        let cursor = tab.cursor;
+        let renaming_path = self.app.rename.as_ref().map(|r| r.path.clone());
+        let selected_set = tab.selected.clone();
 
-        let scroll = interact::scroll_to_cursor(tab, ROW_H, 1);
-        let out = scroll.show_rows(ui, ROW_H, tab.view.len(), |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for r in range {
-                let e = &tab.entries[tab.view[r]];
-                // Drags too, so a drag that starts on a row is the row's, never a rubber band.
-                let (rect, resp) =
-                    ui.allocate_exact_size(Vec2::new(width, ROW_H), interact::item_sense(tab, r));
-                if !bin {
-                    super::dnd::item_zone(ui, rect, e, shape::MENU_ROW);
-                }
-                let dim = interact::fade(e.hidden, clip.is_cut(&e.path));
+        self.app.row_rects.clear();
+        let mut rows_col = div().w_full().flex().flex_col();
+        if first > 0 {
+            rows_col = rows_col.child(div().h(px(first as f32 * ROW_H)));
+        }
 
-                // Selection and hover.
-                let selected = tab.selected.contains(&e.path);
-                let row_rect = rect.shrink2(Vec2::new(0.0, 1.0));
-                let p = ui.painter();
-                let radius = shape::corner(shape::MENU_ROW);
-                if let Some(fill) = row_fill(&c, selected, resp.hovered()) {
-                    p.rect_filled(row_rect, radius, fill);
-                }
-                if c.high_contrast && selected {
-                    // Highlight only under highlight text: the selected row is outlined.
-                    p.rect_stroke(row_rect, radius, Stroke::new(2.0_f32, c.accent_fill), egui::StrokeKind::Inside);
-                }
-                let date = if bin {
-                    e.modified_text.clone()
-                } else {
-                    text::friendly_date(&e.modified_text, &days.0, &days.1)
-                };
-                let name = text::spoken_item(e, &date, None);
-                has_focus |= interact::item_access(ui, &resp, &name, selected, take_focus);
-                theme::focus_ring(ui, &resp, row_rect, shape::MENU_ROW);
-                if resp.gained_focus() && tab.selected.is_empty() {
-                    tabbed_in = Some(r);
-                }
-                let p = ui.painter();
-                if tab.cursor == Some(r) && (many || (!selected && !tab.selected.is_empty())) {
-                    p.rect_stroke(
-                        row_rect,
-                        radius,
-                        Stroke::new(1.0_f32, theme::with_alpha(c.accent_text, 150)),
-                        egui::StrokeKind::Inside,
+        for r in first..last {
+            let e = self.app.tabs[self.app.active].entry(r).clone();
+            let cut = self.app.clip.is_cut(&e.path);
+            let dim = interact::fade_opacity(e.hidden, cut);
+            let selected = selected_set.contains(&e.path);
+            let is_cursor = cursor == Some(r) && (many || (!selected && !selected_set.is_empty()));
+            let thumb = (!e.is_dir && thumbs::wants_thumb(&e.name))
+                .then(|| self.app.thumbs.get(&e.path, false))
+                .flatten();
+            let icon_el = list_icon(&e, thumb, p, cut);
+            let mask = self.app.tags.mask(&e.path);
+            let dots_el = super::tag_ui::render_dots(mask);
+
+            let date = if bin {
+                e.modified_text.clone()
+            } else {
+                text::friendly_date(&e.modified_text, &days.0, &days.1)
+            };
+            let kind_str = if tagged {
+                e.path.parent().map(|pp| pp.display().to_string()).unwrap_or_default()
+            } else {
+                e.kind.clone()
+            };
+            let size_str = if !e.is_dir || (bin && e.size > 0) {
+                fsops::format_size(e.size)
+            } else {
+                String::new()
+            };
+
+            let name_el = if renaming_path.as_ref() == Some(&e.path) {
+                self.sync_rename_focus(window, cx);
+                div()
+                    .flex_1()
+                    .h(px(24.0))
+                    .rounded(px(6.0))
+                    .bg(p.surface0)
+                    .border_1()
+                    .border_color(p.accent)
+                    .px(px(6.0))
+                    .flex()
+                    .items_center()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.rename_input.clone())
+                    .into_any_element()
+            } else {
+                let mut row_name = div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(13.5))
+                            .text_color(p.text)
+                            .child(e.name.clone()),
                     );
+                if let Some(dots) = dots_el {
+                    row_name = row_name.child(dots);
                 }
+                row_name.into_any_element()
+            };
 
-                // Icon: the shell's preview for photos, videos and programs once it has loaded.
-                let thumb = (!e.is_dir && thumbs::wants_thumb(&e.name))
-                    .then(|| thumbs.get(&e.path, false).map(|t| (t.id(), t.size_vec2())))
-                    .flatten();
-                let center = egui::pos2(rect.left() + 20.0, rect.center().y);
-                list_icon(ui, center, e, thumb, &c, &dim);
+            let bg = row_fill(p, selected, false).unwrap_or(gpui::rgba(0x00000000));
+            let border_col = if p.high_contrast && selected {
+                p.accent
+            } else if is_cursor {
+                p.accent_border
+            } else {
+                gpui::rgba(0x00000000)
+            };
 
-                // Name (with its tags' dots after it), or the rename box. A tag place says
-                // where each item is, after its name.
-                let mask = tags.mask(&e.path);
-                let dots = super::tag_ui::dots_width(mask);
-                let name_rect = Rect::from_min_max(
-                    egui::pos2(rect.left() + 40.0, rect.top()),
-                    egui::pos2(rect.left() + cols.name - 8.0 - dots, rect.bottom()),
-                );
-                match rename.as_mut().filter(|rn| rn.path == e.path) {
-                    Some(rn) => interact::rename_box(
-                        ui,
-                        name_rect.shrink2(Vec2::new(0.0, 3.0)),
-                        rn,
-                        e.is_dir,
-                        &mut ev,
-                    ),
-                    None => {
-                        let font = FontId::proportional(13.5);
-                        let room = name_rect.width();
-                        let shown = text::middle_ellipsis(&e.name, |s| {
-                            ui.fonts(|f| f.layout_no_wrap(s.to_owned(), font.clone(), c.text))
-                                .size()
-                                .x
-                                <= room
-                        });
-                        draw_text(ui, name_rect, &shown, font.clone(), dim(c.text), false);
-                        let used = ui
-                            .fonts(|f| f.layout_no_wrap(shown, font, c.text))
-                            .size()
-                            .x
-                            .min(room);
-                        super::tag_ui::paint_dots(
-                            ui.painter(),
-                            egui::pos2(name_rect.left() + used + 8.0, rect.center().y),
-                            mask,
-                            false,
-                        );
-                    }
-                }
+            let row_path = e.path.clone();
+            let is_dir = e.is_dir;
+            let row_rect_tracker = self.view_entity_id();
+            let _ = row_rect_tracker;
 
-                // The other columns.
-                let col = |x: f32, w: f32| {
-                    Rect::from_min_size(
-                        egui::pos2(rect.left() + x + 10.0, rect.top()),
-                        Vec2::new(w - 20.0, ROW_H),
+            let mut row = div()
+                .id(SharedString::from(format!("list-row-{r}")))
+                .w_full()
+                .h(px(ROW_H))
+                .px(px(6.0))
+                .rounded(px(shape::MENU_ROW))
+                .bg(bg)
+                .border_1()
+                .border_color(border_col)
+                .opacity(dim)
+                .hover(|s| {
+                    if selected || p.high_contrast { s } else { s.bg(p.row_hover) }
+                })
+                .flex()
+                .items_center()
+                .child({
+                    let ent = cx.entity().clone();
+                    canvas(
+                        move |bounds, _, cx| {
+                            let r_box = Rect::from_min_size(
+                                pos2(f32::from(bounds.origin.x), f32::from(bounds.origin.y)),
+                                vec2(f32::from(bounds.size.width), f32::from(bounds.size.height)),
+                            );
+                            if !bin && is_dir {
+                                dnd::zone(r_box, Dest::Dir(row_path.clone()), shape::MENU_ROW);
+                            }
+                            ent.update(cx, |this, _| {
+                                this.app.row_rects.insert(r, r_box);
+                            });
+                        },
+                        |_, _, _, _| {},
                     )
-                };
-                let small = FontId::proportional(12.0);
-                draw_text(
-                    ui,
-                    col(cols.x_modified(), cols.modified),
-                    &date,
-                    small.clone(),
-                    dim(c.muted),
-                    false,
+                    .absolute()
+                    .inset_0()
+                })
+                .child(
+                    div()
+                        .w(px(cols.name))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .pr(px(8.0))
+                        .child(icon_el)
+                        .child(name_el),
+                )
+                .child(
+                    div()
+                        .w(px(cols.modified))
+                        .px(px(10.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.0))
+                        .text_color(p.muted)
+                        .child(date),
                 );
-                if cols.kind > 0.0 {
-                    // In a tag place the type column says where the item is instead.
-                    let kind = if tagged {
-                        e.path
-                            .parent()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_default()
-                    } else {
-                        e.kind.clone()
-                    };
-                    draw_text(
-                        ui,
-                        col(cols.x_kind(), cols.kind),
-                        &kind,
-                        small.clone(),
-                        dim(c.muted),
-                        false,
-                    );
-                }
-                // Folders show no size in a listing, but in the bin they have one worth knowing.
-                if !e.is_dir || (bin && e.size > 0) {
-                    let size = fsops::format_size(e.size);
-                    draw_text(
-                        ui,
-                        col(cols.name + cols.modified + cols.kind, cols.size),
-                        &size,
-                        small,
-                        dim(c.muted),
-                        true,
-                    );
-                }
-
-                ev.record(ui, &resp, r, actions);
-                interact::item_menu(ui, &resp, actions, r, bin);
+            if cols.kind > 0.0 {
+                row = row.child(
+                    div()
+                        .w(px(cols.kind))
+                        .px(px(10.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.0))
+                        .text_color(p.muted)
+                        .child(kind_str),
+                );
             }
-        });
-        shellman_ui::widgets::name_scroll_bar(ui.ctx(), &out, "the folder");
-        tab.list_offset = out.state.offset.y;
-        tab.list_height = out.inner_rect.height();
-        tab.view_rect = out.inner_rect;
-        if let Some(r) = tabbed_in {
-            tab.select_only(r);
-        }
-        self.row_focus |= has_focus;
-        let tab = &mut self.tabs[self.active];
-        let layout = select::Layout {
-            count: tab.view.len(),
-            cols: 1,
-            item: Vec2::new(width, ROW_H),
-            step: Vec2::new(width, ROW_H),
-        };
-        interact::rubber_band(ui, tab, layout);
-        ev.apply(tab);
-        self.finish_rename(&ev);
-        if let Some(r) = ev.drag_out {
-            self.drag_out(r);
-        }
-    }
-}
+            row = row.child(
+                div()
+                    .w(px(cols.size))
+                    .px(px(10.0))
+                    .flex()
+                    .justify_end()
+                    .text_size(px(12.0))
+                    .text_color(p.muted)
+                    .child(size_str),
+            );
 
-/// Column titles, on a slim row with a hairline under it; clicking one sorts by it, clicking it
-/// again reverses.
-fn header(ui: &mut Ui, tab: &mut Tab, cols: &Columns, width: f32) {
-    let c = colors();
-    let (_, head) = ui.allocate_space(Vec2::new(width, HEADER_H + HEADER_GAP));
-    let head = Rect::from_min_size(head.min, Vec2::new(width, HEADER_H));
-    ui.painter().hline(
-        head.x_range().shrink(6.0),
-        head.bottom() + HEADER_GAP / 2.0,
-        Stroke::new(1.0_f32, c.hairline),
-    );
-    let tagged = matches!(tab.loc, Loc::Tag(_));
-    for (key, label, x, w) in cols.each() {
-        if w <= 0.0 {
-            continue;
+            row = row
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        window.focus(&this.focus_handle);
+                        let pt = pos2(f32::from(ev.position.x), f32::from(ev.position.y));
+                        this.press_item = Some((r, pt));
+                        if ev.click_count >= 2 {
+                            this.queue_action(Action::OpenRow(r));
+                        } else {
+                            let mods = interact::click_mods(ev.modifiers);
+                            if r < this.app.tabs[this.app.active].view.len() {
+                                let tab = &mut this.app.tabs[this.app.active];
+                                let sel = select::click(&tab.sel(), r, mods);
+                                tab.set_sel(sel);
+                                this.app.want_tag_check();
+                            }
+                        }
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if r < this.app.tabs[this.app.active].view.len() {
+                            let tab = &mut this.app.tabs[this.app.active];
+                            if !tab.selected.contains(&tab.entry(r).path) {
+                                tab.select_only(r);
+                            }
+                        }
+                        let pt = pos2(f32::from(ev.position.x), f32::from(ev.position.y));
+                        if bin {
+                            super::menu::request(super::popup::Anchor::in_window(pt), "bin-item", super::bin::item_entries());
+                        } else {
+                            this.queue_action(Action::MenuPress(Some(r)));
+                            this.queue_action(Action::MenuOpen(Some(r), pt, ev.modifiers.shift));
+                        }
+                    }),
+                );
+
+            rows_col = rows_col.child(row);
         }
-        let label = if tagged && key == SortKey::Kind { "Where" } else { label };
-        let r = Rect::from_min_size(head.min + Vec2::new(x, 0.0), Vec2::new(w, HEADER_H));
-        let resp = ui.interact(r, Id::new(("col", label)), Sense::click());
-        let spoken = match (tab.sort == key, tab.ascending) {
-            (false, _) => format!("{label}, sort by"),
-            (true, true) => format!("{label}, sorted ascending"),
-            (true, false) => format!("{label}, sorted descending"),
+
+        if last < n {
+            rows_col = rows_col.child(div().h(px((n - last) as f32 * ROW_H)));
+        }
+
+        let layout = select::Layout {
+            count: n,
+            cols: 1,
+            item: vec2(width, ROW_H),
+            step: vec2(width, ROW_H),
         };
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &spoken));
-        theme::focus_ring(ui, &resp, r.shrink(2.0), shape::MENU_ROW);
-        if resp.hovered() {
-            ui.painter()
-                .rect_filled(r.shrink2(Vec2::new(2.0, 2.0)), shape::MENU_ROW, row_fill(&c, false, true).unwrap_or_default());
-        }
-        let right = key == SortKey::Size;
-        let sorted = tab.sort == key;
-        let color = if sorted { c.text } else { c.muted };
-        let font = FontId::proportional(11.5);
-        draw_text(
-            ui,
-            r.shrink2(Vec2::new(10.0, 0.0)),
-            label,
-            font.clone(),
-            color,
-            right,
-        );
-        if sorted {
-            let g = if tab.ascending {
-                glyph::SORT_UP
+        let scroll_box = div()
+            .id("file-list-scroll")
+            .flex_1()
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.list_scroll)
+            .child(rows_col);
+
+        let band_box = self.wrap_folder_backdrop(scroll_box.into_any_element(), Some(layout), cx);
+
+        div()
+            .flex_1()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header_el)
+            .child(band_box)
+            .into_any_element()
+    }
+
+    fn list_header(&self, cols: &Columns, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let tab = &self.app.tabs[self.app.active];
+        let tagged = matches!(tab.loc, Loc::Tag(_));
+        let mut row = div()
+            .w_full()
+            .h(px(HEADER_H))
+            .mb(px(HEADER_GAP))
+            .border_b_1()
+            .border_color(p.border)
+            .flex()
+            .items_center();
+
+        for (key, label, _, w) in cols.each() {
+            if w <= 0.0 {
+                continue;
+            }
+            let label = if tagged && key == SortKey::Kind { "Where" } else { label };
+            let sorted = tab.sort == key;
+            let right = key == SortKey::Size;
+            let arrow = if sorted {
+                Some(if tab.ascending { glyph::SORT_UP } else { glyph::SORT_DOWN })
             } else {
-                glyph::SORT_DOWN
+                None
             };
-            // Hug the label: after it, or before it for the right-aligned Size column.
-            let w = ui
-                .fonts(|f| f.layout_no_wrap(label.to_owned(), font, color))
-                .size()
-                .x;
-            let (pos, align) = if right {
-                (
-                    egui::pos2(r.right() - 10.0 - w - 6.0, r.center().y),
-                    Align2::RIGHT_CENTER,
-                )
+            let mut cell = div()
+                .id(SharedString::from(format!("list-col-{label}")))
+                .w(px(w))
+                .h(px(HEADER_H))
+                .px(px(10.0))
+                .rounded(px(shape::MENU_ROW))
+                .hover(|s| s.bg(p.row_hover))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    let tab = &mut this.app.tabs[this.app.active];
+                    (tab.sort, tab.ascending) = click_sort(tab.sort, tab.ascending, key);
+                    tab.dirty = true;
+                    cx.notify();
+                }));
+            if right {
+                cell = cell.justify_end();
+            }
+            let lbl_el = div()
+                .text_size(px(11.5))
+                .text_color(if sorted { p.text } else { p.muted })
+                .child(label);
+            if right {
+                if let Some(a) = arrow {
+                    cell = cell.child(
+                        div()
+                            .font_family("Segoe Fluent Icons")
+                            .text_size(px(8.0))
+                            .text_color(p.muted)
+                            .child(a.to_string()),
+                    );
+                }
+                cell = cell.child(lbl_el);
             } else {
-                (
-                    egui::pos2(r.left() + 10.0 + w + 6.0, r.center().y),
-                    Align2::LEFT_CENTER,
-                )
-            };
-            ui.painter().text(pos, align, g, icon_font(8.0), c.muted);
+                cell = cell.child(lbl_el);
+                if let Some(a) = arrow {
+                    cell = cell.child(
+                        div()
+                            .font_family("Segoe Fluent Icons")
+                            .text_size(px(8.0))
+                            .text_color(p.muted)
+                            .child(a.to_string()),
+                    );
+                }
+            }
+            row = row.child(cell);
         }
-        if resp.clicked() {
-            (tab.sort, tab.ascending) = click_sort(tab.sort, tab.ascending, key);
-            tab.dirty = true;
-        }
+        row.into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shellman_ui::theme::{window_style::WindowStyle, Color32, Colors};
 
     #[test]
     fn clicking_a_title_sorts_and_clicking_again_reverses() {
         assert_eq!(click_sort(SortKey::Name, true, SortKey::Name), (SortKey::Name, false));
         assert_eq!(click_sort(SortKey::Name, true, SortKey::Size), (SortKey::Size, false));
         assert_eq!(click_sort(SortKey::Size, false, SortKey::Kind), (SortKey::Kind, true));
-        assert_eq!(
-            click_sort(SortKey::Kind, true, SortKey::Modified),
-            (SortKey::Modified, false)
-        );
+        assert_eq!(click_sort(SortKey::Kind, true, SortKey::Modified), (SortKey::Modified, false));
     }
 
     #[test]
     fn selected_rows_are_the_selection_wash_converted_for_glass() {
-        let c = Colors::new(false, Color32::from_rgb(59, 130, 246));
-        let sel = row_fill(&c, true, false).unwrap();
-        // The theme's selection, converted: brighter than the raw premultiplied colour would be.
-        assert_eq!(sel, c.row_selected);
-        assert!(sel.a() > 0);
-        assert!(row_fill(&c, false, false).is_none());
-        assert_eq!(row_fill(&c, false, true), Some(c.row_hover));
-        // High contrast: no wash at all (the selected row is outlined where it is drawn).
-        let hc = Colors::high_contrast();
+        let p = Palette::from_colors(
+            &Colors::new(false, Color32::from_rgb(59, 130, 246)),
+            WindowStyle::NoTransparency,
+        );
+        let sel = row_fill(&p, true, false).unwrap();
+        assert_eq!(sel, p.accent_bg);
+        assert!(sel.a > 0.0);
+        assert!(row_fill(&p, false, false).is_none());
+        assert_eq!(row_fill(&p, false, true), Some(p.row_hover));
+        let hc = Palette::from_colors(&Colors::high_contrast(), WindowStyle::NoTransparency);
         assert!(row_fill(&hc, true, true).is_none() && row_fill(&hc, false, true).is_none());
     }
 

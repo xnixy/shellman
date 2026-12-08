@@ -50,19 +50,18 @@ fn shell_visuals(c: &Colors) -> egui::Visuals {
     // on a light page would otherwise be as pale as the page.
     visuals.widgets.noninteractive.weak_bg_fill = pick(white(10), Color32::from_black_alpha(8));
     visuals.widgets.noninteractive.bg_stroke.color = c.hairline;
-    let field = shape::corner(shape::FIELD);
+    let r_btn = shape::corner(shape::BUTTON);
     let mut idle = visuals.widgets.inactive;
     idle.bg_fill = c.track;
-    // Buttons and combo boxes: a faint fill of the text colour and no edge, as in Glasshouse.
-    // White through `shows_as` on dark, so it shows over glass as intended.
-    idle.weak_bg_fill = pick(white(22), Color32::from_black_alpha(18));
-    idle.bg_stroke = Stroke::NONE;
-    idle.corner_radius = field;
+    // Buttons and combo boxes: Guesthouse surface0 with 1 px border_strong, 7 pt radius.
+    idle.weak_bg_fill = c.surface0;
+    idle.bg_stroke = Stroke::new(1.0_f32, c.border_strong);
+    idle.corner_radius = r_btn;
     idle.fg_stroke.color = c.text;
     let mut hovered = idle;
     hovered.weak_bg_fill = pick(white(36), Color32::from_black_alpha(30));
     hovered.bg_fill = mix(c.track, c.accent_fill, 0.25);
-    hovered.bg_stroke = Stroke::NONE;
+    hovered.bg_stroke = Stroke::new(1.0_f32, c.border_strong);
     let mut active = hovered;
     active.bg_fill = c.accent_fill;
     active.weak_bg_fill = c.accent_fill;
@@ -131,45 +130,90 @@ pub fn group_heading(text: &str) -> RichText {
     RichText::new(text.to_uppercase()).size(11.0).color(colors().muted).extra_letter_spacing(0.9)
 }
 
-/// The height of every pill button.
+/// The height of every action button.
 pub const PILL_H: f32 = 30.0;
 
-/// The one thing to do in a view: Glasshouse's main button, a near-black pill on light and a
-/// near-white one on dark, semibold. Not the accent: the accent marks what is on or chosen.
+/// Guesthouse Primary button: 7 pt radius, accent fill with `on_accent` semibold text.
 pub fn primary_button(text: &str) -> egui::Button<'static> {
     let c = colors();
-    egui::Button::new(RichText::new(text).font(super::semibold_font(13.0)).color(c.on_primary))
-        .fill(c.primary)
-        .stroke(if c.high_contrast { Stroke::new(1.0_f32, c.text) } else { Stroke::NONE })
-        .corner_radius(CornerRadius::same((PILL_H / 2.0) as u8))
+    egui::Button::new(RichText::new(text).font(super::semibold_font(13.0)).color(c.on_accent))
+        .fill(c.accent_fill)
+        .stroke(if c.high_contrast { Stroke::new(1.0_f32, c.text) } else { Stroke::new(1.0_f32, c.accent_fill) })
+        .corner_radius(shape::corner(shape::BUTTON))
         .min_size(Vec2::new(88.0, PILL_H))
 }
 
-/// Everything else: a pill in the field fill, no edge.
+/// Guesthouse Secondary button: 7 pt radius, `surface0` fill with `border_strong` stroke.
 pub fn secondary_button(text: &str) -> egui::Button<'static> {
     let c = colors();
-    let soft = if c.high_contrast { c.bg } else { c.field };
+    let (fill, edge) = if c.high_contrast { (c.bg, c.text) } else { (c.surface0, c.border_strong) };
     egui::Button::new(RichText::new(text).size(13.0).color(c.text))
-        .fill(soft)
-        .stroke(if c.high_contrast { Stroke::new(1.0_f32, c.text) } else { Stroke::NONE })
-        .corner_radius(CornerRadius::same((PILL_H / 2.0) as u8))
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, edge))
+        .corner_radius(shape::corner(shape::BUTTON))
         .min_size(Vec2::new(80.0, PILL_H))
 }
 
-/// A destructive action (Uninstall, Delete): Glasshouse's quiet red, red text in a pill with a
-/// hairline, so it never draws the eye before the action that matters.
+/// Guesthouse Danger button: 7 pt radius, `danger_bg` fill with `danger` stroke and text.
 pub fn danger_button(text: &str) -> egui::Button<'static> {
     let c = colors();
     let (fill, ink, edge) = if c.high_contrast {
         (c.accent_fill, c.on_accent, c.text)
     } else {
-        (with_alpha(c.danger_text, 16), c.danger_text, c.hairline)
+        (c.danger_bg, c.danger, c.danger)
     };
     egui::Button::new(RichText::new(text).font(super::semibold_font(13.0)).color(ink))
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, edge))
-        .corner_radius(CornerRadius::same((PILL_H / 2.0) as u8))
+        .corner_radius(shape::corner(shape::BUTTON))
         .min_size(Vec2::new(88.0, PILL_H))
+}
+
+/// Rounded status pill with an optional colored dot (Guesthouse `pill_badge`).
+#[allow(dead_code)]
+pub fn pill_badge(ui: &mut Ui, label: &str, fg: Color32, bg: Color32, with_dot: bool) -> egui::Response {
+    let c = colors();
+    let font = super::semibold_font(11.0);
+    let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font, fg));
+    let dot_w = if with_dot { 12.0 } else { 0.0 };
+    let size = Vec2::new((18.0 + dot_w + galley.size().x).ceil(), 22.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let p = ui.painter();
+    let r = CornerRadius::same(11);
+    if c.high_contrast {
+        p.rect(rect, r, c.bg, Stroke::new(1.0_f32, c.text), egui::StrokeKind::Inside);
+    } else {
+        p.rect_filled(rect, r, bg);
+    }
+    let mut x = rect.left() + 9.0;
+    if with_dot {
+        p.circle_filled(egui::pos2(x + 3.0, rect.center().y), 3.0, if c.high_contrast { c.text } else { fg });
+        x += 12.0;
+    }
+    p.galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, if c.high_contrast { c.text } else { fg });
+    resp
+}
+
+/// Inline informational or error callout banner (Guesthouse `notice_banner`).
+#[allow(dead_code)]
+pub fn notice_banner(ui: &mut Ui, message: &str, is_error: bool) {
+    let c = colors();
+    let (edge, bg) = if c.high_contrast {
+        (c.text, c.bg)
+    } else if is_error {
+        (c.danger, c.danger_bg)
+    } else {
+        (c.warn, c.warn_bg)
+    };
+    Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, edge))
+        .corner_radius(shape::corner(9.0))
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(egui::Label::new(RichText::new(message).size(12.5).color(c.text)).wrap());
+        });
 }
 
 /// A 2 px ring around a painted control that has the keyboard focus (egui's own widgets draw

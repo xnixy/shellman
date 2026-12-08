@@ -1,153 +1,186 @@
-//! About: the name, the version and updates, where the settings live, and the host for Windows'
-//! own apps.
+//! About: version, release updates, release notes, and Windows' modern apps host.
 
+use super::winlink;
+use crate::app::SettingsView;
 use crate::page;
 use crate::state::State;
-use shellman_ui::theme;
-use shellman_ui::widgets::toggle;
-use shellman_update_core::state::{Outcome, State as UpdateState};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use gpui::{div, AnyElement, Context, Entity, IntoElement, ParentElement, Styled, Window};
+use shellman_core::app_host;
+use shellman_update_core::state::{self as update, Outcome};
 
-/// "Check now": the running `shellman-update --now`, and what `update.json` said when last read.
-/// Kept here rather than in `State`: nothing else needs it.
-struct Check {
-    child: Option<std::process::Child>,
-    seen: Option<(Instant, UpdateState)>,
-    /// Why the helper could not be started.
-    error: Option<String>,
+#[derive(Default)]
+pub struct AboutView {
+    pub child: Option<std::process::Child>,
+    pub error: Option<String>,
+    pub seen: Option<Outcome>,
 }
 
-static CHECK: Mutex<Check> = Mutex::new(Check { child: None, seen: None, error: None });
+pub fn show(
+    st: &mut State,
+    view: Entity<SettingsView>,
+    _window: &mut Window,
+    _cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let p = st.palette;
 
-pub fn show(ui: &mut egui::Ui, st: &mut State) {
-    page::heading(ui, "About", "shellman replaces everything Explorer does, in one style.");
-
-    page::group(ui, "shellman", |ui| page::row(ui, "shellman Settings", &format!("Version {}", version()), |_| {}));
-
-    page::group(ui, "Updates", |ui| updates(ui, st));
-
-    // Without Explorer these apps only open while Windows' own host for them runs; the desktop
-    // starts and watches it (`app_host`).
-    page::group(ui, "Windows Settings, Calculator and the Store", |ui| {
-        page::row_with(ui, |ui| {
-            ui.add(egui::Label::new(theme::muted("They need Windows' own host, which shellman runs for them.").size(12.5)).wrap());
-        });
-        super::winlink::windows_apps_choice(ui, st);
-    });
-
-    page::group(ui, "Settings folder", folder);
-}
-
-fn folder(ui: &mut egui::Ui) {
-    match shellman_core::config::config_dir() {
-        Some(dir) => {
-            page::row(ui, "Settings folder", &dir.display().to_string(), |ui| {
-                if ui.button("Open settings folder").clicked() {
-                    // It is created by the first save; make sure there is something to open.
-                    let _ = std::fs::create_dir_all(&dir);
-                    // In Files, not whatever the system opens folders with (Explorer).
-                    if !shellman_core::sibling::start_with("files", &[&dir.display().to_string()]) {
-                        shellman_core::fsops::open(&dir);
-                    }
-                }
-            });
-        }
-        None => {
-            page::row(ui, "Settings folder", "Windows did not say where.", |_| {});
+    if let Some(c) = st.about.child.as_mut() {
+        if let Ok(Some(_)) = c.try_wait() {
+            st.about.child = None;
         }
     }
-}
 
-/// The version this build is: `0.2.0` for a release, `0.1.0+1d46382` for a developer build.
-fn version() -> String {
-    shellman_buildinfo::STAMP.split_whitespace().next().unwrap_or(shellman_buildinfo::STAMP).to_string()
-}
-
-fn updates(ui: &mut egui::Ui, st: &mut State) {
-    let detail = "Looks for a new release about 5 minutes after you sign in, then once a day. A release is checked against shellman's signing key before it runs, and is never installed while an app is fullscreen or files are being copied. The apps restart; you are never signed out.";
-    if page::row(ui, "Update automatically", detail, |ui| toggle(ui, &mut st.shell.auto_update, "Update automatically")).changed() {
-        st.save_shell();
+    let state = update::State::load();
+    let outcome = state.outcome;
+    if st.about.seen != Some(outcome) && outcome != Outcome::Working {
+        st.about.seen = Some(outcome);
+        if outcome == Outcome::Failed && !state.detail.is_empty() {
+            st.about.error = Some(state.detail.clone());
+        }
     }
 
-    let Ok(mut c) = CHECK.lock() else { return };
-    // The helper ends by itself; read `update.json` again every second while it runs, else
-    // every few seconds (the session's scheduled check may be writing it).
-    let running = match c.child.as_mut().map(|ch| ch.try_wait()) {
-        Some(Ok(None)) => true,
-        Some(_) => {
-            c.child = None;
-            c.seen = None;
-            false
+    let host_running = app_host::modern_apps_reachable();
+    let running_line = match app_host::running_since() {
+        Some(Some(at)) => {
+            let secs = at.elapsed().map(|d| d.as_secs()).unwrap_or(0);
+            format!("Running ({} ago).", ago(secs))
         }
-        None => false,
+        Some(None) => "Running now.".to_owned(),
+        None if host_running => "Running.".to_owned(),
+        None => "Starts on demand.".to_owned(),
     };
-    let every = if running { Duration::from_secs(1) } else { Duration::from_secs(5) };
-    if c.seen.as_ref().is_none_or(|(t, _)| t.elapsed() >= every) {
-        c.seen = Some((Instant::now(), UpdateState::load()));
-    }
-    ui.ctx().request_repaint_after(every);
-    let state = c.seen.as_ref().map(|(_, s)| s.clone()).unwrap_or_default();
-    // `Working` with no helper holding its mutex was left by one that was killed (at sign-out,
-    // say): not busy, and the line says what it was doing as if it had failed.
-    let live = running || (state.outcome == Outcome::Working && helper_running());
-    let busy = live;
-    let mut state = state;
-    if state.outcome == Outcome::Working && !live {
-        state.outcome = Outcome::Failed;
-        state.detail = "the check was interrupted".into();
-    }
 
-    let line = match &c.error {
-        Some(e) => e.clone(),
-        None if running && state.outcome != Outcome::Working => "Checking…".to_string(),
-        None => state.summary(),
-    };
-    let detail = if state.last_check > 0 && !busy {
-        format!("{line}\nLast checked {}.", ago(shellman_update_core::state::now().saturating_sub(state.last_check)))
+    let info_rows = vec![
+        page::row("shellman", shellman_buildinfo::STAMP, div(), &p).into_any_element(),
+        page::row("Windows' host for modern apps", &running_line, div(), &p).into_any_element(),
+    ];
+
+    let auto = st.shell.auto_update;
+    let status_detail = if let Some(err) = &st.about.error {
+        err.clone()
+    } else if helper_running() || outcome == Outcome::Working {
+        if state.phase.is_empty() {
+            "Checking for updates...".to_owned()
+        } else {
+            format!("Updating: {}...", state.phase)
+        }
     } else {
-        line
+        let now = update::now();
+        let when = if state.last_check > 0 {
+            ago(now.saturating_sub(state.last_check))
+        } else {
+            "never".to_owned()
+        };
+        match outcome {
+            Outcome::Never => "Not checked yet.".to_owned(),
+            Outcome::Working => "Checking...".to_owned(),
+            Outcome::UpToDate => format!("Up to date (checked {when})."),
+            Outcome::Installed => format!("Installed {} (checked {when}). Restart to apply everywhere.", state.version),
+            Outcome::Available => format!("{} is available (checked {when}).", state.version),
+            Outcome::Held => format!("{} ready, waiting: {}", state.version, state.detail),
+            Outcome::Failed => format!("Last check failed ({when}): {}", state.detail),
+            Outcome::NotInstalled => "Not installed by setup; automatic updates do not run.".to_owned(),
+        }
     };
-    // Right to left: the button at the row's end, the spinner before it.
-    page::row(ui, "Check now", &detail, |ui| {
-        if ui.add_enabled(!busy, egui::Button::new("Check now")).clicked() {
-            match start_check() {
-                Ok(child) => {
-                    c.child = Some(child);
-                    c.error = None;
-                    c.seen = None;
+
+    let busy = st.about.child.is_some() || helper_running();
+    let notes_url = if state.page.starts_with("https://") {
+        state.page.clone()
+    } else {
+        shellman_update_core::RELEASES_PAGE.to_string()
+    };
+
+    let update_rows = vec![
+        page::row(
+            "Check for updates automatically",
+            "Checks silently and installs new releases.",
+            page::toggle("about-auto-update", auto, false, &p, {
+                let v = view.clone();
+                move |on, _, cx| {
+                    v.update(cx, |this, cx| {
+                        this.st.shell.auto_update = on;
+                        this.st.save_shell();
+                        cx.notify();
+                    });
                 }
-                Err(e) => c.error = Some(e),
-            }
-        }
-        if busy {
-            ui.spinner();
-        }
-    });
-    let page = if state.page.starts_with("https://") { state.page.clone() } else { shellman_update_core::RELEASES_PAGE.to_string() };
-    page::row(ui, "Release notes", "What changed in each release.", |ui| {
-        if ui.link("Open release notes").on_hover_text(&page).clicked() {
-            open_link(page.clone());
-        }
-    });
+            }),
+            &p,
+        )
+        .into_any_element(),
+        page::row(
+            "Check now",
+            &status_detail,
+            page::action_button(
+                "about-check-now",
+                if busy { "Checking..." } else { "Check now" },
+                false,
+                false,
+                !busy,
+                &p,
+                {
+                    let v = view.clone();
+                    move |_, cx| {
+                        v.update(cx, |this, cx| {
+                            match start_check() {
+                                Ok(child) => {
+                                    this.st.about.child = Some(child);
+                                    this.st.about.error = None;
+                                    this.st.about.seen = None;
+                                }
+                                Err(e) => this.st.about.error = Some(e),
+                            }
+                            cx.notify();
+                        });
+                    }
+                },
+            ),
+            &p,
+        )
+        .into_any_element(),
+        page::row(
+            "Release notes",
+            "What changed in each release.",
+            page::action_button(
+                "about-release-notes",
+                "Open release notes",
+                false,
+                false,
+                true,
+                &p,
+                move |_, _| open_link(notes_url.clone()),
+            ),
+            &p,
+        )
+        .into_any_element(),
+        winlink::windows_apps_choice(st, view.clone()),
+    ];
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(page::group("About", info_rows, &p))
+        .child(page::group("Updates", update_rows, &p))
+        .into_any_element()
 }
 
-/// Start `shellman-update --now` from beside this exe (it installs what it finds, whatever the
-/// switch above says: pressing the button is asking for it).
 fn start_check() -> Result<std::process::Child, String> {
-    let helper = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("shellman-update.exe");
+    let helper = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name("shellman-update.exe");
     if !helper.is_file() {
         return Err("shellman-update.exe is not next to Settings, so it cannot check.".into());
     }
-    std::process::Command::new(&helper).arg("--now").spawn().map_err(|e| format!("Could not start the check: {e}"))
+    std::process::Command::new(&helper)
+        .arg("--now")
+        .spawn()
+        .map_err(|e| format!("Could not start the check: {e}"))
 }
 
-/// Whether a `shellman-update` is running (it holds its named mutex while it runs).
 fn helper_running() -> bool {
     use windows::core::HSTRING;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
-    match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &HSTRING::from(shellman_update_core::state::mutex_name())) } {
+    match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &HSTRING::from(update::mutex_name())) } {
         Ok(h) => {
             unsafe {
                 let _ = CloseHandle(h);
@@ -167,19 +200,14 @@ fn ago(secs: u64) -> String {
     }
 }
 
-/// Open a web page in the default browser, from a thread of its own (ShellExecute may take a
-/// moment).
 fn open_link(link: String) {
     use windows::core::HSTRING;
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    std::thread::spawn(move || {
-        // SAFETY: COM initialised on this thread first; the strings outlive the call.
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            ShellExecuteW(None, &HSTRING::from("open"), &HSTRING::from(link), None, None, SW_SHOWNORMAL);
-        }
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        ShellExecuteW(None, &HSTRING::from("open"), &HSTRING::from(link), None, None, SW_SHOWNORMAL);
     });
 }
 

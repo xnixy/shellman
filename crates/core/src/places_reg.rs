@@ -268,6 +268,18 @@ pub fn read_places() -> Vec<Place> {
 /// closest size inside the file and scales from there, so a multi-size .ico stays crisp at 150%
 /// and 300%.
 pub fn load_icon(spec: &str, px: i32) -> Option<ColorImage> {
+    let (w, h, pixels) = load_icon_rgba(spec, px)?;
+    Some(ColorImage {
+        size: [w, h],
+        pixels: pixels
+            .into_iter()
+            .map(|[r, g, b, a]| egui::Color32::from_rgba_premultiplied(r, g, b, a))
+            .collect(),
+    })
+}
+
+/// Premultiplied `[r, g, b, a]` icon pixels (`px` x `px`) from `path,index` or `@dll,-id`.
+pub fn load_icon_rgba(spec: &str, px: i32) -> Option<(usize, usize, Vec<[u8; 4]>)> {
     let (path, index) = places::split_icon(spec);
     let path = path.trim_start_matches('@');
     let mut file = [0u16; 260];
@@ -291,7 +303,7 @@ pub fn load_icon(spec: &str, px: i32) -> Option<ColorImage> {
 /// Draw the icon over black and over white and work the alpha out from the difference. That
 /// handles icons with a real alpha channel and old mask-only ones alike, which one DrawIconEx
 /// onto a bitmap cannot.
-unsafe fn draw_icon(icon: HICON, px: i32) -> Option<ColorImage> {
+unsafe fn draw_icon(icon: HICON, px: i32) -> Option<(usize, usize, Vec<[u8; 4]>)> {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -329,15 +341,12 @@ unsafe fn draw_icon(icon: HICON, px: i32) -> Option<ColorImage> {
             / 3;
         let a = 255u32.saturating_sub(gap) as u8;
         // `b` is the colour already multiplied by alpha (BGRA order).
-        pixels.push(egui::Color32::from_rgba_premultiplied(b[2], b[1], b[0], a));
+        pixels.push([b[2], b[1], b[0], a]);
     }
-    if pixels.iter().all(|p| p.a() == 0) {
+    if pixels.iter().all(|p| p[3] == 0) {
         return None;
     }
-    Some(ColorImage {
-        size: [px as usize, px as usize],
-        pixels,
-    })
+    Some((px as usize, px as usize, pixels))
 }
 
 // ------------------------------------------------------------------ change notification
@@ -391,6 +400,14 @@ pub struct PlacesWatcher {
 
 impl PlacesWatcher {
     pub fn new(ctx: egui::Context) -> Self {
+        Self::start(Some(ctx))
+    }
+
+    pub fn headless() -> Self {
+        Self::start(None)
+    }
+
+    fn start(ctx: Option<egui::Context>) -> Self {
         let shared = Arc::new(Shared {
             latest: Mutex::new(None),
             stop: AtomicBool::new(false),
@@ -398,7 +415,7 @@ impl PlacesWatcher {
         let stop_event = unsafe { CreateEventW(None, true, false, None) }.map_or(0, |h| h.0 as isize);
         let thread = (stop_event != 0).then(|| {
             let shared = shared.clone();
-            std::thread::spawn(move || run(&shared, stop_event, &ctx))
+            std::thread::spawn(move || run(&shared, stop_event, ctx.as_ref()))
         });
         Self { shared, stop_event, thread }
     }
@@ -427,7 +444,7 @@ impl Drop for PlacesWatcher {
     }
 }
 
-fn run(shared: &Shared, stop_event: isize, ctx: &egui::Context) {
+fn run(shared: &Shared, stop_event: isize, ctx: Option<&egui::Context>) {
     let stop = HANDLE(stop_event as *mut _);
     let events: Vec<HANDLE> = watch_targets()
         .iter()
@@ -441,7 +458,9 @@ fn run(shared: &Shared, stop_event: isize, ctx: &egui::Context) {
         if last.as_ref() != Some(&places) {
             last = Some(places.clone());
             *shared.latest.lock().unwrap() = Some(places);
-            ctx.request_repaint();
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
         }
         // Wait for a change, then until the registry has been quiet for a moment.
         let mut handles = vec![stop];

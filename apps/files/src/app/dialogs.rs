@@ -1,89 +1,16 @@
 //! The modal dialogs: confirm-recycle, the warning before a delete that cannot go to the Recycle
-//! Bin, and the Recycle Bin's two confirmations. Each is a piece of the window's glass of its own
-//! (see `island`), floating over the window's sheet.
+//! Bin, and the Recycle Bin's two confirmations.
 
 use super::actions::Dialog;
-use egui::{Id, Key, RichText};
+use gpui::{
+    div, px, AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled,
+};
 use shellman_core::fsops::Op;
 use shellman_core::recycle_bin;
-use shellman_ui::glass::{content_frame, Island, Style};
-use shellman_ui::theme::{self, colors};
+use shellman_gpui::components::{danger_button, secondary_button};
+use shellman_gpui::Palette;
 use std::path::PathBuf;
-
-/// The dialogs' corner radius.
-const RADIUS: f32 = shellman_ui::theme::shape::DIALOG;
-
-/// Where the open dialog is, for the glass panel.
-fn island_id() -> Id {
-    Id::new("files-dialog-island")
-}
-
-/// The open dialog as a piece of glass, when one is open this frame.
-pub(super) fn island(ctx: &egui::Context) -> Option<Island> {
-    ctx.data_mut(|d| d.remove_temp::<Option<egui::Rect>>(island_id()))
-        .flatten()
-        .map(|r| Island::new(r, RADIUS))
-}
-
-/// Which key answers a confirmation.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Enter {
-    /// Enter confirms.
-    Confirms,
-    /// Enter does nothing: what cannot be undone is not left to a stray keypress.
-    Nothing,
-    /// Enter cancels: Cancel is the default.
-    Cancels,
-}
-
-/// One confirmation in the shared style: a title, a muted line, a red button and Cancel, on
-/// glass. True to go ahead, false to cancel, nothing while it is still open.
-///
-/// The window's glass lies under everything Files draws, so under the dialog there is also the
-/// folder's list: the dialog is filled with the glass's own colour, opaque (as the sheet looks
-/// when Windows composes no glass), so nothing shows through it, and its piece of glass gives it
-/// a shadow and rim.
-fn confirm(ctx: &egui::Context, composed: bool, id: &str, title: &str, note: &str, button: &str, enter: Enter) -> Option<bool> {
-    let c = colors();
-    let style = Style::from_theme(RADIUS);
-    let solid = content_frame(false, &style);
-    let frame = solid
-        .fill(theme::with_alpha(solid.fill, 255))
-        .corner_radius(RADIUS as u8)
-        .inner_margin(egui::Margin::same(22));
-    let modal = egui::Modal::new(Id::new(id))
-        .frame(frame)
-        .show(ctx, |ui| {
-            ui.set_width(400.0);
-            ui.label(RichText::new(title).size(16.0).strong().color(c.text));
-            ui.add_space(4.0);
-            ui.label(RichText::new(note).color(c.text));
-            ui.add_space(14.0);
-            let mut result = None;
-            ui.horizontal(|ui| {
-                if ui.add(theme::danger_button(button)).clicked() {
-                    result = Some(true);
-                }
-                let cancel = ui.button("Cancel");
-                if enter == Enter::Cancels && !ui.memory(|m| m.focused().is_some()) {
-                    cancel.request_focus();
-                }
-                if cancel.clicked() {
-                    result = Some(false);
-                }
-            });
-            match enter {
-                Enter::Confirms if ui.input(|i| i.key_pressed(Key::Enter)) => result = result.or(Some(true)),
-                Enter::Cancels if ui.input(|i| i.key_pressed(Key::Enter)) => result = result.or(Some(false)),
-                _ => {}
-            }
-            result
-        });
-    if composed {
-        ctx.data_mut(|d| d.insert_temp(island_id(), Some(modal.response.rect)));
-    }
-    modal.inner.or(modal.should_close().then_some(false))
-}
 
 /// What the warning before a permanent delete says: its title, its line, and its button.
 pub(super) fn permanent_text(paths: &[PathBuf], doomed: &[PathBuf]) -> (String, String, &'static str) {
@@ -107,16 +34,57 @@ pub(super) fn permanent_text(paths: &[PathBuf], doomed: &[PathBuf]) -> (String, 
     (title, note, "Delete permanently")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DialogEnter {
+    Confirms,
+    Cancels,
+    Nothing,
+}
+
 impl super::FileMan {
-    pub(super) fn dialogs(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = self.dialog.take() else {
-            return;
+    pub(super) fn confirm_dialog_key(&mut self, enter: bool, escape: bool) -> bool {
+        let Some(dialog) = &self.dialog else { return false };
+        let behavior = match dialog {
+            Dialog::Recycle(_) => DialogEnter::Confirms,
+            Dialog::Permanent { .. } => DialogEnter::Cancels,
+            Dialog::BinDelete(..) | Dialog::BinEmpty(_) => DialogEnter::Nothing,
         };
-        let composed = self.panel.as_ref().is_some_and(|p| p.composed());
-        let mut keep = true;
-        match &dialog {
+        if escape {
+            self.dialog = None;
+            return true;
+        }
+        if enter {
+            match behavior {
+                DialogEnter::Confirms => {
+                    self.accept_dialog();
+                    return true;
+                }
+                DialogEnter::Cancels => {
+                    self.dialog = None;
+                    return true;
+                }
+                DialogEnter::Nothing => {}
+            }
+        }
+        false
+    }
+
+    pub(super) fn accept_dialog(&mut self) {
+        let Some(dialog) = self.dialog.take() else { return };
+        match dialog {
+            Dialog::Recycle(paths) => self.run_op(Op::Recycle, "Delete", paths, None),
+            Dialog::Permanent { paths, .. } => self.run_op(Op::RecycleOrDelete, "Delete", paths, None),
+            Dialog::BinDelete(handles, _) => self.bin_delete(handles),
+            Dialog::BinEmpty(_) => self.bin_empty(),
+        }
+    }
+}
+
+impl super::FilesView {
+    pub(super) fn render_dialog(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let dialog = self.app.dialog.as_ref()?;
+        let (title, note, confirm_label) = match dialog {
             Dialog::Recycle(paths) => {
-                let paths = paths.clone();
                 let title = if paths.len() == 1 {
                     format!(
                         "Move \"{}\" to the Recycle Bin?",
@@ -125,46 +93,88 @@ impl super::FileMan {
                 } else {
                     format!("Move {} items to the Recycle Bin?", paths.len())
                 };
-                let note = "You can restore them from the Recycle Bin.";
-                if let Some(yes) = confirm(ctx, composed, "recycle", &title, note, "Move to Recycle Bin", Enter::Confirms) {
-                    keep = false;
-                    if yes {
-                        self.run_op(Op::Recycle, "Delete", paths, None);
-                    }
-                }
+                (title, "You can restore them from the Recycle Bin.".to_owned(), "Move to Recycle Bin")
             }
-            Dialog::Permanent { paths, doomed } => {
-                let (title, note, button) = permanent_text(paths, doomed);
-                if let Some(yes) = confirm(ctx, composed, "permanent", &title, &note, button, Enter::Cancels) {
-                    keep = false;
-                    if yes {
-                        self.run_op(Op::RecycleOrDelete, "Delete", paths.clone(), None);
-                    }
-                }
-            }
-            Dialog::BinDelete(handles, names) => {
-                let title = super::bin::delete_title(names);
-                let note = "This can't be undone.";
-                if let Some(yes) = confirm(ctx, composed, "bin-delete", &title, note, "Delete permanently", Enter::Nothing) {
-                    keep = false;
-                    if yes {
-                        self.bin_delete(handles.clone());
-                    }
-                }
-            }
-            Dialog::BinEmpty(state) => {
-                let note = format!("{}. This can't be undone.", recycle_bin::summary(*state));
-                if let Some(yes) = confirm(ctx, composed, "bin-empty", "Empty the Recycle Bin?", &note, "Empty Recycle Bin", Enter::Nothing) {
-                    keep = false;
-                    if yes {
-                        self.bin_empty();
-                    }
-                }
-            }
-        }
-        if keep {
-            self.dialog = Some(dialog);
-        }
+            Dialog::Permanent { paths, doomed } => permanent_text(paths, doomed),
+            Dialog::BinDelete(_, names) => (super::bin::delete_title(names), "This can't be undone.".to_owned(), "Delete permanently"),
+            Dialog::BinEmpty(state) => (
+                "Empty the Recycle Bin?".to_owned(),
+                format!("{}. This can't be undone.", recycle_bin::summary(*state)),
+                "Empty Recycle Bin",
+            ),
+        };
+
+        let confirm_btn = danger_button(
+            "dialog-confirm",
+            confirm_label,
+            false,
+            p,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.app.accept_dialog();
+                cx.notify();
+            }),
+        );
+        let cancel_btn = secondary_button(
+            "dialog-cancel",
+            "Cancel",
+            false,
+            p,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.app.dialog = None;
+                cx.notify();
+            }),
+        );
+
+        let modal = div()
+            .id("files-dialog-card")
+            .w(px(440.0))
+            .rounded(px(shellman_ui::theme::shape::DIALOG))
+            .bg(p.card)
+            .border_1()
+            .border_color(if p.high_contrast { p.text } else { p.border_strong })
+            .p(px(22.0))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .child(
+                div()
+                    .text_size(px(16.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(p.text)
+                    .child(title),
+            )
+            .child(div().text_size(px(13.0)).text_color(p.subtext).child(note))
+            .child(
+                div()
+                    .mt(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(confirm_btn)
+                    .child(cancel_btn),
+            );
+
+        Some(
+            div()
+                .id("files-dialog-scrim")
+                .absolute()
+                .inset_0()
+                .bg(p.modal_scrim)
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.app.dialog = None;
+                    cx.notify();
+                }))
+                .child(modal)
+                .into_any_element(),
+        )
     }
 }
 

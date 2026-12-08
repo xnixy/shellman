@@ -454,10 +454,9 @@ fn paint_label(ui: &egui::Ui, scene: &Scene, named: Option<(String, f32)>, ink: 
     let rect = metrics::label_rect(center, galley.size().x, scene.glass.top(), window_w);
     // Rises a couple of points as it appears.
     let rect = rect.translate(egui::vec2(0.0, 3.0 * (1.0 - shown)));
-    // Glasshouse's tooltip: the popover surface inside a hairline, with a soft shadow (none in
-    // high contrast, where the hairline is the text colour and does the work).
+    // Glasshouse's pill tooltip: popover surface inside a hairline, with soft shadow and top rim.
     let c = colors();
-    let radius = shape::corner(shape::TOOLTIP);
+    let radius = shape::pill(rect);
     if !c.high_contrast {
         let shadow = egui::epaint::Shadow { offset: [0, 1], blur: 6, spread: 0, color: c.shadow.gamma_multiply(shown) };
         ui.painter().add(shadow.as_shape(rect, radius));

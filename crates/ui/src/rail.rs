@@ -288,18 +288,18 @@ pub fn show_in(
         crate::access::describe(&resp, || egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, !row.dim, current, row.label.as_ref()));
         let round = crate::theme::shape::NAV_ROW;
         crate::theme::focus_ring(ui, &resp, cell, round);
-        // Glasshouse's sidebar: the open page in the soft field fill, never the accent.
-        let (fill, fg) = if c.high_contrast {
-            if current { (c.accent_fill, c.on_accent) } else { (Color32::TRANSPARENT, c.text) }
+        // Guesthouse sidebar: accent_bg + 1 pt accent_border when active.
+        let (fill, stroke, fg) = if c.high_contrast {
+            if current { (c.accent_fill, egui::Stroke::NONE, c.on_accent) } else { (Color32::TRANSPARENT, egui::Stroke::NONE, c.text) }
         } else if current {
-            (c.field, c.text)
+            (c.accent_bg, egui::Stroke::new(1.0_f32, c.accent_border), c.text)
         } else if resp.hovered() {
-            (hover, c.text)
+            (hover, egui::Stroke::NONE, c.text)
         } else {
-            (Color32::TRANSPARENT, c.muted)
+            (Color32::TRANSPARENT, egui::Stroke::NONE, c.muted)
         };
         let fade = |col: Color32| if row.dim { col.gamma_multiply(0.4) } else { col };
-        ui.painter().rect_filled(cell, round, fill);
+        ui.painter().rect(cell, round, fill, stroke, egui::StrokeKind::Inside);
         crate::theme::contrast_outline(ui, cell, round, resp.hovered(), false);
         let icon_at = if wide { pos2(cell.left() + ROW_PAD + ICON_COL / 2.0 - 4.0, cell.center().y) } else { cell.center() };
         paint_icon(ui, &row.icon, icon_at, fade(fg));

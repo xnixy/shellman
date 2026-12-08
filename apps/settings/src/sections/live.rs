@@ -28,13 +28,12 @@ impl<S, J> Default for Live<S, J> {
 
 impl<S: Send + 'static, J: Send + 'static> Live<S, J> {
     /// Start the worker (once) and ask for a first reading.
-    pub fn start(&mut self, ctx: &egui::Context, mut read: Read<S>, mut write: Write<J>) {
+    pub fn start(&mut self, mut read: Read<S>, mut write: Write<J>) {
         if self.jobs.is_some() {
             return;
         }
         let (jobs, rx) = channel::<Option<J>>();
         let (tx, out) = channel();
-        let ctx = ctx.clone();
         std::thread::spawn(move || {
             // Some readings ask WinRT (package names).
             // SAFETY: plain COM set-up for this thread.
@@ -56,7 +55,6 @@ impl<S: Send + 'static, J: Send + 'static> Live<S, J> {
                 if tx.send((read(), notice)).is_err() {
                     break;
                 }
-                ctx.request_repaint();
             }
         });
         self.jobs = Some(jobs);
@@ -71,23 +69,25 @@ impl<S: Send + 'static, J: Send + 'static> Live<S, J> {
         self.asked = Some(Instant::now());
     }
 
-    /// Take what the worker read.
-    pub fn poll(&mut self) {
-        let Some(out) = &self.out else { return };
+    /// Take what the worker read. Returns true if an update arrived.
+    pub fn poll(&mut self) -> bool {
+        let Some(out) = &self.out else { return false };
+        let mut changed = false;
         while let Ok((s, notice)) = out.try_recv() {
             self.shown = Some(s);
             if notice.is_some() {
                 self.notice = notice;
             }
+            changed = true;
         }
+        changed
     }
 
     /// Read again every `every` while the page shows, so a change made elsewhere shows too.
-    pub fn refresh_every(&mut self, ctx: &egui::Context, every: Duration) {
+    pub fn refresh_every(&mut self, every: Duration) {
         if self.asked.is_some_and(|t| t.elapsed() >= every) {
             self.ask();
         }
-        ctx.request_repaint_after(every);
     }
 
     /// Make a change on the worker; `expect` is what the page shows until Windows answers.

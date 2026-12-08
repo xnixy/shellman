@@ -15,7 +15,7 @@ const BLINK_FOR: Duration = Duration::from_secs(15);
 #[derive(Clone, PartialEq)]
 pub struct Drawn {
     light: bool,
-    accent: egui::Color32,
+    accent: [u8; 3],
     /// The window has the focus and this is the focused pane (a solid, blinking cursor).
     focused: bool,
     pane: u64,
@@ -44,7 +44,7 @@ impl View {
     }
 
     /// The blink's phase now, and when it next changes (None when it does not blink now).
-    fn blink_phase(&self, blinking: bool) -> (bool, Option<Duration>) {
+    pub(super) fn blink_phase(&self, blinking: bool) -> (bool, Option<Duration>) {
         let since = self.blink_epoch.elapsed();
         if !blinking || since >= BLINK_FOR {
             return (true, None);
@@ -75,7 +75,7 @@ impl super::TerminalApp {
     /// its grid, its size, the look, the blink or the hover changed. Only the focused pane has
     /// a solid, blinking cursor, the hovered link and find's marks. Returns how many rows went
     /// to the GPU.
-    pub(super) fn redraw_if_changed(&mut self, ctx: &egui::Context, i: usize) -> usize {
+    pub(super) fn redraw_if_changed(&mut self, i: usize) -> usize {
         let c = colors();
         let tab = self.tabs.current();
         let is_focus = i == tab.panes.focus();
@@ -87,17 +87,16 @@ impl super::TerminalApp {
             self.view.restart_blink();
         }
         let slot = &mut self.slots[i];
-        let (cursor_on, next) = if is_focus { self.view.blink_phase(slot.frame.blinking) } else { (true, None) };
-        if let Some(next) = next {
-            ctx.request_repaint_after(next);
-        }
+        let mut frame = slot.frame.borrow_mut();
+        let (cursor_on, _) = if is_focus { self.view.blink_phase(frame.blinking) } else { (true, None) };
         let hover = if is_focus { self.view.hover.clone() } else { Hover::None };
         let find_gen = if is_focus { self.find.generation } else { 0 };
-        let with = Drawn { light: c.light, accent: c.accent, focused, pane: pane.id, cursor_on, hover: hover.clone(), find: find_gen };
-        if !dirty && slot.drawn.as_ref() == Some(&with) && slot.frame.cols != 0 {
+        let accent = [c.accent.r(), c.accent.g(), c.accent.b()];
+        let with = Drawn { light: c.light, accent, focused, pane: pane.id, cursor_on, hover: hover.clone(), find: find_gen };
+        if !dirty && slot.drawn.as_ref() == Some(&with) && frame.cols != 0 {
             return 0;
         }
-        let rgb = |c: egui::Color32| [c.r(), c.g(), c.b()];
+        let rgb = |col: shellman_ui::theme::Color32| [col.r(), col.g(), col.b()];
         let scheme = Scheme::from_name(&self.config.color_scheme);
         let palette = Palette::scheme(scheme, c.light, rgb(c.text), rgb(c.bg));
         let mut look = Look {
@@ -114,22 +113,16 @@ impl super::TerminalApp {
             pane.session.set_colours(Colours { palette, cursor: look.cursor });
         }
         slot.drawn = Some(with);
-        let was_blinking = slot.frame.blinking;
         let find = &mut self.find;
-        let frame = &mut slot.frame;
         pane.session.with_term(|term| {
             if is_focus {
                 look.find = find.highlight(term);
             }
-            snapshot::take(term, &look, frame)
+            snapshot::take(term, &look, &mut frame)
         });
-        if is_focus && slot.frame.blinking && !was_blinking {
-            // It just started to blink: the timer starts now.
-            if let (_, Some(next)) = self.view.blink_phase(true) {
-                ctx.request_repaint_after(next);
-            }
-        }
-        slot.renderer.prepare(&slot.frame)
+        let rows = slot.renderer.prepare(&frame);
+        slot.renderer.clear_pending_gpu();
+        rows
     }
 
     /// Zoom by `steps` points (Ctrl and the wheel, Ctrl+plus/minus); None goes back to the

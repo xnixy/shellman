@@ -1,147 +1,220 @@
 //! The This PC page: the drives, as cards laid out in as many columns as fit.
 
 use super::actions::Action;
+use super::dnd::{self, Dest};
+use super::geom::{pos2, vec2, Rect};
 use super::tab::Loc;
-use egui::{Align2, FontId, Id, Rect, ScrollArea, Sense, Ui, Vec2};
+use gpui::{
+    canvas, div, px, AnyElement, Context, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+};
 use shellman_core::fsops;
-use shellman_ui::theme::{self, colors, glyph, icon_font, shape};
-use shellman_ui::widgets::draw_text;
+use shellman_gpui::Palette;
+use shellman_ui::theme::{glyph, shape};
+use std::path::PathBuf;
 
 const CARD_MIN_W: f32 = 250.0;
 const CARD_H: f32 = 76.0;
 const GAP: f32 = 12.0;
 
-impl super::FileMan {
-    pub(super) fn pc_page(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        let out = ScrollArea::vertical().show(ui, |ui| {
-            ui.add_space(8.0);
-            ui.label(theme::group_heading("Drives"));
-            ui.add_space(4.0);
-            // Same column rule as the icons view: whole cards per line, stretched to fill it.
-            // Wrapping layouts neither wrapped these cards nor top-aligned them.
-            let width = ui.available_width();
-            let cols = (((width + GAP) / (CARD_MIN_W + GAP)).floor() as usize).max(1);
-            let card_w = (width + GAP) / cols as f32 - GAP;
-            ui.spacing_mut().item_spacing.y = GAP;
-            for (line, drives) in self.drives.chunks(cols).enumerate() {
-                let (_, row) = ui.allocate_space(Vec2::new(width, CARD_H));
-                for (col, d) in drives.iter().enumerate() {
-                    let rect = Rect::from_min_size(
-                        row.min + Vec2::new(col as f32 * (card_w + GAP), 0.0),
-                        Vec2::new(card_w, CARD_H),
-                    );
-                    let resp = ui.interact(rect, Id::new(("drive", line, col)), Sense::click());
-                    let spoken = match d.total > 0 {
-                        true => format!("{}, {} free of {}", d.title(), shellman_core::fsops::format_size(d.free), shellman_core::fsops::format_size(d.total)),
-                        false => d.title(),
-                    };
-                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &spoken));
-                    theme::focus_ring(ui, &resp, rect, shape::TILE);
-                    super::dnd::zone(ui, rect, super::dnd::Dest::Dir(d.root.clone()), shape::TILE);
-                    tile_back(ui, rect, resp.hovered());
-                    drive_card(ui, rect, glyph::DRIVE, &d.title(), (d.total > 0).then_some((d.free, d.total)));
-                    if resp.clicked() {
-                        actions.push(Action::Navigate(Loc::Dir(d.root.clone())));
-                    }
-                    if resp.middle_clicked() {
-                        actions.push(Action::NewTab(Loc::Dir(d.root.clone())));
-                    }
-                }
+impl super::FilesView {
+    pub(super) fn pc_page(
+        &mut self,
+        width: f32,
+        p: &Palette,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cols = (((width + GAP) / (CARD_MIN_W + GAP)).floor() as usize).max(1);
+        let card_w = ((width + GAP) / cols as f32 - GAP).max(160.0);
+
+        let mut content = div()
+            .w_full()
+            .py(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(GAP));
+
+        content = content.child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(p.muted)
+                .child("Drives"),
+        );
+
+        for (line, drives) in self.app.drives.chunks(cols).enumerate() {
+            let mut row = div().flex().items_center().gap(px(GAP));
+            for (col, d) in drives.iter().enumerate() {
+                let space = (d.total > 0).then_some((d.free, d.total));
+                row = row.child(self.pc_card(
+                    format!("drive-{line}-{col}"),
+                    glyph::DRIVE,
+                    d.title(),
+                    d.root.clone(),
+                    space,
+                    card_w,
+                    p,
+                    cx,
+                ));
             }
-            // WSL's distributions, as cards without a usage bar: asking for their space would
-            // start them.
-            if !self.linux.is_empty() {
-                ui.add_space(8.0);
-                ui.label(theme::group_heading("Linux"));
-                ui.add_space(4.0);
-                ui.spacing_mut().item_spacing.y = GAP;
-                for (line, distros) in self.linux.chunks(cols).enumerate() {
-                    let (_, row) = ui.allocate_space(Vec2::new(width, CARD_H));
-                    for (col, d) in distros.iter().enumerate() {
-                        let rect = Rect::from_min_size(
-                            row.min + Vec2::new(col as f32 * (card_w + GAP), 0.0),
-                            Vec2::new(card_w, CARD_H),
+            content = content.child(row);
+        }
+
+        if !self.app.linux.is_empty() {
+            content = content.child(
+                div()
+                    .mt(px(8.0))
+                    .text_size(px(12.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(p.muted)
+                    .child("Linux"),
+            );
+            for (line, distros) in self.app.linux.chunks(cols).enumerate() {
+                let mut row = div().flex().items_center().gap(px(GAP));
+                for (col, d) in distros.iter().enumerate() {
+                    row = row.child(self.pc_card(
+                        format!("linux-{line}-{col}"),
+                        glyph::LINUX,
+                        d.name.clone(),
+                        d.root.clone(),
+                        None,
+                        card_w,
+                        p,
+                        cx,
+                    ));
+                }
+                content = content.child(row);
+            }
+        }
+
+        div()
+            .id("pc-scroll")
+            .flex_1()
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.pc_scroll)
+            .child(content)
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pc_card(
+        &self,
+        id: String,
+        icon: char,
+        name: String,
+        root: PathBuf,
+        space: Option<(u64, u64)>,
+        width: f32,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut inner = div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .font_family("Segoe Fluent Icons")
+                            .text_size(px(24.0))
+                            .text_color(p.accent_text)
+                            .child(icon.to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(14.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(p.text)
+                            .child(name),
+                    ),
+            );
+
+        if let Some((free, total)) = space {
+            let used = (1.0 - free as f32 / total as f32).clamp(0.0, 1.0);
+            let bar_col = if used > 0.9 { p.danger } else { p.accent };
+            let free_text = format!(
+                "{} free of {}",
+                fsops::format_size(free),
+                fsops::format_size(total)
+            );
+            inner = inner
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(4.0))
+                        .rounded(px(2.0))
+                        .bg(p.surface0)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(used))
+                                .rounded(px(2.0))
+                                .bg(bar_col),
+                        ),
+                )
+                .child(div().text_size(px(11.5)).text_color(p.muted).child(free_text));
+        }
+
+        let r_click = root.clone();
+        let r_mid = root.clone();
+        let mut card = div()
+            .id(SharedString::from(id))
+            .w(px(width))
+            .h(px(CARD_H))
+            .rounded(px(shape::TILE))
+            .px(px(16.0))
+            .bg(p.card)
+            .border_1()
+            .border_color(if p.high_contrast { p.text } else { p.border })
+            .hover(|s| s.bg(p.surface0))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        dnd::zone(
+                            Rect::from_min_size(
+                                pos2(f32::from(bounds.origin.x), f32::from(bounds.origin.y)),
+                                vec2(f32::from(bounds.size.width), f32::from(bounds.size.height)),
+                            ),
+                            Dest::Dir(root.clone()),
+                            shape::TILE,
                         );
-                        let resp = ui.interact(rect, Id::new(("linux", line, col)), Sense::click());
-                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{} (Linux)", d.name)));
-                        theme::focus_ring(ui, &resp, rect, shape::TILE);
-                        super::dnd::zone(ui, rect, super::dnd::Dest::Dir(d.root.clone()), shape::TILE);
-                        tile_back(ui, rect, resp.hovered());
-                        drive_card(ui, rect, glyph::LINUX, &d.name, None);
-                        if resp.clicked() {
-                            actions.push(Action::Navigate(Loc::Dir(d.root.clone())));
-                        }
-                        if resp.middle_clicked() {
-                            actions.push(Action::NewTab(Loc::Dir(d.root.clone())));
-                        }
-                    }
-                }
-            }
-        });
-        shellman_ui::widgets::name_scroll_bar(ui.ctx(), &out, "This PC");
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(inner)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.queue_action(Action::Navigate(Loc::Dir(r_click.clone())));
+            }))
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.queue_action(Action::NewTab(Loc::Dir(r_mid.clone())));
+                }),
+            );
+        if p.high_contrast {
+            card = card.border_color(p.text);
+        }
+        card.into_any_element()
     }
-}
-
-/// A card's back: a tile in the control fill, deeper under the pointer. In high contrast the
-/// fill is the window colour, so the outline goes on after it.
-fn tile_back(ui: &Ui, rect: Rect, hovered: bool) {
-    let c = colors();
-    let fill = if hovered { c.control_hover } else { c.control };
-    ui.painter().rect_filled(rect, shape::TILE, fill);
-    if c.high_contrast {
-        ui.painter().rect_stroke(rect, shape::TILE, egui::Stroke::new(1.0_f32, c.text), egui::StrokeKind::Inside);
-    }
-}
-
-/// The inside of one card: icon and name, then, when the space is known (`free`, `total`), a
-/// usage bar the width of the card and the free space under it.
-fn drive_card(ui: &Ui, rect: Rect, icon: char, name: &str, space: Option<(u64, u64)>) {
-    let c = colors();
-    let inner = rect.shrink2(Vec2::new(16.0, 0.0));
-    let title_y = if space.is_some() {
-        rect.top() + 24.0
-    } else {
-        rect.center().y
-    };
-    ui.painter().text(
-        egui::pos2(inner.left() + 13.0, title_y),
-        Align2::CENTER_CENTER,
-        icon,
-        icon_font(26.0),
-        c.accent_text,
-    );
-    let title = Rect::from_min_max(
-        egui::pos2(inner.left() + 38.0, title_y - 10.0),
-        egui::pos2(inner.right(), title_y + 10.0),
-    );
-    draw_text(
-        ui,
-        title,
-        name,
-        FontId::proportional(14.5),
-        c.text,
-        false,
-    );
-    let Some((free, total)) = space else { return };
-    let used = (1.0 - free as f32 / total as f32).clamp(0.0, 1.0);
-    let bar = Rect::from_min_size(
-        egui::pos2(inner.left(), rect.top() + 44.0),
-        Vec2::new(inner.width(), 4.0),
-    );
-    let mut fill = bar;
-    fill.set_width(bar.width() * used);
-    let col = if used > 0.9 { c.danger } else { c.accent_fill };
-    let p = ui.painter();
-    p.rect_filled(bar, shape::pill(bar), c.track);
-    p.rect_filled(fill, shape::pill(fill), col);
-    let free = format!(
-        "{} free of {}",
-        fsops::format_size(free),
-        fsops::format_size(total)
-    );
-    let line = Rect::from_min_max(
-        egui::pos2(inner.left(), bar.bottom() + 4.0),
-        egui::pos2(inner.right(), bar.bottom() + 20.0),
-    );
-    draw_text(ui, line, &free, FontId::proportional(12.0), c.muted, false);
 }

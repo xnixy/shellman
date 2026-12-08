@@ -249,21 +249,47 @@ fn worker(queue: Queue, tx: Sender<(Key, Option<ColorImage>)>, ctx: egui::Contex
             (false, true) => LARGE_PX,
             (false, false) => SMALL_PX,
         };
-        // The shell cannot draw SVG, which is what icon packs mostly hold. Those are drawn square
-        // and whole, not cropped: a pack's icons are meant to sit in one grid.
-        let image = if crate::icon_pack::raster::is_svg(&key.0) {
-            crate::icon_pack::raster::svg_file(&key.0, px as u32)
-        } else {
-            // A cloud file whose content is not here: only what the thumbnail cache already has,
-            // so a preview (or a program's icon) never downloads the file.
-            let cached_only = crate::fsops::not_local(&key.0);
-            shell_image_as(&key.0, px, image_flags(cached_only)).map(|i| if trim { crop_to_opaque(i) } else { i })
-        };
+        let image = load_path_image(&key.0, px, trim);
         if tx.send((key, image)).is_err() {
             return;
         }
         ctx.request_repaint();
     }
+}
+
+/// Loads `path` (SVG or shell thumbnail/icon) into an `egui::ColorImage`.
+/// Must be called on an STA thread when hitting the Windows shell.
+fn load_path_image(path: &Path, px: i32, trim: bool) -> Option<ColorImage> {
+    if crate::icon_pack::raster::is_svg(path) {
+        crate::icon_pack::raster::svg_file(path, px as u32)
+    } else {
+        let cached_only = crate::fsops::not_local(path);
+        shell_image_as(path, px, image_flags(cached_only)).map(|i| if trim { crop_to_opaque(i) } else { i })
+    }
+}
+
+/// Extracts `(width, height, rgba_bytes)` for `path` (unmultiplied RGBA where alpha is nonzero).
+/// Intended for GPUI background icon/thumbnail workers running on a COM STA thread.
+pub fn extract_path_rgba(path: &Path, large: bool, trim: bool) -> Option<(u32, u32, Vec<u8>)> {
+    let px = match (trim, large) {
+        (true, _) => JUMBO_PX,
+        (false, true) => LARGE_PX,
+        (false, false) => SMALL_PX,
+    };
+    let img = load_path_image(path, px, trim)?;
+    let [w, h] = img.size;
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for c in img.pixels {
+        let [mut r, mut g, mut b, a] = c.to_array();
+        if a > 0 && a < 255 {
+            let a16 = a as u16;
+            r = ((r as u16 * 255) / a16).min(255) as u8;
+            g = ((g as u16 * 255) / a16).min(255) as u8;
+            b = ((b as u16 * 255) / a16).min(255) as u8;
+        }
+        rgba.extend_from_slice(&[r, g, b, a]);
+    }
+    Some((w as u32, h as u32, rgba))
 }
 
 /// The shell's image for a file: a preview where there is one, else the file's own icon. The

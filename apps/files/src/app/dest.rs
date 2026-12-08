@@ -5,11 +5,11 @@
 //! progress and undo.
 
 use super::actions::Action;
+use super::geom::Rect;
 use super::menu::item;
+use super::popup::{Anchor, Entry};
 use super::Msg;
-use egui::Rect;
 use shellman_core::fsops::Op;
-use shellman_ui::menu::popup::{Anchor, Entry};
 use shellman_ui::theme::glyph;
 use std::path::{Path, PathBuf};
 
@@ -102,7 +102,7 @@ impl super::FileMan {
         places.extend(self.settings.pins.iter().cloned());
         let list = offered(&self.settings.recent_dests, &places, Path::is_dir);
         let key = if op == Op::Move { "move-to" } else { "copy-to" };
-        super::menu::request(Anchor::over(&self.ctx, anchor), key, dest_entries(op, count, &list));
+        super::menu::request(Anchor::over(anchor), key, dest_entries(op, count, &list));
     }
     pub(super) fn selected_paths(&self) -> Vec<PathBuf> {
         self.tabs[self.active].selection().into_iter().map(|e| e.path).collect()
@@ -146,7 +146,7 @@ impl super::FileMan {
             self.toast(format!("Couldn't open the folder picker: {e}"));
             return;
         }
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let tx = self.tx.clone();
         std::thread::spawn(move || {
             let response = shellman_pick::response_path(&path);
             let _ = std::fs::remove_file(&response);
@@ -162,7 +162,6 @@ impl super::FileMan {
             }
             if let Some(dest) = dest {
                 let _ = tx.send(Msg::Chosen { op, items, dest });
-                ctx.request_repaint();
             }
         });
     }

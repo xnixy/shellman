@@ -188,13 +188,11 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, name: &str) -> egui::Response {
     resp
 }
 
-/// A switch's track: Glasshouse's 40x22 pill, its knob 3 pt in from the ends.
-pub const SWITCH: Vec2 = Vec2::new(40.0, 22.0);
+/// A switch's track: Guesthouse's 38x22 pill, its knob 3 pt in from the ends.
+pub const SWITCH: Vec2 = Vec2::new(38.0, 22.0);
 const KNOB_INSET: f32 = 3.0;
 
-/// Off: the field fill with a hairline and a grey knob. On: the accent with an `on_accent` knob
-/// (a white knob would vanish on a light accent). The knob slides as it flips and swells a little
-/// under the pointer. In high contrast: outlined, Windows' own pairs.
+/// Off: `surface1` track with a `text` knob. On: `accent_fill` track with an `on_accent` knob.
 pub fn paint_switch(ui: &Ui, track: Rect, id: Id, on: bool, hovered: bool) {
     let c = colors();
     let t = ui.ctx().animate_bool_responsive(id, on);
@@ -210,12 +208,12 @@ pub fn paint_switch(ui: &Ui, track: Rect, id: Id, on: bool, hovered: bool) {
         p.circle_filled(egui::pos2(x, track.center().y), knob_r - 1.0, knob);
         return;
     }
-    let off = c.track;
+    let off = c.surface1;
     p.rect_filled(track, round, theme::mix(off, c.accent_fill, t));
     if t < 1.0 {
         p.rect_stroke(track, round, egui::Stroke::new(1.0_f32, theme::with_alpha(c.hairline, ((1.0 - t) * c.hairline.a() as f32) as u8)), egui::StrokeKind::Inside);
     }
-    p.circle_filled(egui::pos2(x, track.center().y), knob_r, theme::mix(c.muted, c.on_accent, t));
+    p.circle_filled(egui::pos2(x, track.center().y), knob_r, theme::mix(c.text, c.on_accent, t));
 }
 
 /// One line of text in a box, cut with an ellipsis when it does not fit.

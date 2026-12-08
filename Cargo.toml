@@ -10,6 +10,7 @@ license = "GPL-3.0-or-later"
 dirs = "6"
 eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence"] }
 egui = "0.31"
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit"] }
 # Pasted pictures are written as PNG (already built for eframe's icons).
 png = "0.18"
 raw-window-handle = "0.6"
@@ -17,9 +18,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 shellman-buildinfo = { path = "crates/buildinfo" }
 shellman-core = { path = "crates/core" }
+shellman-gpui = { path = "crates/gpui-ui" }
 shellman-icons = { path = "crates/icons" }
 shellman-pick = { path = "crates/pick" }
 shellman-ui = { path = "crates/ui" }
+unicode-segmentation = "1"
 # The `implement` and `interface` macros (COM callbacks, IPolicyConfig) name this crate directly.
 windows-core = "0.61"
 # The async types the Store package calls return (their progress handler is named here).

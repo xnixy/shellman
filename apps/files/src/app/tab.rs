@@ -62,7 +62,7 @@ impl Only {
 /// and what was selected before it, kept when Ctrl was held.
 #[derive(Clone, Debug)]
 pub(super) struct Band {
-    pub(super) from: egui::Pos2,
+    pub(super) from: super::geom::Pos2,
     pub(super) before: std::collections::BTreeSet<usize>,
     pub(super) add: bool,
 }
@@ -112,7 +112,7 @@ pub(super) struct Tab {
     /// A rectangle being dragged out over the items to select them.
     pub(super) band: Option<Band>,
     /// Where the scrolled view showed, on screen, last frame: rubber band coordinates start here.
-    pub(super) view_rect: egui::Rect,
+    pub(super) view_rect: super::geom::Rect,
     /// A scroll the rubber band asked for, applied in the next frame.
     pub(super) scroll_to: Option<f32>,
     /// Every entry index, sorted by `sorted_for`. Typing in the filter only walks this, so a
@@ -157,7 +157,7 @@ impl Tab {
             sort_before_bin: None,
             only: None,
             band: None,
-            view_rect: egui::Rect::NOTHING,
+            view_rect: super::geom::Rect::NOTHING,
             scroll_to: None,
             order: Vec::new(),
             sorted_for: None,

@@ -1,27 +1,24 @@
-//! Sound: the outputs and microphones with the default marked, the chosen device's volume, mute,
-//! format and (for outputs) spatial sound, the input meter, the volume mixer, and a way into the
-//! classic Sound applet. All audio work is done by a worker (`SoundPage`); the page only draws
-//! what it last published and sends it what was asked.
+//! Sound: outputs and microphones, per-device volume, mute, balance, format, spatial sound,
+//! live input meter, volume mixer, and link to classic Sound applet.
 
-use shellman_ui::menu::dropdown::dropdown;
 use super::sound_mixer;
 use super::sound_rows::{device_row, disabled_row, link_row, meter_bar, volume_row};
+use crate::app::SettingsView;
 use crate::page;
 use crate::state::State;
-use shellman_core::system::sound_choices::{self, Choices, FormatControl};
+use gpui::{div, px, AnyElement, Context, Entity, IntoElement, ParentElement, Styled, Window};
+use shellman_core::system::sound_choices::{self, FormatControl};
 use shellman_core::system::sound_dev::{self, Device, Flow};
 use shellman_core::system::sound_page::{Detail, Page, Role, Section, SoundPage};
-use shellman_ui::theme;
-use shellman_ui::widgets::toggle;
+use shellman_gpui::slider;
+use shellman_gpui::theme::Palette;
+use std::sync::Arc;
 
-/// The page's live state. The worker starts when the page is first drawn and ends when another
-/// page is shown, so nothing runs for it otherwise.
 #[derive(Default)]
 pub struct SoundView {
     handle: Option<SoundPage>,
     page: Page,
     loaded: bool,
-    /// The microphone the meter was asked to run on.
     meter: Option<String>,
 }
 
@@ -32,226 +29,516 @@ impl SoundView {
         }
     }
 
-    fn start(&mut self, ctx: &egui::Context) {
+    fn start(&mut self) {
         if self.handle.is_none() {
-            let ctx = ctx.clone();
-            self.handle = Some(SoundPage::start(std::sync::Arc::new(move || ctx.request_repaint())));
+            self.handle = Some(SoundPage::start(Arc::new(|| {})));
         }
     }
 
-    fn poll(&mut self) {
+    pub fn poll(&mut self) -> bool {
         if let Some(page) = self.handle.as_ref().and_then(SoundPage::take) {
             self.page = page;
             self.loaded = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn with_handle(&self, f: impl FnOnce(&SoundPage)) {
+        if let Some(h) = &self.handle {
+            f(h);
         }
     }
 }
 
-pub fn show(ui: &mut egui::Ui, st: &mut State) {
-    page::heading(ui, "Sound", "Your speakers and microphones, and the volume of each app. Changes apply at once.");
-    st.sound.start(ui.ctx());
+pub fn show(
+    st: &mut State,
+    view: Entity<SettingsView>,
+    window: &mut Window,
+    _cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let p = st.palette;
+    st.sound.start();
     st.sound.poll();
-    let SoundView { handle, page, loaded, meter } = &mut st.sound;
-    let Some(handle) = handle.as_ref() else { return };
-    if !*loaded {
-        // The page is open at once; the worker fills it in as soon as Windows has answered.
-        page::group(ui, "", |ui| {
-            page::row_with(ui, |ui| {
-                ui.label(theme::muted("Reading the audio devices..."));
-            });
-        });
-        return;
+
+    if !st.sound.loaded {
+        return page::group("", vec![page::muted_row("Reading the audio devices...", &p)], &p)
+            .into_any_element();
     }
-    // The meter runs only while the microphone is on screen and the window is in use.
-    let watching = ui.ctx().input(|i| i.focused);
-    page::group(ui, "Output", |ui| device_section(ui, handle, Flow::Output, &page.output, None, false));
-    page::group(ui, "Input", |ui| device_section(ui, handle, Flow::Input, &page.input, Some(&mut *meter), watching));
-    page::group(ui, "Volume mixer", |ui| sound_mixer::show(ui, handle, &page.sessions, &mut st.thumbs));
-    page::group(ui, "", |ui| {
-        if let Some(why) = &page.notice {
-            page::row_with(ui, |ui| {
-                ui.add(egui::Label::new(theme::muted(why).size(12.5)).wrap());
-            });
+
+    let page_data = st.sound.page.clone();
+    let watching = window.is_window_active();
+    let want_meter = watching
+        .then(|| page_data.input.selected_device().map(|d| d.id.clone()))
+        .flatten();
+    if st.sound.meter != want_meter {
+        if let Some(h) = &st.sound.handle {
+            h.meter(want_meter.as_deref());
         }
-        if link_row(ui, "More sound settings").clicked() {
-            sound_dev::open_classic(0);
-        }
-    });
+        st.sound.meter = want_meter;
+    }
+
+    let peak = st
+        .sound
+        .handle
+        .as_ref()
+        .map(|h| h.peak())
+        .unwrap_or(0.0);
+
+    let out_rows = device_rows(
+        "out",
+        Flow::Output,
+        &page_data.output,
+        st.open_dropdown.as_deref(),
+        &p,
+        view.clone(),
+        None,
+    );
+    let in_rows = device_rows(
+        "in",
+        Flow::Input,
+        &page_data.input,
+        st.open_dropdown.as_deref(),
+        &p,
+        view.clone(),
+        if st.sound.meter.is_some() { Some(peak) } else { None },
+    );
+    let mixer_rows = sound_mixer::rows(st, &page_data.sessions, view);
+
+    let mut extra_rows: Vec<AnyElement> = Vec::new();
+    if let Some(why) = &page_data.notice {
+        extra_rows.push(page::muted_row(why, &p));
+    }
+    extra_rows.push(link_row("sound-classic-link", "More sound settings", &p, |_, _| {
+        sound_dev::open_classic(0);
+    }));
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(page::group("Output", out_rows, &p))
+        .child(page::group("Input", in_rows, &p))
+        .child(page::group("Volume mixer", mixer_rows, &p))
+        .child(page::group("", extra_rows, &p))
+        .into_any_element()
 }
 
-/// A line of muted text as a row of the group.
-fn note(ui: &mut egui::Ui, text: &str) {
-    page::row_with(ui, |ui| {
-        ui.add(egui::Label::new(theme::muted(text).size(12.5)).wrap());
-    });
-}
-
-/// `meter` is the microphone section's alone: the output section has none, and two sections
-/// both steering it would start and stop it every frame.
-fn device_section(ui: &mut egui::Ui, h: &SoundPage, flow: Flow, section: &Section, meter: Option<&mut Option<String>>, watching: bool) {
+fn device_rows(
+    tag: &'static str,
+    flow: Flow,
+    section: &Section,
+    open_dropdown: Option<&str>,
+    p: &Palette,
+    view: Entity<SettingsView>,
+    meter_peak: Option<f32>,
+) -> Vec<AnyElement> {
+    let mut rows: Vec<AnyElement> = Vec::new();
     if section.devices.is_empty() {
-        note(ui, if flow == Flow::Output { "No output device is connected." } else { "No microphone is connected." });
-        // Everything may be turned off, and then this is the way back.
-        disabled_group(ui, h, &section.disabled);
-        return;
+        rows.push(page::muted_row(
+            if flow == Flow::Output {
+                "No output device is connected."
+            } else {
+                "No microphone is connected."
+            },
+            p,
+        ));
+        push_disabled(&mut rows, tag, &section.disabled, p, view);
+        return rows;
     }
-    for d in &section.devices {
-        if device_row(ui, d, section.selected.as_deref() == Some(d.id.as_str())).clicked() {
-            h.select(flow, &d.id);
-        }
+
+    for (idx, d) in section.devices.iter().enumerate() {
+        let selected = section.selected.as_deref() == Some(d.id.as_str());
+        let id_owned = d.id.clone();
+        let v = view.clone();
+        let row_id = gpui::SharedString::from(format!("sound-dev-{tag}-{idx}"));
+        rows.push(device_row(row_id, d, selected, p, move |_, cx| {
+            let id_sel = id_owned.clone();
+            v.update(cx, |this, cx| {
+                this.st.sound.with_handle(|h| h.select(flow, &id_sel));
+                cx.notify();
+            });
+        }));
     }
+
     if let Some(dev) = section.selected_device() {
-        controls(ui, h, flow, section, dev);
+        let dev_id = dev.id.clone();
+        let key_base: u64 = if flow == Flow::Output { 10 } else { 50 };
+        let muted = dev.muted;
+
+        let id_m = dev_id.clone();
+        let v_m = view.clone();
+        let id_v = dev_id.clone();
+        let v_v = view.clone();
+        rows.push(
+            page::stacked(
+                "Volume",
+                "",
+                volume_row(
+                    if flow == Flow::Output { "vol-out" } else { "vol-in" },
+                    key_base,
+                    dev.volume,
+                    muted,
+                    p,
+                    move |_, cx| {
+                        let id = id_m.clone();
+                        v_m.update(cx, |this, cx| {
+                            this.st.sound.with_handle(|h| h.set_muted(&id, !muted));
+                            cx.notify();
+                        });
+                    },
+                    move |lvl, _, cx| {
+                        let id = id_v.clone();
+                        v_v.update(cx, |this, cx| {
+                            this.st.sound.with_handle(|h| h.set_volume(&id, lvl));
+                            cx.notify();
+                        });
+                    },
+                ),
+                p,
+            )
+            .into_any_element(),
+        );
+
+        if !dev.default {
+            let id_d = dev_id.clone();
+            let v_d = view.clone();
+            rows.push(
+                page::row(
+                    "Use as default",
+                    "",
+                    page::action_button(
+                        gpui::SharedString::from(format!("sound-default-{tag}")),
+                        "Use as default",
+                        false,
+                        false,
+                        true,
+                        p,
+                        move |_, cx| {
+                            let id = id_d.clone();
+                            v_d.update(cx, |this, cx| {
+                                this.st.sound.with_handle(|h| h.set_default(&id, flow, Role::Everything));
+                                cx.notify();
+                            });
+                        },
+                    ),
+                    p,
+                )
+                .into_any_element(),
+            );
+        }
+
+        let default_fallback = section.devices.iter().find(|d| d.default).map(|d| d.id.clone());
+        let id_c = dev_id.clone();
+        let v_c = view.clone();
+        rows.push(
+            page::row(
+                "Also use for calls",
+                "",
+                page::toggle(
+                    gpui::SharedString::from(format!("sound-calls-{tag}")),
+                    dev.default_comm,
+                    false,
+                    p,
+                    move |calls, _, cx| {
+                        let target = if calls {
+                            Some(id_c.clone())
+                        } else {
+                            default_fallback.clone()
+                        };
+                        if let Some(target_id) = target {
+                            v_c.update(cx, |this, cx| {
+                                this.st.sound.with_handle(|h| h.set_default(&target_id, flow, Role::Calls));
+                                cx.notify();
+                            });
+                        }
+                    },
+                ),
+                p,
+            )
+            .into_any_element(),
+        );
+
+        let id_off = dev_id.clone();
+        let v_off = view.clone();
+        rows.push(
+            page::row(
+                "Disable",
+                "Turn this device off. It stays listed below, to turn on again.",
+                page::action_button(
+                    gpui::SharedString::from(format!("sound-disable-{tag}")),
+                    "Disable",
+                    false,
+                    false,
+                    true,
+                    p,
+                    move |_, cx| {
+                        let id = id_off.clone();
+                        v_off.update(cx, |this, cx| {
+                            this.st.sound.with_handle(|h| h.set_enabled(&id, false));
+                            cx.notify();
+                        });
+                    },
+                ),
+                p,
+            )
+            .into_any_element(),
+        );
+
         if let Some(detail) = &section.detail {
-            details(ui, h, flow, dev, detail);
+            push_detail_rows(&mut rows, tag, flow, dev, detail, open_dropdown, p, view.clone());
         }
     }
-    disabled_group(ui, h, &section.disabled);
-    let (Some(meter), Some(dev)) = (meter, section.selected_device()) else { return };
-    // The meter follows the chosen microphone, and stops with it.
-    let want = watching.then(|| dev.id.clone());
-    if *meter != want {
-        h.meter(want.as_deref());
-        *meter = want;
+
+    push_disabled(&mut rows, tag, &section.disabled, p, view);
+
+    if let Some(peak) = meter_peak {
+        rows.push(page::stacked("Input level", "", meter_bar(peak, p), p).into_any_element());
     }
-    if meter.is_some() {
-        page::stacked(ui, "Input level", "", |ui| meter_bar(ui, h.peak()));
+
+    rows
+}
+
+fn push_detail_rows(
+    rows: &mut Vec<AnyElement>,
+    tag: &'static str,
+    flow: Flow,
+    dev: &Device,
+    detail: &Detail,
+    open_dropdown: Option<&str>,
+    p: &Palette,
+    view: Entity<SettingsView>,
+) {
+    let output = flow == Flow::Output;
+    if output {
+        let why = detail
+            .tone_error
+            .as_deref()
+            .unwrap_or("A short, quiet tone on this device.");
+        let dev_id = dev.id.clone();
+        let v_t = view.clone();
+        rows.push(
+            page::row(
+                "Play a test sound",
+                why,
+                page::action_button("sound-test-tone", "Play", false, false, true, p, move |_, cx| {
+                    let id = dev_id.clone();
+                    v_t.update(cx, |this, _| {
+                        this.st.sound.with_handle(|h| h.play_tone(&id));
+                    });
+                }),
+                p,
+            )
+            .into_any_element(),
+        );
+
+        if let Some(b) = detail.balance {
+            let dev_id = dev.id.clone();
+            let v_b = view.clone();
+            let bal_bar = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(div().text_size(px(12.)).text_color(p.muted).child("Left"))
+                .child(div().flex_1().child(slider::slider(
+                    "sound-balance",
+                    77,
+                    ((b + 1.0) / 2.0).clamp(0.0, 1.0),
+                    false,
+                    p.accent,
+                    p,
+                    move |f, _, cx| {
+                        let raw = f * 2.0 - 1.0;
+                        let bal = if raw.abs() < 0.04 { 0.0 } else { raw };
+                        let id = dev_id.clone();
+                        v_b.update(cx, |this, cx| {
+                            this.st.sound.with_handle(|h| h.set_balance(&id, bal));
+                            cx.notify();
+                        });
+                    },
+                )))
+                .child(div().text_size(px(12.)).text_color(p.muted).child("Right"));
+            rows.push(page::stacked("Balance", "", bal_bar, p).into_any_element());
+        }
+    }
+
+    let choices = sound_choices::decide(detail.format.as_ref(), detail.spatial.as_ref());
+
+    // Format picker
+    if let Some(now) = detail.format {
+        let layouts = detail.supported.iter().any(|f| f.channels != now.channels);
+        let label_fn = |f: &shellman_core::system::sound_format::FormatSpec| {
+            if layouts || f.encoded {
+                f.full_label()
+            } else {
+                f.label()
+            }
+        };
+        if let FormatControl::Locked { by } = &choices.format {
+            rows.push(
+                page::row(
+                    "Format",
+                    &sound_choices::locked_note(by),
+                    div().text_size(px(12.5)).text_color(p.muted).child(label_fn(&now)),
+                    p,
+                )
+                .into_any_element(),
+            );
+        } else if detail.supported.is_empty() {
+            rows.push(
+                page::row(
+                    "Format",
+                    &format!("{} (this device offers no other formats)", label_fn(&now)),
+                    div(),
+                    p,
+                )
+                .into_any_element(),
+            );
+        } else {
+            let fmt_items: Vec<(String, bool)> = detail
+                .supported
+                .iter()
+                .map(|f| (label_fn(f), *f == now))
+                .collect();
+            let specs = detail.supported.clone();
+            let dev_id = dev.id.clone();
+            let v_fmt = view.clone();
+            let dd = page::dropdown(
+                gpui::SharedString::from(format!("sound-fmt-dd-{tag}")),
+                &format!("sound-fmt-{tag}"),
+                open_dropdown,
+                250.0,
+                &label_fn(&now),
+                fmt_items,
+                p,
+                v_fmt.clone(),
+                move |k, _, cx| {
+                    let f = specs[k];
+                    if f == now {
+                        return;
+                    }
+                    let id = dev_id.clone();
+                    v_fmt.update(cx, |this, cx| {
+                        this.st.sound.with_handle(|h| h.set_format(&id, f));
+                        cx.notify();
+                    });
+                },
+            );
+            let mut right = div().flex().items_center().gap(px(8.)).child(dd);
+            if detail.can_undo {
+                let dev_undo = dev.id.clone();
+                let v_undo = view.clone();
+                right = right.child(page::action_button(
+                    gpui::SharedString::from(format!("sound-fmt-undo-{tag}")),
+                    "Undo",
+                    false,
+                    false,
+                    true,
+                    p,
+                    move |_, cx| {
+                        let id = dev_undo.clone();
+                        v_undo.update(cx, |this, cx| {
+                            this.st.sound.with_handle(|h| h.undo_format(&id));
+                            cx.notify();
+                        });
+                    },
+                ));
+            }
+            rows.push(page::row("Format", "", right, p).into_any_element());
+        }
+    } else {
+        rows.push(
+            page::row("Format", "Windows does not report this device's format.", div(), p)
+                .into_any_element(),
+        );
+    }
+
+    // Spatial picker (outputs only)
+    if output {
+        if let Some(sp) = detail.spatial.as_ref().filter(|s| s.supported) {
+            let off = sp.is_off();
+            let mut sp_items: Vec<(String, bool)> = vec![("Off".to_owned(), off)];
+            sp_items.extend(
+                sp.formats
+                    .iter()
+                    .map(|(id, name)| (name.clone(), id.eq_ignore_ascii_case(&sp.active))),
+            );
+            let formats = sp.formats.clone();
+            let dev_id = dev.id.clone();
+            let v_sp = view;
+            let mut notes: Vec<&str> = Vec::new();
+            notes.extend(choices.spatial_hint.as_deref());
+            notes.extend(detail.spatial_error.as_deref());
+            rows.push(
+                page::row(
+                    "Spatial sound",
+                    &notes.join("\n"),
+                    page::dropdown(
+                        "sound-spatial-dd",
+                        "sound-spatial",
+                        open_dropdown,
+                        250.0,
+                        &sp.active_name(),
+                        sp_items,
+                        p,
+                        v_sp.clone(),
+                        move |k, _, cx| {
+                            let id = dev_id.clone();
+                            let arg = if k == 0 {
+                                if off {
+                                    return;
+                                }
+                                String::new()
+                            } else {
+                                formats[k - 1].0.clone()
+                            };
+                            v_sp.update(cx, |this, cx| {
+                                this.st.sound.with_handle(|h| h.set_spatial(&id, &arg));
+                                cx.notify();
+                            });
+                        },
+                    ),
+                    p,
+                )
+                .into_any_element(),
+            );
+        } else {
+            let why = if detail.spatial.is_some() {
+                "This device does not offer spatial sound."
+            } else {
+                "Windows does not report this device's spatial sound."
+            };
+            rows.push(page::row("Spatial sound", why, div(), p).into_any_element());
+        }
     }
 }
 
-/// Devices that are turned off, set apart and muted. Pressing one turns it on (Windows may ask
-/// for administrator rights first).
-fn disabled_group(ui: &mut egui::Ui, h: &SoundPage, disabled: &[Device]) {
+fn push_disabled(
+    rows: &mut Vec<AnyElement>,
+    tag: &'static str,
+    disabled: &[Device],
+    p: &Palette,
+    view: Entity<SettingsView>,
+) {
     if disabled.is_empty() {
         return;
     }
-    page::row_with(ui, |ui| {
-        ui.label(theme::muted("Disabled").size(12.5));
-    });
-    for d in disabled {
-        if disabled_row(ui, d).clicked() {
-            h.set_enabled(&d.id, true);
-        }
-    }
-}
-
-/// Volume and mute, and which role the device plays.
-fn controls(ui: &mut egui::Ui, h: &SoundPage, flow: Flow, section: &Section, dev: &Device) {
-    let out = page::stacked(ui, "Volume", "", |ui| volume_row(ui, ("volume", &dev.id), dev.volume, dev.muted));
-    if let Some(level) = out.set {
-        h.set_volume(&dev.id, level);
-    }
-    if out.toggle_mute {
-        h.set_muted(&dev.id, !dev.muted);
-    }
-    if !dev.default && page::row(ui, "Use as default", "", |ui| ui.button("Use as default").clicked()) {
-        h.set_default(&dev.id, flow, Role::Everything);
-    }
-    let mut calls = dev.default_comm;
-    let title = "Also use for calls";
-    if page::row(ui, title, "", |ui| toggle(ui, &mut calls, title)).changed() {
-        // Turning it off hands calls back to the default device.
-        let target = if calls { Some(&dev.id) } else { section.devices.iter().find(|d| d.default).map(|d| &d.id) };
-        if let Some(id) = target {
-            h.set_default(id, flow, Role::Calls);
-        }
-    }
-    let off = page::row(ui, "Disable", "Turn this device off. It stays listed below, to turn on again.", |ui| ui.button("Disable").clicked());
-    if off {
-        h.set_enabled(&dev.id, false);
-    }
-}
-
-/// Balance and a test sound (outputs), the format, and spatial sound (outputs).
-fn details(ui: &mut egui::Ui, h: &SoundPage, flow: Flow, dev: &Device, detail: &Detail) {
-    let output = flow == Flow::Output;
-    if output {
-        let why = detail.tone_error.as_deref().unwrap_or("A short, quiet tone on this device.");
-        if page::row(ui, "Play a test sound", why, |ui| ui.button("Play").clicked()) {
-            h.play_tone(&dev.id);
-        }
-        if let Some(mut b) = detail.balance {
-            page::stacked(ui, "Balance", "", |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(theme::muted("Left").size(12.5));
-                    let width = (ui.available_width() - 56.0).clamp(120.0, 300.0);
-                    let out = shellman_ui::slider::thin(ui, egui::Id::new(("balance", &dev.id)), (b + 1.0) / 2.0, Some(width), true).named("Balance");
-                    ui.label(theme::muted("Right").size(12.5));
-                    if let Some(v) = out.value {
-                        b = v * 2.0 - 1.0;
-                        // A little play around the middle, so even is easy to land on.
-                        h.set_balance(&dev.id, if b.abs() < 0.04 { 0.0 } else { b });
-                    }
+    rows.push(page::muted_row("Disabled", p));
+    for (idx, d) in disabled.iter().enumerate() {
+        let id_owned = d.id.clone();
+        let v = view.clone();
+        rows.push(disabled_row(
+            gpui::SharedString::from(format!("sound-dis-{tag}-{idx}")),
+            d,
+            p,
+            move |_, cx| {
+                let id = id_owned.clone();
+                v.update(cx, |this, cx| {
+                    this.st.sound.with_handle(|h| h.set_enabled(&id, true));
+                    cx.notify();
                 });
-            });
-        }
-    }
-    let choices = sound_choices::decide(detail.format.as_ref(), detail.spatial.as_ref());
-    format_picker(ui, h, dev, detail, &choices);
-    if output {
-        spatial_picker(ui, h, dev, detail, &choices);
-    }
-}
-
-/// Spatial sound: Off plus what the device takes right now, the active one selected. The page
-/// follows Windows' own change event, so a choice shows once Windows has taken it.
-fn spatial_picker(ui: &mut egui::Ui, h: &SoundPage, dev: &Device, detail: &Detail, choices: &Choices) {
-    let Some(sp) = detail.spatial.as_ref().filter(|s| s.supported) else {
-        let why = if detail.spatial.is_some() {
-            "This device does not offer spatial sound."
-        } else {
-            "Windows does not report this device's spatial sound."
-        };
-        page::row(ui, "Spatial sound", why, |_| {});
-        return;
-    };
-    let off = sp.is_off();
-    let mut rows: Vec<(String, bool)> = vec![("Off".to_string(), off)];
-    rows.extend(sp.formats.iter().map(|(id, name)| (name.clone(), id.eq_ignore_ascii_case(&sp.active))));
-    let mut notes: Vec<&str> = Vec::new();
-    notes.extend(choices.spatial_hint.as_deref());
-    notes.extend(detail.spatial_error.as_deref());
-    let picked = page::row(ui, "Spatial sound", &notes.join("\n"), |ui| dropdown(ui, ("spatial", &dev.id), 260.0_f32.min(ui.available_width() * 0.5), &sp.active_name(), &rows));
-    match picked {
-        Some(0) if !off => h.set_spatial(&dev.id, ""),
-        Some(k) if k > 0 && !rows[k].1 => h.set_spatial(&dev.id, &sp.formats[k - 1].0),
-        _ => {}
-    }
-}
-
-fn format_picker(ui: &mut egui::Ui, h: &SoundPage, dev: &Device, detail: &Detail, choices: &Choices) {
-    let Some(now) = detail.format else {
-        page::row(ui, "Format", "Windows does not report this device's format.", |_| {});
-        return;
-    };
-    // Several layouts in the list (stereo, 5.1, 7.1) need the channels said.
-    let layouts = detail.supported.iter().any(|f| f.channels != now.channels);
-    let text = |f: &shellman_core::system::sound_format::FormatSpec| if layouts || f.encoded { f.full_label() } else { f.label() };
-    if let FormatControl::Locked { by } = &choices.format {
-        // Spatial sound decides this one: shown, not offered, so a PCM pick cannot knock it out.
-        page::row(ui, "Format", &sound_choices::locked_note(by), |ui| {
-            ui.add_enabled(false, egui::Button::new(text(&now)));
-        });
-        return;
-    }
-    if detail.supported.is_empty() {
-        page::row(ui, "Format", &format!("{} (this device offers no other formats)", text(&now)), |_| {});
-        return;
-    }
-    let rows: Vec<(String, bool)> = detail.supported.iter().map(|f| (text(f), *f == now)).collect();
-    let (picked, undo) = page::row(ui, "Format", "", |ui| {
-        // Right to left: Undo at the row's end, the picker before it.
-        let undo = detail.can_undo && ui.button("Undo").on_hover_text("Back to the format it had before").clicked();
-        let picked = dropdown(ui, ("format", &dev.id), 260.0_f32.min(ui.available_width() * 0.6), &text(&now), &rows);
-        (picked, undo)
-    });
-    if let Some(k) = picked {
-        let f = detail.supported[k];
-        if f != now {
-            h.set_format(&dev.id, f);
-        }
-    }
-    if undo {
-        h.undo_format(&dev.id);
+            },
+        ));
     }
 }

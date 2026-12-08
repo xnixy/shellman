@@ -1,6 +1,4 @@
-//! The window, as one sheet of glass: the places as a rail in the sidebar, the header bar with
-//! the path and the window buttons, the tabs under it, the folder straight on the pane with the
-//! details box beside it, and the selection in a bar along the bottom (see `plan`).
+//! The Files window and application state (`FileMan` + GPUI `FilesView`).
 
 mod actions;
 mod band;
@@ -14,6 +12,7 @@ mod details_ui;
 mod dialogs;
 mod dnd;
 mod drag_image;
+pub(crate) mod geom;
 mod grid;
 mod interact;
 mod keys;
@@ -26,6 +25,7 @@ mod picker;
 mod pins;
 mod places;
 mod plan;
+pub(crate) mod popup;
 mod rail;
 mod rows;
 mod select;
@@ -35,14 +35,23 @@ pub(crate) mod tag_ui;
 mod text;
 mod toolbar;
 
-use actions::{Dialog, Rename};
+use actions::{Action, Dialog, Rename};
+use geom::{pos2, Pos2, Rect};
+use gpui::{
+    div, px, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
+    ScrollHandle, Styled, Window,
+};
 use shellman_core::fsops::{self, Drive, Entry, Op};
-use shellman_core::wsl::Distro;
 use shellman_core::recycle_bin::{BinItem, BinState};
-use shellman_core::thumbs::Thumbs;
-use shellman_ui::theme::{self, AccentChoice};
+use shellman_core::wsl::Distro;
+use shellman_gpui::icons::GpuiIcons;
+use shellman_gpui::{Palette, TextField};
+use shellman_ui::theme::AccentChoice;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
 use tab::{Loc, Tab};
 
 /// One row of the list (the design's 8 px above and below a line of text).
@@ -97,7 +106,7 @@ enum Msg {
     /// A file made from a pasted or dropped picture or text.
     Created(Result<PathBuf, String>),
     Toast(String),
-    /// The folder picker for Move toâ€¦ or Copy toâ€¦ answered.
+    /// The folder picker for Move to… or Copy to… answered.
     Chosen {
         op: Op,
         items: Vec<PathBuf>,
@@ -105,16 +114,13 @@ enum Msg {
     },
     /// The details' reading of the selection.
     Details(details::Reading),
-    /// Which of the items to delete cannot go to the Recycle Bin; `ask` when the user is still to
-    /// confirm the delete itself (a drop on the bin is its own confirmation).
+    /// Which of the items to delete cannot go to the Recycle Bin.
     RecycleChecked {
         paths: Vec<PathBuf>,
         doomed: Vec<PathBuf>,
         ask: bool,
     },
-    /// What a path turned out to be, looked at on a worker (a network path can take seconds):
-    /// Some(true) a folder, Some(false) a file, None nothing there. `asked` is the tab and where
-    /// it was when asked; the answer is dropped if it has moved on since.
+    /// What a path turned out to be, looked at on a worker.
     Probed {
         what: Probed,
         kind: Option<bool>,
@@ -127,7 +133,7 @@ enum Msg {
 pub(super) enum Probed {
     /// A path typed in the address bar.
     Typed(String, PathBuf),
-    /// Go to the folder `path` is in and select it: the folder was looked at.
+    /// Go to the folder `path` is in and select it.
     Reveal(PathBuf),
     /// The bin's "show original": the original's folder was looked at.
     BinOriginal(PathBuf),
@@ -154,9 +160,7 @@ fn delete_step(doomed: usize, ask: bool) -> DeleteStep {
     }
 }
 
-/// Where each of a plan's items arrived, as the disk shows it afterwards: (from, to) for those
-/// that did. A moved item is gone from where it was and at its destination; a copy is at its
-/// destination. `renamed` are the items the shell put under another name.
+/// Where each of a plan's items arrived, as the disk shows it afterwards.
 fn arrivals(plan: &OpPlan, renamed: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
     use shellman_core::transfer::path_key as key;
     let Some(dir) = &plan.to else { return Vec::new() };
@@ -164,7 +168,6 @@ fn arrivals(plan: &OpPlan, renamed: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, Path
         .iter()
         .filter_map(|src| {
             let plain = dir.join(src.file_name()?);
-            // The shell names either the item or the place it would have had.
             let to = renamed
                 .iter()
                 .find(|(a, _)| key(a) == key(src) || key(a) == key(&plain))
@@ -188,119 +191,77 @@ pub(super) struct OpPlan {
     what: &'static str,
     from: Vec<PathBuf>,
     to: Option<PathBuf>,
-    /// After a cut's files were moved: the clipboard's sequence number, to clear it if it still
-    /// holds them.
     clear_clip: Option<u32>,
 }
 
 pub(crate) struct FileMan {
-    ctx: egui::Context,
     settings: crate::settings::Settings,
     hwnd: isize,
-    /// The glass under the window's sheet; None when the window could not be found.
-    panel: Option<shellman_ui::glass::GlassPanel>,
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     drives: Vec<Drive>,
-    /// WSL's Linux distributions, shown after the drives.
     linux: Vec<Distro>,
-    /// The Windows clipboard, as far as files go.
     clip: clip::Clip,
-    /// Dragging out, and the window as a drop target.
     dnd: dnd::Dnd,
-    /// The background check of tagged items.
     tag_check: tag_ui::Checking,
     dialog: Option<Dialog>,
     rename: Option<Rename>,
     editing_path: Option<String>,
     focus_path: bool,
     focus_search: bool,
-    /// An item of the folder has the keyboard (set while drawing), and had it last frame (the
-    /// cursor's item then takes it over, see `interact::item_access`).
-    row_focus: bool,
-    take_focus: bool,
-    /// Below `plan::ONE_PANE_BELOW` the details show instead of the folder, not beside it;
-    /// `details_alone` says which one shows, `narrow` whether the window is that narrow.
     details_alone: bool,
     narrow: bool,
-    /// The least window size at Windows' text size, and whether the window has been grown to it
-    /// (a size saved at a smaller text size is too small for the layout).
-    min_size: [f32; 2],
-    grown: bool,
-    /// The shared look, which the settings app edits; Files only follows it.
     look: shellman_ui::appearance::Appearance,
     look_watch: shellman_core::watch::Watcher,
     last_accent_check: f64,
     toast: Option<(String, f64)>,
     save_pending: bool,
     title: String,
-    /// Re-lists tabs when their folder changes on disk.
     watcher: shellman_core::watch::Watcher,
-    /// The folders last handed to the watcher, so it is told only when they change.
     watched: Vec<PathBuf>,
-    thumbs: Thumbs,
-    /// Columns in the grid as last drawn, and the height of one line of cards, for moving the
-    /// cursor up and down a line and a page.
+    thumbs: GpuiIcons,
     grid_cols: usize,
     grid_line_h: f32,
-    /// The Recycle Bin's folders, followed while a tab shows the bin.
     bin_dirs: Vec<PathBuf>,
-    /// Whether the window had focus last frame, to re-list the bin when it comes back.
     had_focus: bool,
-    /// The right-click menu, with the shell's entries it reads ahead.
     menu: menu::ContextMenu,
-    /// The places other apps registered for the navigation pane, followed live.
     apps: places::Registered,
-    /// Which pinned folders are still there.
     pin_exists: pins::Exists,
-    /// Picker mode: the window is another app's file dialog (see `picker`). None when browsing.
     pick: Option<picker::Picker>,
-    /// The folder's part of the pane as last laid out: the rubber band's ground.
-    folder_rect: egui::Rect,
-    /// Folder cards' item counts.
+    folder_rect: Rect,
+    viewport_rect: Rect,
+    last_pointer: Option<Pos2>,
+    scale: f32,
+    row_rects: HashMap<usize, Rect>,
+    pending_clipboard_text: Option<String>,
+    close_requested: bool,
+    started_at: Instant,
     counts: counts::Counts,
     tags: tag_ui::Tags,
-    /// How far the tabs are scrolled sideways, and the (active tab, tab count) last shown, to
-    /// bring the active tab into view when either changes.
-    tab_scroll: f32,
     tab_seen: (usize, usize),
-    /// The details' state and their worker.
     details: details::Details,
-    /// The tag list shows its names as fields, to rename them.
     tag_edit: bool,
-    /// The selection as the details last worked it out, and its fingerprint.
     details_sel: (Option<SelSig>, Vec<Entry>),
 }
 
 impl FileMan {
     pub(crate) fn new(
-        ctx: egui::Context,
         settings: crate::settings::Settings,
         look: shellman_ui::appearance::Appearance,
         start: crate::args::Start,
-        pick: Option<crate::pick::Session>,
+        session: Option<crate::pick::Session>,
         hwnd: isize,
-        panel: Option<shellman_ui::glass::GlassPanel>,
     ) -> Self {
         let (tx, rx) = channel();
-        let picking = pick.is_some();
-        let mut settings = settings;
-        let pick = pick.map(|session| {
-            if session.req.show_hidden {
-                settings.show_hidden = true;
-            }
-            picker::Picker::new(session)
-        });
-        // `--select`: the item to select in the first tab once it is listed.
         let mut select = None;
+        let picking = session.is_some();
+        let pick = session.map(picker::Picker::new);
         let mut locs: Vec<Loc> = settings
             .tabs
             .iter()
-            // A tab left in a Linux distribution is not looked at: asking would start the
-            // distribution before the window shows. Its listing says if the folder is gone.
             .filter(|p| shellman_core::wsl::distro_of(p).is_some() || p.is_dir())
             .map(|p| Loc::Dir(p.clone()))
             .collect();
@@ -314,7 +275,6 @@ impl FileMan {
                 }
             }
             crate::args::Start::RecycleBin => locs = vec![Loc::Bin],
-            // Only the one place the picker opens on (below).
             crate::args::Start::Pick(_) => {}
         }
         let pick = pick.map(|(p, loc)| {
@@ -324,23 +284,19 @@ impl FileMan {
         if locs.is_empty() {
             locs.push(dirs::home_dir().map_or(Loc::Pc, Loc::Dir));
         }
-        let thumbs = Thumbs::new(ctx.clone());
-        // Follow the look live: the settings app saves it when you change the accent or glass.
-        let look_watch = shellman_core::watch::Watcher::quick(ctx.clone());
+        let thumbs = GpuiIcons::new();
+        let look_watch = shellman_core::watch::Watcher::headless_quick();
         if let Some(dir) =
             shellman_ui::appearance::file().and_then(|f| f.parent().map(Path::to_path_buf))
         {
             look_watch.set_dirs(vec![dir]);
         }
-        let menu = menu::ContextMenu::new(&ctx, hwnd);
-        let ctx_for_apps = ctx.clone();
+        let menu = menu::ContextMenu::new(hwnd);
         let mut app = Self {
-            watcher: shellman_core::watch::Watcher::new(ctx.clone()),
+            watcher: shellman_core::watch::Watcher::headless(),
             watched: Vec::new(),
-            ctx,
             settings,
             hwnd,
-            panel,
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
@@ -348,20 +304,16 @@ impl FileMan {
             rx,
             drives: Vec::new(),
             linux: Vec::new(),
-            clip: clip::Clip::new(&ctx_for_apps),
-            dnd: dnd::Dnd::new(&ctx_for_apps, hwnd, picking),
+            clip: clip::Clip::new(),
+            dnd: dnd::Dnd::new(hwnd, picking),
             tag_check: tag_ui::Checking::default(),
             dialog: None,
             rename: None,
             editing_path: None,
             focus_path: false,
             focus_search: false,
-            row_focus: false,
-            take_focus: false,
             details_alone: false,
             narrow: false,
-            min_size: [0.0; 2],
-            grown: false,
             look,
             look_watch,
             last_accent_check: 0.0,
@@ -374,13 +326,19 @@ impl FileMan {
             bin_dirs: Vec::new(),
             had_focus: true,
             menu,
-            apps: places::Registered::new(&ctx_for_apps),
+            apps: places::Registered::new(),
             pin_exists: pins::Exists::default(),
             pick,
-            folder_rect: egui::Rect::NOTHING,
-            counts: counts::Counts::new(&ctx_for_apps),
+            folder_rect: Rect::NOTHING,
+            viewport_rect: Rect::from_min_size(pos2(0.0, 0.0), geom::vec2(1100.0, 700.0)),
+            last_pointer: None,
+            scale: 1.0,
+            row_rects: HashMap::new(),
+            pending_clipboard_text: None,
+            close_requested: false,
+            started_at: Instant::now(),
+            counts: counts::Counts::new(),
             tags: tag_ui::Tags::load(),
-            tab_scroll: 0.0,
             tab_seen: (usize::MAX, 0),
             details: details::Details::default(),
             tag_edit: false,
@@ -395,15 +353,12 @@ impl FileMan {
         }
         app.pick_apply_filter();
         app.load_drives();
-        // Learn the tagged items' identities, and find any renamed or moved while Files was closed.
         app.want_tag_check();
         app
     }
 
-    /// The least window size (points, at Windows' text size), which a restored window is grown to.
-    pub(crate) fn with_min_size(mut self, min: [f32; 2]) -> Self {
-        self.min_size = min;
-        self
+    fn now_secs(&self) -> f64 {
+        self.started_at.elapsed().as_secs_f64()
     }
 
     fn push_tab(&mut self, loc: Loc) -> usize {
@@ -417,10 +372,9 @@ impl FileMan {
     }
 
     fn load_drives(&self) {
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let tx = self.tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(Msg::Drives(fsops::drives(), shellman_core::wsl::distros()));
-            ctx.request_repaint();
         });
     }
 
@@ -433,8 +387,6 @@ impl FileMan {
             return self.load_bin(i);
         }
         if let Loc::Tag(t) = tab.loc {
-            // Every item with the tag, where it is now: they are checked first (renamed or moved
-            // by anyone, saved anew, gone), on the worker, and listed at their current paths.
             let bit = 1u8 << t;
             let items: Vec<(String, crate::tags::Item)> = self
                 .tags
@@ -444,7 +396,7 @@ impl FileMan {
                 .filter(|(_, it)| it.tags & bit != 0)
                 .map(|(k, it)| (k.clone(), it.clone()))
                 .collect();
-            let (tx, ctx, id, gen) = (self.tx.clone(), self.ctx.clone(), tab.id, tab.gen);
+            let (tx, id, gen) = (self.tx.clone(), tab.id, tab.gen);
             std::thread::spawn(move || {
                 use crate::tags::check;
                 let results = check::run(items, &check::RealDisk);
@@ -454,7 +406,6 @@ impl FileMan {
                     .filter_map(|p| fsops::entry_for(&p))
                     .collect();
                 let _ = tx.send(Msg::Tagged { tab: id, gen, found, results });
-                ctx.request_repaint();
             });
             return;
         }
@@ -469,15 +420,10 @@ impl FileMan {
             self.load_drives();
             return;
         };
-        let (tx, ctx, id, gen) = (self.tx.clone(), self.ctx.clone(), tab.id, tab.gen);
+        let (tx, id, gen) = (self.tx.clone(), tab.id, tab.gen);
         std::thread::spawn(move || {
             let result = fsops::list_dir(&dir).map_err(|e| e.to_string());
-            let _ = tx.send(Msg::Loaded {
-                tab: id,
-                gen,
-                result,
-            });
-            ctx.request_repaint();
+            let _ = tx.send(Msg::Loaded { tab: id, gen, result });
         });
     }
 
@@ -499,23 +445,17 @@ impl FileMan {
         });
     }
 
-    /// Delete `paths` to the Recycle Bin: first, on a worker, find which cannot go there (a network
-    /// share, a removable drive, a bin turned off or too small), so that is said before anything
-    /// is deleted for good. `ask`: confirm the delete itself too.
     pub(super) fn recycle(&self, paths: Vec<PathBuf>, ask: bool) {
         if paths.is_empty() {
             return;
         }
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let tx = self.tx.clone();
         std::thread::spawn(move || {
             let doomed = fsops::recycle::unrecyclable(&paths, &fsops::recycle::RealProbe);
             let _ = tx.send(Msg::RecycleChecked { paths, doomed, ask });
-            ctx.request_repaint();
         });
     }
 
-    /// Look at the path `what` is about on a worker, never on the window's thread: a disconnected network path
-    /// blocks for seconds. The answer comes back as `Msg::Probed`.
     pub(super) fn probe(&self, what: Probed) {
         let path = match &what {
             Probed::Typed(_, p) | Probed::Dropped(p) => p.clone(),
@@ -526,51 +466,45 @@ impl FileMan {
         };
         let tab = &self.tabs[self.active];
         let asked = (tab.id, tab.loc.clone());
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let tx = self.tx.clone();
         std::thread::spawn(move || {
             let kind = std::fs::metadata(&path).ok().map(|m| m.is_dir());
             let _ = tx.send(Msg::Probed { what, kind, asked });
-            ctx.request_repaint();
         });
     }
 
-    /// A path looked at by `probe`, now known.
     fn probed(&mut self, what: Probed, kind: Option<bool>, asked: (u64, Loc)) {
-        // The user went elsewhere meanwhile: a late answer must not take them away.
         let tab = &self.tabs[self.active];
         if (tab.id, &tab.loc) != (asked.0, &asked.1) {
             return;
         }
         match (what, kind) {
-            (Probed::Typed(_, p), Some(true)) => self.apply(actions::Action::Navigate(Loc::Dir(p))),
-            // In a picker, a typed file is the one chosen.
+            (Probed::Typed(_, p), Some(true)) => self.apply(Action::Navigate(Loc::Dir(p))),
             (Probed::Typed(_, p), Some(false)) if self.pick.is_some() => self.pick_typed_path(&p),
             (Probed::Typed(_, p), Some(false)) => fsops::open(&p),
             (Probed::Typed(typed, _), None) => self.toast(format!("Can't find {typed}")),
             (Probed::Reveal(path), Some(true)) => {
                 if let Some(parent) = path.parent() {
-                    self.apply(actions::Action::Navigate(Loc::Dir(parent.to_path_buf())));
+                    self.apply(Action::Navigate(Loc::Dir(parent.to_path_buf())));
                     self.tabs[self.active].select_after_load = Some((path, false));
                 }
             }
             (Probed::Reveal(_), _) => {}
             (Probed::BinOriginal(original), Some(true)) => {
                 if let Some(parent) = original.parent() {
-                    self.apply(actions::Action::Navigate(Loc::Dir(parent.to_path_buf())));
+                    self.apply(Action::Navigate(Loc::Dir(parent.to_path_buf())));
                     self.tabs[self.active].select_after_load = Some((original, false));
                 }
             }
             (Probed::BinOriginal(_), _) => self.toast("That folder no longer exists"),
-            (Probed::Dropped(p), Some(true)) => self.apply(actions::Action::Navigate(Loc::Dir(p))),
-            (Probed::Dropped(p), Some(false)) => self.apply(actions::Action::Reveal(p)),
+            (Probed::Dropped(p), Some(true)) => self.apply(Action::Navigate(Loc::Dir(p))),
+            (Probed::Dropped(p), Some(false)) => self.apply(Action::Reveal(p)),
             (Probed::Dropped(_), None) => {}
         }
     }
 
-    /// Run a shell operation on a worker. Afterwards the worker works out where each item
-    /// arrived (under its own name, or the one a conflict gave it), for the tags to follow.
     fn run_plan(&self, plan: OpPlan) {
-        let (tx, ctx, hwnd) = (self.tx.clone(), self.ctx.clone(), self.hwnd);
+        let (tx, hwnd) = (self.tx.clone(), self.hwnd);
         std::thread::spawn(move || {
             let result = fsops::shell_op_mapped(hwnd, plan.op, &plan.from, plan.to.as_deref());
             let renamed = result.as_ref().map(|(_, r)| r.clone()).unwrap_or_default();
@@ -580,106 +514,36 @@ impl FileMan {
             }
             let result = result.map(|(done, _)| done);
             let _ = tx.send(Msg::OpDone { plan, result, arrived });
-            ctx.request_repaint();
         });
     }
 
-    /// For measuring how fast the right-click menu opens without real input: a test copy
-    /// (`SHELLMAN_INSTANCE` and `SHELLMAN_TEST_SUMMON=1` set) opens the folder's background menu
-    /// in the middle of the window, or closes it, each time the named event
-    /// `Local\shellman-files-menu-<instance>` is set.
-    fn test_menu(&mut self, ctx: &egui::Context, actions: &mut Vec<actions::Action>) {
-        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-        static STATE: AtomicU8 = AtomicU8::new(0);
-        static ASKED: AtomicBool = AtomicBool::new(false);
-        if STATE.load(Ordering::Relaxed) == 0 {
-            STATE.store(1, Ordering::Relaxed);
-            let instance = std::env::var("SHELLMAN_INSTANCE").ok().filter(|i| !i.is_empty());
-            let on = std::env::var_os("SHELLMAN_TEST_SUMMON").is_some_and(|v| v == "1");
-            if let (Some(instance), true) = (instance, on) {
-                let name = windows::core::HSTRING::from(format!("Local\\shellman-files-menu-{instance}"));
-                use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
-                if let Ok(event) = unsafe { CreateEventW(None, false, false, &name) } {
-                    let (event, wake) = (event.0 as isize, ctx.clone());
-                    std::thread::spawn(move || {
-                        let event = windows::Win32::Foundation::HANDLE(event as *mut _);
-                        while unsafe { WaitForSingleObject(event, INFINITE) }.0 == 0 {
-                            shellman_core::timing::mark("menu: test request received");
-                            ASKED.store(true, Ordering::Release);
-                            wake.request_repaint();
-                        }
-                    });
-                }
-            }
-        }
-        if ASKED.swap(false, Ordering::AcqRel) {
-            if self.menu.is_open() {
-                self.menu.close();
-            } else {
-                actions.push(actions::Action::MenuPress(None));
-                actions.push(actions::Action::MenuOpen(None, ctx.screen_rect().center()));
-            }
-        }
-    }
-
-    /// Read the folder's background menu once, 1.5 s after start, and throw it away: the first
-    /// read loads the shell's menu handlers into the process (measured 320 ms, then 30 ms), and
-    /// this way that is not the first right-click's wait. After the popup's own window, which is
-    /// made at 1 s (`popup::declare`).
-    fn warm_shell_menu(&mut self, ctx: &egui::Context) {
+    fn warm_shell_menu(&mut self, now: f64) {
         use std::sync::atomic::{AtomicBool, Ordering};
         static DONE: AtomicBool = AtomicBool::new(false);
         const AFTER: f64 = 1.5;
-        if DONE.load(Ordering::Relaxed) {
-            return;
-        }
-        let now = ctx.input(|i| i.time);
-        if now < AFTER {
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(AFTER - now));
+        if DONE.load(Ordering::Relaxed) || now < AFTER {
             return;
         }
         DONE.store(true, Ordering::Relaxed);
-        if let Some(t) = self.menu_target(None) {
+        if let Some(t) = self.menu_target(None, false) {
             shellman_core::timing::mark("shell menu: read ahead");
             self.menu.warm(&t);
         }
     }
 
-    /// Opening-speed milestones (`SHELLMAN_TIMING=1`): the first frame with the folder listed,
-    /// and the first with every picture asked for so far in.
-    fn timing_marks(&mut self, ctx: &egui::Context) {
-        if !shellman_core::timing::enabled() {
-            return;
-        }
-        use std::sync::atomic::{AtomicU8, Ordering};
-        static STAGE: AtomicU8 = AtomicU8::new(0);
-        let tab = &self.tabs[self.active];
-        match STAGE.load(Ordering::Relaxed) {
-            0 if !tab.loading => {
-                shellman_core::timing::mark_with("listing", || format!("{} items", tab.view.len()));
-                shellman_ui::timing::content(ctx, "listing", 0);
-                STAGE.store(1, Ordering::Relaxed);
-            }
-            1 if self.thumbs.pending() == 0 => {
-                shellman_ui::timing::content(ctx, "settled (pictures in)", 0);
-                STAGE.store(2, Ordering::Relaxed);
-            }
-            _ => {}
-        }
-    }
-
     fn toast(&mut self, text: impl Into<String>) {
-        self.toast = Some((text.into(), self.ctx.input(|i| i.time)));
+        self.toast = Some((text.into(), self.now_secs()));
     }
 
-    fn drain(&mut self) {
+    fn drain(&mut self) -> bool {
+        let mut any = false;
         while let Ok(msg) = self.rx.try_recv() {
+            any = true;
             match msg {
                 Msg::Loaded { tab, gen, result } => {
-                    // A folder changed: a tagged item in it may have been renamed by another app.
                     self.want_tag_check();
                     let show_hidden = self.settings.show_hidden;
-                    let now = self.ctx.input(|i| i.time);
+                    let now = self.now_secs();
                     let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab && t.gen == gen) else {
                         continue;
                     };
@@ -695,7 +559,6 @@ impl FileMan {
                             t.view.clear();
                         }
                     }
-                    // After a New entry: the item it made, once this listing has it.
                     if let Some((before, until)) = t.expect_new.take() {
                         match t.first_new(&before) {
                             Some(made) => t.select_after_load = Some((made, true)),
@@ -718,12 +581,7 @@ impl FileMan {
                         }
                     }
                 }
-                Msg::Bin {
-                    tab,
-                    gen,
-                    dirs,
-                    result,
-                } => {
+                Msg::Bin { tab, gen, dirs, result } => {
                     self.bin_dirs = dirs;
                     self.bin_loaded(tab, gen, result);
                 }
@@ -739,19 +597,13 @@ impl FileMan {
                     self.drives = d;
                     self.linux = linux;
                 }
-                Msg::Tagged {
-                    tab,
-                    gen,
-                    found,
-                    results,
-                } => {
+                Msg::Tagged { tab, gen, found, results } => {
                     let show_hidden = self.settings.show_hidden;
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab && t.gen == gen) {
                         t.loading = false;
                         t.set_entries(found);
                         t.rebuild_view(show_hidden);
                     }
-                    // The listing came from this check: no need to list again.
                     self.tag_results(&results, false);
                 }
                 Msg::TagCheck(results) => {
@@ -768,7 +620,6 @@ impl FileMan {
                 },
                 Msg::DragEnded(ended) => {
                     self.dnd.dragging_out = false;
-                    // A target that moved the items (or will): the folders change.
                     if !ended.cancelled && (ended.effect | ended.performed) & shellman_core::transfer::MOVE != 0 {
                         self.refresh_all();
                         self.want_tag_check();
@@ -779,8 +630,6 @@ impl FileMan {
                 Msg::Created(Err(e)) => self.toast(format!("Couldn't make the file: {e}")),
                 Msg::Toast(t) => self.toast(t),
                 Msg::OpDone { plan, result, arrived } => {
-                    // Tags follow what a move took and go with what a copy made, where each
-                    // arrived (an operation stopped partway did only some).
                     let mut retagged = false;
                     for (from, to) in &arrived {
                         retagged |= match plan.op {
@@ -802,11 +651,10 @@ impl FileMan {
                 }
             }
         }
+        any
     }
 
-    /// Keep the watcher on the folders the tabs show, and re-list tabs whose folder changed. This
-    /// is a plain `load`, not `arrive`, so selection and scroll position survive.
-    fn watch_tabs(&mut self) {
+    fn watch_tabs(&mut self) -> bool {
         let mut dirs: Vec<PathBuf> = Vec::new();
         for t in &self.tabs {
             if let Loc::Dir(p) = &t.loc {
@@ -815,7 +663,6 @@ impl FileMan {
                 }
             }
         }
-        // The bin's own folders, so a delete from anywhere shows up in an open bin tab.
         if self.tabs.iter().any(|t| t.loc == Loc::Bin) {
             let extra: Vec<PathBuf> = self
                 .bin_dirs
@@ -831,7 +678,7 @@ impl FileMan {
         }
         let changed = self.watcher.poll();
         if changed.is_empty() {
-            return;
+            return false;
         }
         for dir in &changed {
             self.thumbs.invalidate_dir(dir);
@@ -844,149 +691,564 @@ impl FileMan {
         if changed.iter().any(|d| self.bin_dirs.contains(d)) {
             self.reload_bins();
         }
+        true
     }
 
-    /// Follow the shared look when its file changes, the Windows app mode, and the Windows
-    /// accent while that is the choice.
-    fn track_system(&mut self, ctx: &egui::Context) {
-        // The glass reads its look from the theme every frame (see `layout`), so nothing here
-        // needs to tell it.
+    fn track_system(&mut self, now: f64) -> bool {
+        let mut changed = false;
         if !self.look_watch.poll().is_empty() {
             let look = shellman_ui::appearance::Appearance::load_or(self.look);
             if look != self.look {
                 self.look = look;
-                look.apply(ctx);
+                shellman_gpui::init_theme();
+                changed = true;
             }
         }
-        // SHELLMAN_THEME / SHELLMAN_FORCE_LIGHT, else Windows. Set every frame: the preference is
-        // saved with the window's state, so a forced run would otherwise leave Files that way.
-        let want = theme::env::preference();
-        if ctx.options(|o| o.theme_preference) != want {
-            ctx.set_theme(want);
-        }
-        theme::set_light(want == egui::ThemePreference::Light || ctx.theme() == egui::Theme::Light);
-        let now = ctx.input(|i| i.time);
         if self.look.accent == AccentChoice::System && now - self.last_accent_check > 2.0 {
             self.last_accent_check = now;
-            theme::set_accent(ctx, AccentChoice::System.resolve());
+            shellman_gpui::init_theme();
+            changed = true;
         }
-        if self.look.accent == AccentChoice::System {
-            ctx.request_repaint_after(std::time::Duration::from_secs(2));
-        }
+        changed
     }
 
-    /// Draw the right-click menu and run what was picked.
-    fn context_menu(&mut self, ctx: &egui::Context) {
-        if self.menu.is_open() {
-            self.tag_menu_state();
-        }
-        let mut picked = Vec::new();
-        if let Some(notice) = self.menu.show(ctx, &mut picked) {
-            self.toast(notice);
-        }
-        // A New entry: remember what the folder held, so its next listing shows what was made.
-        if let Some(folder) = self.menu.take_made() {
-            let until = ctx.input(|i| i.time) + 10.0;
-            let tab = &mut self.tabs[self.active];
-            if tab.loc.dir() == Some(folder.as_path()) {
-                tab.expect_new = Some((tab.entries.iter().map(|e| e.path.clone()).collect(), until));
-            }
-        }
-        for a in picked {
-            self.apply(a);
-        }
-    }
-}
-
-impl eframe::App for FileMan {
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // A picker leaves Files' own settings alone; closing it unanswered is a cancel.
+    pub(crate) fn on_close(&mut self) {
         if self.pick.is_some() {
             self.pick_closing();
             return;
         }
-        // Remember where the window is; a maximized one keeps the earlier spot.
         if let Some(rect) = crate::placement::window_rect(self.hwnd) {
             self.settings.window = Some(rect);
             crate::settings::save_settings(&self.settings);
         }
     }
+}
 
-    /// Clear: the window is see-through but for its sheet of glass.
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0, 0.0, 0.0, 0.0]
+pub(crate) struct FilesView {
+    pub(super) app: FileMan,
+    pub(super) focus_handle: FocusHandle,
+    pub(super) search_input: Entity<TextField>,
+    pub(super) path_input: Entity<TextField>,
+    pub(super) rename_input: Entity<TextField>,
+    pub(super) pick_name_input: Entity<TextField>,
+    pub(super) tag_inputs: [Entity<TextField>; crate::tags::COUNT],
+    pub(super) tab_scroll: ScrollHandle,
+    pub(super) pc_scroll: ScrollHandle,
+    pub(super) list_scroll: ScrollHandle,
+    pub(super) tag_menu_open: bool,
+    pub(super) path_was_focused: bool,
+    pub(super) rename_was_focused: bool,
+    pub(super) rename_focus_path: Option<PathBuf>,
+    press_item: Option<(usize, Pos2)>,
+    active_layout: Option<select::Layout>,
+    active_band_rect: Option<Rect>,
+    pub(super) hover_drop_zone: Option<(Rect, f32)>,
+    queued_actions: Vec<Action>,
+    last_synced_tab: (u64, String),
+}
+
+impl FilesView {
+    pub(crate) fn new(
+        settings: crate::settings::Settings,
+        look: shellman_ui::appearance::Appearance,
+        start: crate::args::Start,
+        session: Option<crate::pick::Session>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let hwnd = shellman_gpui::window::win32_hwnd(window).unwrap_or(0);
+        if let Some(ref s) = session {
+            crate::pick::host::set_owner(hwnd, s.req.owner);
+        }
+        let app = FileMan::new(settings, look, start, session, hwnd);
+        let p = Palette::current();
+        let focus_handle = cx.focus_handle();
+
+        let search_input = cx.new(|cx| TextField::new("", "Search", p, cx));
+        let path_input = cx.new(|cx| TextField::new("", "Path", p, cx));
+        let rename_input = cx.new(|cx| TextField::new("", "New name", p, cx));
+        let pick_name_input = cx.new(|cx| TextField::new("", "File name", p, cx));
+        let tag_inputs = std::array::from_fn(|i| {
+            let name = app.tags.store.name(i).to_owned();
+            cx.new(|cx| TextField::new(name, "Tag name", p, cx))
+        });
+
+        cx.observe(&search_input, |this, ent, cx| {
+            let text = ent.read(cx).text().to_owned();
+            let tab = &mut this.app.tabs[this.app.active];
+            if tab.filter != text {
+                tab.filter = text;
+                tab.dirty = true;
+                this.last_synced_tab = (tab.id, tab.filter.clone());
+                cx.notify();
+            }
+        })
+        .detach();
+
+        cx.observe(&rename_input, |this, ent, cx| {
+            let text = ent.read(cx).text().to_owned();
+            if let Some(rn) = &mut this.app.rename {
+                rn.text = text;
+            }
+        })
+        .detach();
+
+        cx.observe(&pick_name_input, |this, ent, cx| {
+            let text = ent.read(cx).text().to_owned();
+            if let Some(pk) = &mut this.app.pick {
+                if pk.name != text {
+                    pk.name = text;
+                    pk.typed_since = true;
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
+
+        for (i, tf) in tag_inputs.iter().enumerate() {
+            cx.observe(tf, move |this, ent, cx| {
+                if !this.app.tag_edit {
+                    return;
+                }
+                let text = ent.read(cx).text().to_owned();
+                if this.app.tags.store.rename(i, &text) {
+                    this.app.tags_changed();
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
+
+        // Background 40ms poll loop drives async directory loads, icon arrivals, clipboard,
+        // OLE drag-and-drop updates, picker verdicts, and toast expiration.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(40))
+                    .await;
+                let keep_going = this.update(cx, |this, cx| {
+                    this.tick(cx);
+                });
+                if keep_going.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        window.focus(&focus_handle);
+
+        Self {
+            app,
+            focus_handle,
+            search_input,
+            path_input,
+            rename_input,
+            pick_name_input,
+            tag_inputs,
+            tab_scroll: ScrollHandle::new(),
+            pc_scroll: ScrollHandle::new(),
+            list_scroll: ScrollHandle::new(),
+            tag_menu_open: false,
+            path_was_focused: false,
+            rename_was_focused: false,
+            rename_focus_path: None,
+            press_item: None,
+            active_layout: None,
+            active_band_rect: None,
+            hover_drop_zone: None,
+            queued_actions: Vec::new(),
+            last_synced_tab: (0, String::new()),
+        }
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        shellman_ui::timing::content(ctx, "first frame", 0);
-        self.warm_shell_menu(ctx);
-        if !self.grown {
-            self.grown = shellman_ui::theme::env::grow_to(ctx, self.min_size);
+    pub(super) fn view_entity_id(&self) -> () {
+        ()
+    }
+
+    pub(super) fn viewport_w(&self) -> f32 {
+        self.app.viewport_rect.width().max(super::placement::MIN_SIZE.0)
+    }
+
+    pub(super) fn viewport_h(&self) -> f32 {
+        self.app.viewport_rect.height().max(super::placement::MIN_SIZE.1)
+    }
+
+    fn queue_action(&mut self, action: Action) {
+        self.queued_actions.push(action);
+    }
+
+    pub(super) fn sync_rename_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rn) = &mut self.app.rename else {
+            self.rename_focus_path = None;
+            return;
+        };
+        if std::mem::take(&mut rn.focus) {
+            let text = rn.text.clone();
+            let path = rn.path.clone();
+            let is_dir = self.app.tabs[self.app.active]
+                .row_of(&path)
+                .is_some_and(|r| self.app.tabs[self.app.active].entry(r).is_dir);
+            let stem = if is_dir {
+                text.chars().count()
+            } else {
+                Path::new(&text)
+                    .file_stem()
+                    .map_or(0, |s| s.to_string_lossy().chars().count())
+            };
+            self.rename_input.update(cx, |tf, cx| {
+                tf.set_palette(Palette::current());
+                tf.set_text(text, cx);
+                tf.select_chars(stem, cx);
+            });
+            let handle = self.rename_input.read(cx).focus_handle(cx);
+            window.focus(&handle);
+            self.rename_was_focused = true;
+            self.rename_focus_path = Some(path);
+        } else if self.rename_was_focused
+            && !self.rename_input.read(cx).focus_handle(cx).is_focused(window)
+        {
+            self.rename_was_focused = false;
+            self.rename_focus_path = None;
+            self.app.commit_rename();
         }
-        self.drain();
-        self.watch_tabs();
-        // The bin is also re-listed when the window is brought back, in case a change slipped by.
-        let focused = ctx.input(|i| i.focused);
-        if focused && !self.had_focus {
-            self.reload_bins();
-            // Tagged items may have been renamed or moved meanwhile.
-            self.want_tag_check();
-        }
-        self.had_focus = focused;
-        self.clip.poll();
-        self.run_tag_check(ctx);
-        self.track_system(ctx);
-        // The glass menu's window, once there has been a menu.
-        shellman_ui::menu::popup::declare(ctx);
-        shellman_ui::app_icon::sync_window_icon(ctx, shellman_ui::app_icon::Kind::Files);
-        let show_hidden = self.settings.show_hidden;
-        for t in &mut self.tabs {
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let now = self.app.now_secs();
+        self.app.warm_shell_menu(now);
+        let mut dirty = false;
+        dirty |= self.app.drain();
+        dirty |= self.app.watch_tabs();
+        self.app.clip.poll();
+        self.app.run_tag_check(now);
+        dirty |= self.app.track_system(now);
+
+        let show_hidden = self.app.settings.show_hidden;
+        for t in &mut self.app.tabs {
             if t.dirty {
                 t.rebuild_view(show_hidden);
+                dirty = true;
             }
         }
-        self.thumbs.poll(ctx);
-        self.counts.poll();
-        self.apps.poll(ctx);
-        if self.pick.is_some() {
-            self.pick_follow_selection();
-            self.pick_poll();
+        dirty |= self.app.thumbs.poll();
+        self.app.counts.poll();
+        dirty |= self.app.apps.poll();
+
+        if self.app.pick.is_some() {
+            self.app.pick_follow_selection();
+            self.app.pick_poll(now);
         }
-        let mut actions = Vec::new();
-        self.test_menu(ctx, &mut actions);
-        self.pick_keys(ctx, &mut actions);
-        self.keyboard(ctx, &mut actions);
-        self.dnd_begin(ctx, &mut actions);
 
-        // Before the layout, which hands the open dialog to the glass with the sheet.
-        self.dialogs(ctx);
-        self.layout(ctx, &mut actions);
-        self.timing_marks(ctx);
-
+        let mut actions = std::mem::take(&mut self.queued_actions);
+        let pinned = self.app.settings.pins.clone();
+        let tags = self.app.tag_menu_state();
+        if let Some(notice) = self.app.menu.poll(now, self.app.scale, &pinned, &tags, &mut actions) {
+            self.app.toast(notice);
+            dirty = true;
+        }
+        if let Some(folder) = self.app.menu.take_made() {
+            let until = now + 10.0;
+            let tab = &mut self.app.tabs[self.app.active];
+            if tab.loc.dir() == Some(folder.as_path()) {
+                tab.expect_new = Some((tab.entries.iter().map(|e| e.path.clone()).collect(), until));
+            }
+        }
         for a in actions {
-            self.apply(a);
+            self.app.apply(a);
+            dirty = true;
         }
-        // After the actions, so a menu opened by this frame's right click is drawn in this frame.
-        self.context_menu(ctx);
-        self.dnd_end(ctx);
 
-        let title = match self.picker() {
-            Some(p) => crate::pick::button::title(&p.session.req),
-            None => format!("{} - Files", self.tabs[self.active].loc.title()),
-        };
-        if title != self.title {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
-            self.title = title;
+        if let Some(text) = self.app.pending_clipboard_text.take() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
-        // A picker's changes (the view, hidden items) last only while it is open.
-        if std::mem::take(&mut self.save_pending) && self.pick.is_none() {
-            self.settings.tabs = self
+
+        if std::mem::take(&mut self.app.save_pending) && self.app.pick.is_none() {
+            self.app.settings.tabs = self
+                .app
                 .tabs
                 .iter()
                 .filter_map(|t| t.loc.dir().map(Path::to_path_buf))
                 .collect();
-            crate::settings::save_settings(&self.settings);
+            crate::settings::save_settings(&self.app.settings);
         }
+
+        if dirty || self.app.toast.is_some() || self.app.menu.is_open() {
+            cx.notify();
+        }
+    }
+
+    fn flush_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.app.close_requested {
+            self.app.close_requested = false;
+            window.remove_window();
+            return;
+        }
+
+        let tab_sig = {
+            let tab = &self.app.tabs[self.app.active];
+            (tab.id, tab.filter.clone())
+        };
+        if self.last_synced_tab != tab_sig {
+            self.last_synced_tab = tab_sig.clone();
+            let text_now = self.search_input.read(cx).text().to_owned();
+            if text_now != tab_sig.1 {
+                self.search_input.update(cx, |tf, cx| tf.set_text(tab_sig.1, cx));
+            }
+        }
+
+        let title = match self.app.picker() {
+            Some(pk) => crate::pick::button::title(&pk.session.req),
+            None => format!("{} - Files", self.app.tabs[self.app.active].loc.title()),
+        };
+        if title != self.app.title {
+            window.set_window_title(&title);
+            self.app.title = title;
+        }
+    }
+
+    fn any_field_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.search_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.path_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.rename_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.pick_name_input.read(cx).focus_handle(cx).is_focused(window)
+            || self
+                .tag_inputs
+                .iter()
+                .any(|tf| tf.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        let mods = &ev.keystroke.modifiers;
+
+        if self.app.dialog.is_some() {
+            if self.app.confirm_dialog_key(key == "enter", key == "escape") {
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
+
+        if self.app.editing_path.is_some() && self.path_input.read(cx).focus_handle(cx).is_focused(window) {
+            if key == "enter" {
+                let typed = self.path_input.read(cx).text().to_owned();
+                self.app.editing_path = None;
+                self.path_was_focused = false;
+                let mut actions = Vec::new();
+                self.app.go_to_typed(typed.trim().trim_matches('"'), &mut actions);
+                self.queued_actions.extend(actions);
+                window.focus(&self.focus_handle);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if key == "escape" {
+                self.app.editing_path = None;
+                self.path_was_focused = false;
+                window.focus(&self.focus_handle);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
+
+        if self.app.rename.is_some() && self.rename_input.read(cx).focus_handle(cx).is_focused(window) {
+            if key == "enter" {
+                self.app.commit_rename();
+                self.rename_was_focused = false;
+                window.focus(&self.focus_handle);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if key == "escape" {
+                self.app.rename = None;
+                self.rename_was_focused = false;
+                window.focus(&self.focus_handle);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
+
+        if self.search_input.read(cx).focus_handle(cx).is_focused(window) && key == "escape" {
+            self.search_input.update(cx, |tf, cx| tf.set_text("", cx));
+            let tab = &mut self.app.tabs[self.app.active];
+            tab.filter.clear();
+            tab.dirty = true;
+            window.focus(&self.focus_handle);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        if self.app.pick.is_some() && self.pick_name_input.read(cx).focus_handle(cx).is_focused(window) {
+            if key == "enter" {
+                self.app.pick_submit();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if key == "escape" {
+                self.app.pick_cancel();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
+
+        let typing = self.any_field_focused(window, cx);
+        let mut actions = Vec::new();
+        if self.app.handle_key_down(ev, typing, &mut actions) {
+            self.queued_actions.extend(actions);
+            cx.stop_propagation();
+            cx.notify();
+        }
+        let _ = mods;
+    }
+}
+
+impl Focusable for FilesView {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for FilesView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::current();
+        let vs = window.viewport_size();
+        self.app.viewport_rect = Rect::from_min_size(pos2(0.0, 0.0), geom::vec2(f32::from(vs.width), f32::from(vs.height)));
+        self.app.scale = window.scale_factor();
+
+        let focused = window.is_window_active();
+        if focused && !self.app.had_focus {
+            self.app.reload_bins();
+            self.app.want_tag_check();
+        }
+        self.app.had_focus = focused;
+
+        if keys::menu_key_pressed(focused) {
+            self.queue_action(Action::MenuKey);
+        }
+
+        let mut dnd_actions = Vec::new();
+        self.app.dnd_begin(self.app.scale, self.press_item.is_some(), &mut dnd_actions);
+        self.queued_actions.extend(dnd_actions);
+
+        let pending = std::mem::take(&mut self.queued_actions);
+        for a in pending {
+            self.app.apply(a);
+        }
+        let show_hidden = self.app.settings.show_hidden;
+        for t in &mut self.app.tabs {
+            if t.dirty {
+                t.rebuild_view(show_hidden);
+            }
+        }
+        self.flush_actions(window, cx);
+
+        let now = self.app.now_secs();
+        let layout_el = self.render_layout(&p, now, window, cx);
+        self.hover_drop_zone = self.app.dnd_end();
+
+        let mut root = div()
+            .id("files-root")
+            .track_focus(&self.focus_handle)
+            .key_context("Files")
+            .size_full()
+            .bg(p.bg)
+            .text_color(p.text)
+            .font_family("Segoe UI")
+            .relative()
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                let pt = pos2(f32::from(ev.position.x), f32::from(ev.position.y));
+                this.app.last_pointer = Some(pt);
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    if let Some((r, from)) = this.press_item {
+                        if dnd::past_threshold(from, pt, this.app.scale) {
+                            this.press_item = None;
+                            this.app.drag_out(r, this.app.scale);
+                        }
+                    } else if this.app.tabs[this.app.active].band.is_some() {
+                        this.active_band_rect = this.active_layout.and_then(|l| {
+                            interact::update_band(&mut this.app.tabs[this.app.active], l, Some(pt), 0.016)
+                        });
+                        cx.notify();
+                    }
+                } else {
+                    this.press_item = None;
+                    if this.app.tabs[this.app.active].band.take().is_some() {
+                        this.active_band_rect = None;
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.press_item = None;
+                    this.app.tabs[this.app.active].band = None;
+                    if this.active_band_rect.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(layout_el);
+
+        if let Some((r, radius)) = self.hover_drop_zone {
+            let mut fill = p.accent_bg;
+            fill.a = 46.0 / 255.0;
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(r.left() + 1.0))
+                    .top(px(r.top() + 1.0))
+                    .w(px((r.width() - 2.0).max(1.0)))
+                    .h(px((r.height() - 2.0).max(1.0)))
+                    .rounded(px(radius))
+                    .bg(fill)
+                    .border_2()
+                    .border_color(p.accent),
+            );
+        }
+
+        if let Some(dialog_el) = self.render_dialog(&p, cx) {
+            root = root.child(dialog_el);
+        }
+
+        let menu_entity_pick = cx.entity().clone();
+        let menu_entity_sub = cx.entity().clone();
+        let menu_entity_close = cx.entity().clone();
+        if let Some(menu_el) = popup::render_popup(
+            &self.app.menu.menu,
+            &p,
+            move |pick, _, cx| {
+                menu_entity_pick.update(cx, |this, cx| {
+                    this.app.menu.menu.pick(pick);
+                    cx.notify();
+                });
+            },
+            move |depth, idx, on_open, _, cx| {
+                menu_entity_sub.update(cx, |this, cx| {
+                    this.app.menu.menu.set_sub_path(depth, idx, on_open);
+                    cx.notify();
+                });
+            },
+            move |window, cx| {
+                menu_entity_close.update(cx, |this, cx| {
+                    this.app.menu.close();
+                    window.focus(&this.focus_handle);
+                    cx.notify();
+                });
+            },
+        ) {
+            root = root.child(menu_el);
+        }
+
+        root
     }
 }
 
@@ -1007,7 +1269,6 @@ mod tests {
     #[test]
     fn nothing_is_deleted_for_good_without_saying_so() {
         assert_eq!(delete_step(0, true), DeleteStep::AskRecycle);
-        // A drop on the bin is the confirmation, as long as everything goes there.
         assert_eq!(delete_step(0, false), DeleteStep::Recycle);
         assert_eq!(delete_step(1, true), DeleteStep::AskPermanent);
         assert_eq!(delete_step(3, false), DeleteStep::AskPermanent);
@@ -1023,7 +1284,6 @@ mod tests {
         let (a, b) = (src.join("a.txt"), src.join("b.txt"));
         std::fs::write(&a, "a").unwrap();
         std::fs::write(&b, "b").unwrap();
-        // A copy: a arrived under its own name, b under the name a conflict gave it.
         std::fs::write(dst.join("a.txt"), "a").unwrap();
         std::fs::write(dst.join("b (2).txt"), "b").unwrap();
         let renamed = vec![(dst.join("b.txt"), dst.join("b (2).txt"))];
@@ -1032,13 +1292,11 @@ mod tests {
             arrivals(&plan(Op::Copy, both.clone(), &dst), &renamed),
             vec![(a.clone(), dst.join("a.txt")), (b.clone(), dst.join("b (2).txt"))]
         );
-        // A move counts only what left its folder.
         std::fs::remove_file(&a).unwrap();
         assert_eq!(
             arrivals(&plan(Op::Move, both, &dst), &renamed),
             vec![(a.clone(), dst.join("a.txt"))]
         );
-        // A copy beside the original, named by the shell.
         std::fs::write(src.join("b - Copy.txt"), "b").unwrap();
         let dup = plan(Op::Duplicate, vec![b.clone()], &src);
         assert_eq!(

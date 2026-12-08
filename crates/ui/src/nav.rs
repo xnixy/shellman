@@ -36,7 +36,7 @@ pub fn nav_row_with(
     if c.high_contrast {
         theme::contrast_outline(ui, rect, shape::NAV_ROW, resp.hovered(), active);
     } else if active {
-        p.rect_filled(rect, round, c.field);
+        p.rect(rect, round, c.accent_bg, egui::Stroke::new(1.0_f32, c.accent_border), egui::StrokeKind::Inside);
     } else if resp.hovered() {
         p.rect_filled(rect, round, c.row_hover);
     }

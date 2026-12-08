@@ -1,272 +1,307 @@
-//! The Firefox group (on the Appearance page): whether Firefox is installed, which profile (the
-//! installation's own preselected, a list for the others), the Islands look's state there, and
-//! Install / Update / Remove with a "with scripts" switch (`shellman_core::firefox`).
-//!
-//! Reading the profiles and doing the work happen on threads of their own; the profiles are read
-//! again every few seconds while the page shows, so closing Firefox clears the "Firefox is open"
-//! line without a click.
+//! Firefox (Appearance): Glasshouse look for Firefox (tabs and toolbars tinted through the
+//! window, vertical tabs supported, no forced islands). Installs and removes via
+//! `shellman_core::firefox`.
 
+use crate::app::SettingsView;
 use crate::page;
-use crate::sections::updates_rows::row_button;
-use shellman_ui::widgets::toggle;
+use crate::state::State;
+use gpui::{div, px, AnyElement, Context, Entity, IntoElement, ParentElement, Styled};
 use shellman_core::firefox::detect::{self, Install, Profiles};
 use shellman_core::firefox::look::{self, Status};
 use shellman_core::firefox::{actions, Source};
 use shellman_core::registry::Real;
-use shellman_ui::theme;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver};
 
-const RESCAN_SECS: f64 = 4.0;
-
-type Slot<T> = Arc<Mutex<Option<T>>>;
-
-/// One profile as last read.
-#[derive(Clone)]
-struct Row {
-    name: String,
-    path: PathBuf,
-    status: Status,
-    in_use: bool,
-}
-
-/// What a read found.
-#[derive(Clone, Default)]
-struct Scan {
+struct Reading {
+    source: Option<Source>,
     installs: Vec<Install>,
     profiles: Profiles,
-    rows: Vec<Row>,
-    /// The first installation's own profile.
-    default: Option<PathBuf>,
-    source: Option<Source>,
 }
 
-fn scan() -> Scan {
-    let installs = detect::installs(&Real);
-    if installs.is_empty() {
-        return Scan::default();
-    }
-    let profiles = Profiles::read();
-    let source = Source::find();
-    let rows = profiles
-        .list
-        .iter()
-        .filter(|p| p.path.is_dir())
-        .map(|p| Row { name: p.name.clone(), path: p.path.clone(), status: look::status(&p.path, source.as_ref()), in_use: detect::in_use(&p.path) })
-        .collect();
-    let default = installs.iter().find_map(|i| profiles.default_for(i));
-    Scan { installs, profiles, rows, default, source }
-}
-
-/// The group's live state.
 #[derive(Default)]
 pub struct FirefoxView {
-    data: Option<Scan>,
-    /// A finished read, with the number of the read it was.
-    scan: Slot<(u64, Scan)>,
-    scanning: bool,
-    /// Reads started so far, and the first read that started after the last work ended: the
-    /// switch is set again from that one (an older read still shows what was there before).
-    scans: u64,
-    resync_from: Option<u64>,
-    last_scan: f64,
-    /// The profile picked (None: the default, once known).
-    chosen: Option<PathBuf>,
-    /// The switch, and the profile it was last set from.
+    reading: Option<Reading>,
+    statuses: Vec<Status>,
+    install_idx: usize,
+    profile_idx: usize,
     scripts: bool,
-    scripts_for: Option<PathBuf>,
-    work: Option<Slot<Result<String, String>>>,
-    note: Option<Result<String, String>>,
+    busy: bool,
+    rx_read: Option<Receiver<Reading>>,
+    rx_done: Option<Receiver<Result<String, String>>>,
+    note: Option<(bool, String)>,
 }
 
 impl FirefoxView {
-    fn start_scan(&mut self, ctx: &egui::Context, now: f64) {
-        self.scanning = true;
-        self.last_scan = now;
-        self.scans += 1;
-        let n = self.scans;
-        let (slot, ctx) = (self.scan.clone(), ctx.clone());
+    fn start(&mut self) {
+        if self.reading.is_none() && self.rx_read.is_none() {
+            self.refresh();
+        }
+    }
+
+    fn refresh(&mut self) {
+        let (tx, rx) = channel();
+        self.rx_read = Some(rx);
         std::thread::spawn(move || {
-            *slot.lock().unwrap() = Some((n, scan()));
-            ctx.request_repaint();
-        });
-    }
-
-    fn poll(&mut self, ctx: &egui::Context) {
-        let now = ctx.input(|i| i.time);
-        if let Some((n, s)) = self.scan.lock().unwrap().take() {
-            if self.resync_from.is_some_and(|from| n >= from) {
-                self.resync_from = None;
-                self.scripts_for = None; // set the switch again from what is there now
-            }
-            self.data = Some(s);
-            self.scanning = false;
-        }
-        let finished = self.work.as_ref().and_then(|w| w.lock().unwrap().take());
-        if let Some(r) = finished {
-            self.work = None;
-            self.note = Some(r);
-            self.start_scan(ctx, now);
-            self.resync_from = Some(self.scans);
-        }
-        if !self.scanning && self.work.is_none() && (self.data.is_none() || now - self.last_scan > RESCAN_SECS) {
-            self.start_scan(ctx, now);
-        }
-        ctx.request_repaint_after(std::time::Duration::from_secs_f64(RESCAN_SECS));
-    }
-
-    fn run(&mut self, ctx: &egui::Context, job: impl FnOnce() -> Result<String, String> + Send + 'static) {
-        let slot: Slot<Result<String, String>> = Arc::default();
-        self.work = Some(slot.clone());
-        self.note = None;
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let r = job();
-            *slot.lock().unwrap() = Some(r);
-            ctx.request_repaint();
-        });
-    }
-}
-
-/// The installation the scripts in `profile` are for: the one that opens it by default, else the
-/// first.
-fn install_for(s: &Scan, profile: &Path) -> Option<Install> {
-    s.installs.iter().find(|i| s.profiles.default_for(i).is_some_and(|d| d == profile)).or(s.installs.first()).cloned()
-}
-
-/// A muted line as a row of the group.
-fn muted(ui: &mut egui::Ui, text: &str) {
-    page::row_with(ui, |ui| {
-        ui.add(egui::Label::new(theme::muted(text).size(12.5)).wrap());
-    });
-}
-
-fn status_text(row: &Row) -> &'static str {
-    match row.status {
-        Status::NotInstalled => "The look is not installed in this profile.",
-        Status::Installed { scripts: false } => "The look is installed.",
-        Status::Installed { scripts: true } => "The look is installed, with scripts.",
-        Status::Outdated { .. } => "The look is installed but out of date: Update brings it in line with this shellman.",
-    }
-}
-
-pub fn group(ui: &mut egui::Ui, v: &mut FirefoxView) {
-    let ctx = ui.ctx().clone();
-    v.poll(&ctx);
-    let Some(s) = v.data.clone() else {
-        muted(ui, "Looking for Firefox…");
-        return;
-    };
-    if s.installs.is_empty() {
-        muted(ui, "Firefox is not installed. When it is, shellman can give it the Islands look here.");
-        return;
-    }
-    let folders: Vec<String> = s.installs.iter().map(|i| i.dir.display().to_string()).collect();
-    page::row(ui, "Firefox", &format!("Installed ({}). The Islands look: floating glass pills and rounded islands, no window frame.", folders.join(", ")), |_| {});
-    if s.source.is_none() {
-        muted(ui, "The look's files are missing from shellman's folder (firefox). Reinstall shellman to get them back.");
-        return;
-    }
-    if s.rows.is_empty() {
-        muted(ui, "Firefox has no profiles yet. Start Firefox once, then come back.");
-        return;
-    }
-
-    // The profile: the default until another is picked.
-    let chosen = v.chosen.clone().or_else(|| s.default.clone());
-    let row = chosen.as_ref().and_then(|c| s.rows.iter().find(|r| &r.path == c)).cloned();
-    let label = |r: &Row| {
-        let default = s.default.as_ref() == Some(&r.path);
-        if default { format!("{} (default)", r.name) } else { r.name.clone() }
-    };
-    let shown = row.as_ref().map(label).unwrap_or_else(|| "Choose a profile".into());
-    page::row(ui, "Profile", "", |ui| {
-        let resp = egui::ComboBox::from_id_salt("firefox-profile").width(300.0_f32.min(ui.available_width() * 0.6)).selected_text(&shown).show_ui(ui, |ui| {
-            for r in &s.rows {
-                let selected = row.as_ref().is_some_and(|c| c.path == r.path);
-                if ui.selectable_label(selected, label(r)).on_hover_text(r.path.display().to_string()).clicked() {
-                    v.chosen = Some(r.path.clone());
-                    v.note = None;
-                }
-            }
-        });
-        resp.response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, format!("Firefox profile, {shown}")));
-    });
-    let Some(row) = row else {
-        muted(ui, "Firefox does not say which profile it opens by default; choose one.");
-        return;
-    };
-
-    // The switch follows what is installed whenever the profile changes; on (the default) where
-    // the look is not installed yet.
-    if v.scripts_for.as_ref() != Some(&row.path) {
-        v.scripts_for = Some(row.path.clone());
-        v.scripts = match row.status {
-            Status::NotInstalled => true,
-            Status::Installed { scripts } | Status::Outdated { scripts } => scripts,
-        };
-    }
-    // Busy until a read after the work shows what is there now (the last one may be older).
-    let busy = v.work.is_some() || v.resync_from.is_some();
-    ui.add_enabled_ui(!busy, |ui| {
-        page::row(
-            ui,
-            "With scripts",
-            "Accent and glass follow shellman live, and more, smaller islands. Firefox then runs shellman's script files from the profile with full browser rights. Putting their loader in Firefox's folder asks for administrator rights once.",
-            |ui| toggle(ui, &mut v.scripts, "With scripts"),
-        );
-    });
-
-    let installed_scripts = matches!(row.status, Status::Installed { scripts: true } | Status::Outdated { scripts: true });
-    let can = !busy && !row.in_use;
-    let mut press = None;
-    page::row(ui, "Islands look", status_text(&row), |ui| {
-        // Right to left: what is under way at the row's end, then the buttons last to first.
-        if busy {
-            ui.label(theme::muted("Working…").size(12.5));
-            ui.add(egui::Spinner::new().size(14.0));
-        }
-        match row.status {
-            Status::NotInstalled => {
-                if row_button(ui, "Install", can).clicked() {
-                    press = Some(true);
-                }
-            }
-            _ => {
-                if row_button(ui, "Remove", can).clicked() {
-                    press = Some(false);
-                }
-                let stale = matches!(row.status, Status::Outdated { .. }) || installed_scripts != v.scripts;
-                if stale && row_button(ui, "Update", can).clicked() {
-                    press = Some(true);
-                }
-            }
-        }
-    });
-    if row.in_use {
-        page::row_with(ui, |ui| {
-            ui.add(egui::Label::new(theme::muted("Firefox is open with this profile. Close Firefox to change the look.").size(12.5).color(theme::colors().danger)).wrap());
-        });
-    }
-    match press {
-        Some(true) => {
-            let (src, profile, profiles, installs) = (s.source.clone().expect("checked"), row.path.clone(), s.profiles.clone(), s.installs.clone());
-            let target = if v.scripts { install_for(&s, &row.path) } else { None };
-            v.run(&ctx, move || actions::apply(&profile, &src, target.as_ref(), &profiles, &installs, None));
-        }
-        Some(false) => {
-            let (profile, profiles, installs) = (row.path.clone(), s.profiles.clone(), s.installs.clone());
-            v.run(&ctx, move || actions::remove(&profile, &profiles, &installs, None));
-        }
-        None => {}
-    }
-    match &v.note {
-        Some(Ok(msg)) => muted(ui, msg),
-        Some(Err(msg)) => {
-            page::row_with(ui, |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(msg).size(12.5).color(theme::colors().danger)).wrap());
+            let source = Source::find();
+            let installs = detect::installs(&Real);
+            let profiles = Profiles::read();
+            let _ = tx.send(Reading {
+                source,
+                installs,
+                profiles,
             });
-        }
-        None => {}
+        });
     }
+
+    fn recompute_statuses(&mut self) {
+        let Some(r) = &self.reading else { return };
+        let src = r.source.as_ref();
+        self.statuses = r
+            .profiles
+            .list
+            .iter()
+            .map(|p| look::status(&p.path, src))
+            .collect();
+        if !r.installs.is_empty() && self.install_idx >= r.installs.len() {
+            self.install_idx = 0;
+        }
+        if let Some(inst) = r.installs.get(self.install_idx) {
+            if let Some(def) = r.profiles.default_for(inst) {
+                if let Some(pos) = r.profiles.list.iter().position(|p| p.path == def) {
+                    self.profile_idx = pos;
+                }
+            }
+        }
+        if let Some(Status::Installed { scripts } | Status::Outdated { scripts }) =
+            self.statuses.get(self.profile_idx)
+        {
+            self.scripts = *scripts;
+        }
+    }
+
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(rx) = &self.rx_read {
+            if let Ok(r) = rx.try_recv() {
+                self.reading = Some(r);
+                self.rx_read = None;
+                self.recompute_statuses();
+                changed = true;
+            }
+        }
+        if let Some(rx) = &self.rx_done {
+            if let Ok(res) = rx.try_recv() {
+                self.busy = false;
+                self.rx_done = None;
+                match res {
+                    Ok(msg) => self.note = Some((true, msg)),
+                    Err(e) => self.note = Some((false, e)),
+                }
+                self.refresh();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn run_apply(&mut self, profile: PathBuf, src: Source, scripts_for: Option<Install>) {
+        let Some(r) = &self.reading else { return };
+        let profiles = r.profiles.clone();
+        let installs = r.installs.clone();
+        self.busy = true;
+        self.note = None;
+        let (tx, rx) = channel();
+        self.rx_done = Some(rx);
+        std::thread::spawn(move || {
+            let res = actions::apply(&profile, &src, scripts_for.as_ref(), &profiles, &installs, None);
+            let _ = tx.send(res);
+        });
+    }
+
+    fn run_remove(&mut self, profile: PathBuf) {
+        let Some(r) = &self.reading else { return };
+        let profiles = r.profiles.clone();
+        let installs = r.installs.clone();
+        self.busy = true;
+        self.note = None;
+        let (tx, rx) = channel();
+        self.rx_done = Some(rx);
+        std::thread::spawn(move || {
+            let res = actions::remove(&profile, &profiles, &installs, None);
+            let _ = tx.send(res);
+        });
+    }
+}
+
+pub fn group(
+    st: &mut State,
+    view: Entity<SettingsView>,
+    _cx: &mut Context<SettingsView>,
+) -> gpui::Div {
+    let p = st.palette;
+    st.firefox.start();
+    st.firefox.poll();
+
+    let Some(r) = &st.firefox.reading else {
+        return page::group(
+            "Firefox",
+            vec![page::muted_row("Looking for Firefox...", &p)],
+            &p,
+        );
+    };
+
+    if r.profiles.list.is_empty() {
+        return page::group(
+            "Firefox",
+            vec![page::muted_row(
+                "No Firefox profile found. Start Firefox once to create one.",
+                &p,
+            )],
+            &p,
+        );
+    }
+
+    let prof = &r.profiles.list[st.firefox.profile_idx.min(r.profiles.list.len() - 1)];
+    let status = st
+        .firefox
+        .statuses
+        .get(st.firefox.profile_idx)
+        .copied()
+        .unwrap_or(Status::NotInstalled);
+
+    let mut rows: Vec<AnyElement> = Vec::new();
+    rows.push(page::muted_row(
+        "Glasshouse styling for Firefox tabs, toolbars, vertical tabs, and popups without forced islands.",
+        &p,
+    ));
+
+    if r.profiles.list.len() > 1 {
+        let items: Vec<(String, bool)> = r
+            .profiles
+            .list
+            .iter()
+            .enumerate()
+            .map(|(i, pr)| (pr.name.clone(), i == st.firefox.profile_idx))
+            .collect();
+        let v_pr = view.clone();
+        rows.push(
+            page::row(
+                "Profile",
+                &prof.path.display().to_string(),
+                page::dropdown(
+                    "ff-profile-dd",
+                    "ff-profile",
+                    st.open_dropdown.as_deref(),
+                    240.0,
+                    &prof.name,
+                    items,
+                    &p,
+                    v_pr.clone(),
+                    move |k, _, cx| {
+                        v_pr.update(cx, |this, cx| {
+                            this.st.firefox.profile_idx = k;
+                            this.st.firefox.recompute_statuses();
+                            cx.notify();
+                        });
+                    },
+                ),
+                &p,
+            )
+            .into_any_element(),
+        );
+    }
+
+    let can_scripts = r.installs.get(st.firefox.install_idx).cloned();
+    let v_sc = view.clone();
+    rows.push(
+        page::row(
+            "Window backdrop scripts",
+            "Optional autoconfig integration so Firefox follows Windows acrylic backdrop settings.",
+            page::toggle(
+                "ff-scripts-tog",
+                st.firefox.scripts,
+                can_scripts.is_none() || st.firefox.busy,
+                &p,
+                move |on, _, cx| {
+                    v_sc.update(cx, |this, cx| {
+                        this.st.firefox.scripts = on;
+                        cx.notify();
+                    });
+                },
+            ),
+            &p,
+        )
+        .into_any_element(),
+    );
+
+    let action_label = match status {
+        Status::NotInstalled => "Install",
+        Status::Outdated { .. } => "Update",
+        Status::Installed { .. } => "Reinstall",
+    };
+    let status_text = match status {
+        Status::NotInstalled => "Not installed in this profile.",
+        Status::Outdated { .. } => "Installed, update available.",
+        Status::Installed { .. } => "Installed and up to date.",
+    };
+
+    let src_opt = r.source.clone();
+    let prof_path = prof.path.clone();
+    let prof_rm = prof.path.clone();
+    let inst_for = if st.firefox.scripts { can_scripts } else { None };
+    let busy = st.firefox.busy;
+
+    let mut btns = div().flex().items_center().gap(px(8.));
+    if status.installed() {
+        let v_rm = view.clone();
+        btns = btns.child(page::action_button(
+            "ff-remove",
+            "Remove",
+            false,
+            true,
+            !busy,
+            &p,
+            move |_, cx| {
+                let p_path = prof_rm.clone();
+                v_rm.update(cx, |this, cx| {
+                    this.st.firefox.run_remove(p_path);
+                    cx.notify();
+                });
+            },
+        ));
+    }
+    if let Some(src) = src_opt {
+        let v_ap = view;
+        btns = btns.child(page::action_button(
+            "ff-apply",
+            action_label,
+            true,
+            false,
+            !busy,
+            &p,
+            move |_, cx| {
+                let s = src.clone();
+                let p_path = prof_path.clone();
+                let inst = inst_for.clone();
+                v_ap.update(cx, |this, cx| {
+                    this.st.firefox.run_apply(p_path, s, inst);
+                    cx.notify();
+                });
+            },
+        ));
+    } else {
+        rows.push(page::note_row(
+            "Firefox integration files were not found next to shellman.",
+            Some(false),
+            &p,
+        ));
+    }
+
+    rows.push(page::row(&format!("Profile: {}", prof.name), status_text, btns, &p).into_any_element());
+    if let Some((good, msg)) = &st.firefox.note {
+        rows.push(page::note_row(msg, Some(*good), &p));
+    }
+
+    page::group("Firefox", rows, &p)
 }

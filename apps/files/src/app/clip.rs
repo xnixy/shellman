@@ -20,14 +20,13 @@ pub(super) struct Clip {
 }
 
 impl Clip {
-    /// Start following the clipboard; the window is drawn again whenever it changes.
-    pub(super) fn new(ctx: &egui::Context) -> Self {
+    /// Start following the clipboard.
+    pub(super) fn new() -> Self {
         let state = Arc::new(Mutex::new(clip::State::default()));
-        let (shared, ctx) = (state.clone(), ctx.clone());
+        let shared = state.clone();
         clip::listen(Arc::new(move || {
             let st = clip::state();
             *shared.lock().unwrap() = st;
-            ctx.request_repaint();
         }));
         Self {
             state,
@@ -84,11 +83,10 @@ impl super::FileMan {
             return;
         }
         let n = paths.len();
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let tx = self.tx.clone();
         std::thread::spawn(move || {
             if let Err(e) = clip::put(paths, cut) {
                 let _ = tx.send(Msg::Toast(format!("Couldn't use the clipboard: {e}")));
-                ctx.request_repaint();
             }
         });
         let verb = if cut { "Cut" } else { "Copied" };
@@ -101,7 +99,7 @@ impl super::FileMan {
         let Some(dir) = self.tabs[self.active].loc.dir().map(Path::to_path_buf) else {
             return;
         };
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let tx = self.tx.clone();
         std::thread::spawn(move || {
             let (payload, effect, seq) = clip::payload();
             let msg = match payload {
@@ -111,7 +109,6 @@ impl super::FileMan {
                 Payload::Nothing => Msg::Toast("Nothing to paste".into()),
             };
             let _ = tx.send(msg);
-            ctx.request_repaint();
         });
     }
 

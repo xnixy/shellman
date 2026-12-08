@@ -1,10 +1,8 @@
 //! Folders the user pinned to the rail: the list operations, the rail's icons, and which pins
 //! point at a folder that is no longer there.
 
-use super::tab::Loc;
 use super::rail::{Kind, Spot};
-use egui::Id;
-use shellman_ui::rail::{Icon, Row};
+use super::tab::Loc;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -43,13 +41,9 @@ pub(super) fn unpin(list: &mut Vec<PathBuf>, p: &Path) -> bool {
     list.len() != before
 }
 
-/// What the right-click menu of a folder says. The menu is drawn far from the sidebar's state, so
-/// the pinned list is left in the context's memory each frame.
-pub(super) fn menu_label(ctx: &egui::Context, p: &Path) -> &'static str {
-    let pinned: Vec<PathBuf> = ctx
-        .data(|d| d.get_temp(Id::new("pinned_folders")))
-        .unwrap_or_default();
-    if is_pinned(&pinned, p) {
+/// What the right-click menu of a folder says.
+pub(super) fn menu_label(pinned: &[PathBuf], p: &Path) -> &'static str {
+    if is_pinned(pinned, p) {
         "Unpin from sidebar"
     } else {
         "Pin to sidebar"
@@ -66,21 +60,16 @@ pub(super) struct Exists {
 }
 
 impl Exists {
-    fn refresh(&mut self, ctx: &egui::Context, pins: &[PathBuf]) {
-        let now = ctx.input(|i| i.time);
+    fn refresh(&mut self, pins: &[PathBuf], now: f64) {
         if now - self.asked_at < 5.0 && self.asked_for == pins {
             return;
         }
         self.asked_at = now;
         self.asked_for = pins.to_vec();
-        let (known, pins, ctx) = (self.known.clone(), pins.to_vec(), ctx.clone());
+        let (known, pins) = (self.known.clone(), pins.to_vec());
         std::thread::spawn(move || {
             let found: HashMap<String, bool> = pins.iter().map(|p| (key(p), p.is_dir())).collect();
-            let changed = *known.lock().unwrap() != found;
             *known.lock().unwrap() = found;
-            if changed {
-                ctx.request_repaint();
-            }
         });
     }
 
@@ -94,13 +83,22 @@ impl Exists {
     }
 }
 
+/// A pinned folder entry prepared for rendering in the sidebar rail.
+pub(super) struct PinRailItem {
+    pub(super) id: String,
+    pub(super) initial: String,
+    pub(super) title: String,
+    pub(super) tip: String,
+    pub(super) there: bool,
+    pub(super) spot: Spot,
+}
+
 impl super::FileMan {
     /// The pinned folders' rows on the rail: the folder's initial for its icon (it tells pins
     /// apart when the rail is folded), the path beside it on hover, faded when it is gone.
-    pub(super) fn rail_pins(&mut self, ctx: &egui::Context) -> Vec<(Row<'static>, Spot)> {
+    pub(super) fn rail_pins(&mut self, now: f64) -> Vec<PinRailItem> {
         let pins = self.settings.pins.clone();
-        ctx.data_mut(|d| d.insert_temp(Id::new("pinned_folders"), pins.clone()));
-        self.pin_exists.refresh(ctx, &pins);
+        self.pin_exists.refresh(&pins, now);
         pins.into_iter()
             .map(|path| {
                 let loc = Loc::Dir(path.clone());
@@ -111,8 +109,14 @@ impl super::FileMan {
                 } else {
                     format!("{title} (not there any more)\n{}", path.display())
                 };
-                let row = Row::new(format!("pin:{}", path.display()), Icon::Initial(initial(&title)), title).tip(tip).dim(!there);
-                (row, Spot { loc, kind: Kind::Pin { there } })
+                PinRailItem {
+                    id: format!("pin:{}", path.display()),
+                    initial: initial(&title),
+                    title,
+                    tip,
+                    there,
+                    spot: Spot { loc, kind: Kind::Pin { there } },
+                }
             })
             .collect()
     }

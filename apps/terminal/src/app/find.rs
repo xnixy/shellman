@@ -14,9 +14,6 @@ use alacritty_terminal::index::{Column, Direction, Line, Point};
 use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::term::Term;
 use crate::snapshot::Highlight;
-use egui::{Align2, Id, Rect, Stroke};
-use shellman_ui::chips::round_icon;
-use shellman_ui::theme::{self, colors, glyph, icon_font};
 use std::time::{Duration, Instant};
 
 /// The box's width (narrower when the window is), and its height.
@@ -54,7 +51,6 @@ const CHUNK: i32 = 2000;
 const BUDGET: Duration = Duration::from_millis(4);
 /// The count starts over at most this often while output comes.
 const RECOUNT: Duration = Duration::from_millis(400);
-const EDIT: &str = "term-find";
 
 /// Regex metacharacters, escaped so the query is found as typed.
 pub fn literal(query: &str, case: bool) -> String {
@@ -111,8 +107,21 @@ impl Find {
         *self = Find { generation: self.generation + 1, case: self.case, query: std::mem::take(&mut self.query), ..Find::default() };
     }
 
-    pub fn has_focus(&self, ctx: &egui::Context) -> bool {
-        self.open && ctx.memory(|m| m.has_focus(Id::new(EDIT)))
+    pub fn take_focus_request(&mut self) -> bool {
+        std::mem::take(&mut self.focus)
+    }
+
+    pub fn set_query(&mut self, query: String) -> bool {
+        if self.query == query {
+            return false;
+        }
+        self.query = query;
+        true
+    }
+
+    pub fn toggle_case(&mut self) {
+        self.case = !self.case;
+        self.focus = true;
     }
 
     /// Start over: a new query, case, or tab.
@@ -245,110 +254,7 @@ impl Find {
     }
 }
 
-/// What the box asks of the app this frame.
-#[derive(Default)]
-pub struct BoxOut {
-    /// The query or the case changed.
-    pub changed: bool,
-    /// Up (older) or down.
-    pub go: Option<bool>,
-    pub close: bool,
-}
 
-/// Draw the box's contents in `rect` (its fill and island are the caller's).
-pub fn contents(ui: &mut egui::Ui, rect: Rect, find: &mut Find) -> BoxOut {
-    let c = colors();
-    let mut out = BoxOut::default();
-    let id = Id::new(EDIT);
-    let focused = ui.memory(|m| m.has_focus(id));
-    if focused {
-        ui.painter().rect_stroke(rect.shrink(1.0), theme::shape::corner(theme::shape::POPOVER - 1.0), Stroke::new(1.0_f32, theme::with_alpha(c.accent_fill, 190)), egui::StrokeKind::Inside);
-    }
-    ui.painter().text(egui::pos2(rect.left() + 18.0, rect.center().y), Align2::LEFT_CENTER, glyph::SEARCH, icon_font(12.0), c.muted);
-    let show = parts(rect.width());
-    let label = find.count_label();
-    // From the right: close, down, up, case, the count.
-    let b = 30.0;
-    let mut x = rect.right() - 6.0;
-    let mut button = |ui: &mut egui::Ui, g: char, name: &str, tip: &str, on: bool| {
-        let r = Rect::from_center_size(egui::pos2(x - b / 2.0, rect.center().y), egui::vec2(b, b));
-        x -= b + 2.0;
-        let resp = round_icon(ui, r, Id::new(("find", name)), g, true, on, tip);
-        shellman_ui::hover::label(ui, &resp, tip);
-        resp.clicked()
-    };
-    if button(ui, glyph::CLOSE, "close", "Close (Esc)", false) {
-        out.close = true;
-    }
-    if button(ui, glyph::SORT_DOWN, "down", "Next down (Shift+Enter)", false) {
-        out.go = Some(false);
-    }
-    if button(ui, glyph::SORT_UP, "up", "Next up (Enter)", false) {
-        out.go = Some(true);
-    }
-    // The case toggle: "Aa", lit with the accent when on (in high contrast, outlined).
-    if show.case {
-        let r = Rect::from_center_size(egui::pos2(x - b / 2.0, rect.center().y), egui::vec2(b, b));
-        x -= b + 6.0;
-        let resp = ui.interact(r, Id::new(("find", "case")), egui::Sense::click());
-        if find.case {
-            ui.painter().circle_filled(r.center(), b / 2.0, c.accent_fill);
-        } else if resp.hovered() && !c.high_contrast {
-            ui.painter().circle_filled(r.center(), b / 2.0, shellman_ui::chips::soft_colors(c.light).1);
-        }
-        if c.high_contrast {
-            ui.painter().circle_stroke(r.center(), b / 2.0 - 0.5, Stroke::new(1.0_f32, c.text));
-        }
-        let fg = if find.case { c.on_accent } else { c.muted };
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, "Aa", egui::FontId::proportional(12.5), fg);
-        shellman_ui::hover::label(ui, &resp, if find.case { "Match case: on" } else { "Match case: off" });
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, find.case, "Match case"));
-        theme::focus_ring(ui, &resp, r, b / 2.0);
-        if resp.clicked() {
-            find.case = !find.case;
-            out.changed = true;
-        }
-    }
-    if show.count {
-        ui.painter().text(egui::pos2(x - 4.0, rect.center().y), Align2::RIGHT_CENTER, &label, egui::FontId::proportional(12.5), c.muted);
-        x -= COUNT_W;
-    }
-    // The field's name for a screen reader, with the count (which may not show).
-    let name = if label.is_empty() { "Find in the terminal".to_owned() } else { format!("Find in the terminal, {label}") };
-    let glyph_r = Rect::from_min_size(rect.min, egui::vec2(GLYPH_W, rect.height()));
-    let name_resp = ui.interact(glyph_r, Id::new(("find", "name")), egui::Sense::hover());
-    name_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &name));
-    let inner = Rect::from_min_max(egui::pos2(rect.left() + GLYPH_W, rect.top()), egui::pos2(x.max(rect.left() + GLYPH_W), rect.bottom()));
-    let edit = ui.put(
-        inner,
-        egui::TextEdit::singleline(&mut find.query)
-            .id(id)
-            .frame(false)
-            .hint_text(egui::RichText::new("Find").color(c.muted))
-            .vertical_align(egui::Align::Center)
-            .margin(egui::vec2(2.0, 0.0))
-            .desired_width(inner.width()),
-    )
-    .labelled_by(name_resp.id);
-    if std::mem::take(&mut find.focus) {
-        edit.request_focus();
-    }
-    if edit.changed() {
-        out.changed = true;
-    }
-    // Enter would leave the field: it steps instead, and the field keeps the keyboard.
-    let (enter, shift, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift, i.key_pressed(egui::Key::Escape)));
-    if edit.has_focus() || edit.lost_focus() {
-        if enter {
-            out.go = Some(!shift);
-            edit.request_focus();
-        }
-        if esc {
-            out.close = true;
-        }
-    }
-    out
-}
 
 
 #[cfg(test)]

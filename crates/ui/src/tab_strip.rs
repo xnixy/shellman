@@ -123,16 +123,17 @@ pub fn tab(ui: &mut Ui, rect: Rect, clip: Rect, t: &Tab) -> TabResponse {
     // the keyboard on it, it has a ring.
     crate::access::describe(&resp, || egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, t.active, t.title));
     let hovered = resp.hovered() || resp.dragged() || resp.has_focus();
-    // Glasshouse's tabs: rounded squares, the shown one in the field fill with a hairline.
+    // Guesthouse tabs: 7 pt rounded tab in `surface1` + hairline inside the 8 pt segmented strip.
     let r = crate::theme::shape::corner(crate::theme::shape::TAB.min(h / 2.0));
     let (soft, _, line) = soft_colors(c.light);
+    let active_fill = if c.high_contrast { soft } else { c.surface1 };
     let p = ui.painter().with_clip_rect(clip);
     if c.high_contrast {
         // Highlight only as an outline, never a fill under ordinary text.
         let stroke = if t.active { egui::Stroke::new(2.0_f32, c.accent_fill) } else { egui::Stroke::new(1.0_f32, c.text) };
         p.rect_stroke(rect, r, stroke, egui::StrokeKind::Inside);
     } else if t.active {
-        p.rect(rect, r, soft, line, egui::StrokeKind::Inside);
+        p.rect(rect, r, active_fill, line, egui::StrokeKind::Inside);
     } else if hovered {
         p.rect_filled(rect, r, c.row_hover);
     }

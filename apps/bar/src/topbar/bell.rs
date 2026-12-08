@@ -80,10 +80,22 @@ pub fn draw(ui: &mut egui::Ui, mid: f32, right: f32, badge: Badge) -> (egui::Rec
     let resp = ui.interact(rect, egui::Id::new("notifications bell"), egui::Sense::click());
     // "Selected" while the list is open.
     shellman_ui::theme::speak_selected(&resp, egui::WidgetType::Button, badge.open, || format!("Notifications, {}", tip(badge)));
-    highlight(ui, rect, &resp, (H / 2.0) as u8);
+    let pill_r = (H / 2.0) as u8;
+    let active = badge.open && !c.high_contrast;
+    if active {
+        ui.painter().rect_filled(rect, pill_r, c.primary);
+    } else {
+        highlight(ui, rect, &resp, pill_r);
+    }
     let glyph = if badge.dnd { BELL_OFF } else { BELL };
     let icon_x = if chip.is_some() { rect.left() + PAD + ICON / 2.0 } else { rect.center().x };
-    let color = if badge.open { c.accent_text } else { c.text };
+    let color = if active {
+        c.on_primary
+    } else if badge.open {
+        c.accent_text
+    } else {
+        c.text
+    };
     ui.painter().text(egui::pos2(icon_x, mid), egui::Align2::CENTER_CENTER, glyph, icon_font(ICON), color);
     if let Some(g) = chip {
         let r = egui::Rect::from_min_size(egui::pos2(icon_x + ICON / 2.0 + CHIP_GAP, mid - CHIP_H / 2.0), egui::vec2(chip_w, CHIP_H));

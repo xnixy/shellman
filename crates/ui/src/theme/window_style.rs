@@ -25,23 +25,30 @@ pub enum WindowStyle {
     #[default]
     #[serde(alias = "invisible")]
     Frosted,
+    /// Frosted glass with higher surface opacity for calmer readability.
+    Subtle,
     /// A solid window: islands on a page in the theme's colour.
     #[serde(rename = "solid")]
     NoTransparency,
 }
 
 impl WindowStyle {
-    pub const ALL: [WindowStyle; 2] = [WindowStyle::Frosted, WindowStyle::NoTransparency];
+    pub const ALL: [WindowStyle; 3] = [WindowStyle::Frosted, WindowStyle::Subtle, WindowStyle::NoTransparency];
 
     pub fn label(self) -> &'static str {
         match self {
             WindowStyle::Frosted => "Frosted",
+            WindowStyle::Subtle => "Subtle",
             WindowStyle::NoTransparency => "No transparency",
         }
     }
+
+    pub fn is_subtle(self) -> bool {
+        self == WindowStyle::Subtle
+    }
 }
 
-/// Light or dark, as the user chose it.
+/// Light or dark, or custom hex tokens, as the user chose it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeChoice {
@@ -50,16 +57,19 @@ pub enum ThemeChoice {
     Windows,
     Light,
     Dark,
+    /// User-defined hex color palette.
+    Custom,
 }
 
 impl ThemeChoice {
-    pub const ALL: [ThemeChoice; 3] = [ThemeChoice::Windows, ThemeChoice::Light, ThemeChoice::Dark];
+    pub const ALL: [ThemeChoice; 4] = [ThemeChoice::Windows, ThemeChoice::Light, ThemeChoice::Dark, ThemeChoice::Custom];
 
     pub fn label(self) -> &'static str {
         match self {
             ThemeChoice::Windows => "Windows",
             ThemeChoice::Light => "Light",
             ThemeChoice::Dark => "Dark",
+            ThemeChoice::Custom => "Custom",
         }
     }
 
@@ -68,6 +78,13 @@ impl ThemeChoice {
             ThemeChoice::Windows => egui::ThemePreference::System,
             ThemeChoice::Light => egui::ThemePreference::Light,
             ThemeChoice::Dark => egui::ThemePreference::Dark,
+            ThemeChoice::Custom => {
+                if super::custom_theme().is_dark() {
+                    egui::ThemePreference::Dark
+                } else {
+                    egui::ThemePreference::Light
+                }
+            }
         }
     }
 }
@@ -141,7 +158,7 @@ pub fn resolve(chosen: WindowStyle, w: Conditions) -> (WindowLook, Option<Overru
     match chosen {
         WindowStyle::NoTransparency => (WindowLook::Solid, None),
         _ if w.remote => (WindowLook::Bare, Some(Overruled::Remote)),
-        WindowStyle::Frosted => (WindowLook::Glass, None),
+        WindowStyle::Frosted | WindowStyle::Subtle => (WindowLook::Glass, None),
     }
 }
 
@@ -165,6 +182,7 @@ pub fn shown(chosen: WindowStyle, w: Conditions) -> Shown {
         None if w.forced_solid => "No transparency (SHELLMAN_SOLID is set).",
         None => match chosen {
             WindowStyle::Frosted => "The window is frosted glass: the desktop shows through it, blurred.",
+            WindowStyle::Subtle => "Frosted glass with higher opacity for calmer readability.",
             WindowStyle::NoTransparency => "A solid window: nothing see-through.",
         },
     };
@@ -225,6 +243,7 @@ mod tests {
     #[test]
     fn each_style_as_chosen_when_windows_allows() {
         assert_eq!(resolve(WindowStyle::Frosted, PLAIN), (WindowLook::Glass, None));
+        assert_eq!(resolve(WindowStyle::Subtle, PLAIN), (WindowLook::Glass, None));
         assert_eq!(resolve(WindowStyle::NoTransparency, PLAIN), (WindowLook::Solid, None));
     }
 

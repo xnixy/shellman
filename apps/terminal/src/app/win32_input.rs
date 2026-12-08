@@ -37,9 +37,8 @@ pub struct Gate {
     /// Encoded key events not yet sent, in order.
     queue: Mutex<Vec<u8>>,
     composer: Mutex<Composer>,
-    /// Keys whose key-down was kept from egui: so are their characters.
+    /// Keys whose key-down was kept from GPUI: so are their characters.
     swallowing: AtomicBool,
-    ctx: egui::Context,
 }
 
 impl Gate {
@@ -61,14 +60,13 @@ impl Gate {
 
     fn push(&self, key: keys::Win32Key) {
         self.queue.lock().unwrap().extend_from_slice(key.encode().as_bytes());
-        self.ctx.request_repaint();
     }
 }
 
 const SUBCLASS_ID: usize = 0x5348_4D54; // "SHMT"
 
-/// Read the window's key messages before winit does.
-pub fn install(hwnd: isize, ctx: egui::Context) -> Arc<Gate> {
+/// Read the window's key messages before GPUI's wndproc does.
+pub fn install(hwnd: isize) -> Arc<Gate> {
     let gate = Arc::new(Gate {
         active: AtomicBool::new(false),
         selection: AtomicBool::new(false),
@@ -76,7 +74,6 @@ pub fn install(hwnd: isize, ctx: egui::Context) -> Arc<Gate> {
         queue: Mutex::new(Vec::new()),
         composer: Mutex::new(Composer::default()),
         swallowing: AtomicBool::new(false),
-        ctx,
     });
     // The window lives as long as the process; the subclass holds its own reference.
     let data = Arc::into_raw(gate.clone()) as usize;

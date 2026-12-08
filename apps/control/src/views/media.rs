@@ -33,7 +33,17 @@ impl MediaView {
         };
         let c = colors();
         let texture = self.texture_for(ui.ctx(), now.art.as_ref());
-        kit::tile(ui, |ui| {
+        let frame = if c.high_contrast {
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 8))
+        } else {
+            egui::Frame::new()
+                .fill(c.surface0)
+                .stroke(egui::Stroke::new(1.0_f32, c.hairline))
+                .corner_radius(shape::corner(shape::SHELL_CARD))
+                .inner_margin(egui::Margin::same(10))
+        };
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
             let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ART), Sense::hover());
             let art = Rect::from_min_size(rect.min, Vec2::splat(ART));
             match texture {

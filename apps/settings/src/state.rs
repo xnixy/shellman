@@ -2,18 +2,26 @@
 //! Edits apply by saving the same files the other apps watch.
 
 use crate::saver::Saver;
-use crate::sections::{AccessView, PrivacyView, WidgetsView, AppsView, DisplayView, FirefoxView, FontsView, IconsView, MouseView, PowerView, DateTimeView, StorageView, DefaultAppsView, Section, SoundView, StartupView, TerminalView, UpdatesView};
+use crate::sections::{AboutView, AccessView, AppsView, DateTimeView, DefaultAppsView, DisplayView, FirefoxView, FontsView, IconsView, MouseView, PowerView, PrivacyView, Section, SoundView, StartupView, StorageView, TerminalView, UpdatesView, WidgetsView};
+use gpui::{Entity};
+use shellman_core::frames::FramesSettings;
 use shellman_core::settings::bar::BarSettings;
 use shellman_core::settings::desktop::DesktopSettings;
 use shellman_core::settings::dock::DockSettings;
 use shellman_core::settings::launcher::LauncherSettings;
 use shellman_core::settings::shell::ShellSettings;
 use shellman_core::system::app_name;
-use shellman_core::thumbs::Thumbs;
+use shellman_gpui::icons::GpuiIcons;
+use shellman_gpui::theme::Palette;
+use shellman_gpui::TextField;
 use shellman_ui::appearance::Appearance;
+use shellman_ui::theme::window_style::ThemeChoice;
+use shellman_ui::theme;
 
 pub struct State {
     pub look: Appearance,
+    pub palette: Palette,
+    pub frames: FramesSettings,
     pub desktop: DesktopSettings,
     /// The Desktop page's folder picker for dropped files, while it is open.
     pub desktop_pick: Option<crate::pick::Pick>,
@@ -27,7 +35,11 @@ pub struct State {
     pub launcher: LauncherSettings,
     pub shell: ShellSettings,
     pub saver: Saver,
-    pub thumbs: Thumbs,
+    pub thumbs: GpuiIcons,
+    /// Currently open floating dropdown menu id, if any.
+    pub open_dropdown: Option<String>,
+    /// Persistent text fields for Custom theme hex colors (`bg`, `surface`, `text`, `accent`).
+    pub custom_hex_fields: Option<[Entity<TextField>; 4]>,
     /// The Sound page's live state; started when the page is shown.
     pub sound: SoundView,
     /// The Display page's live state; started when the page is shown.
@@ -62,12 +74,16 @@ pub struct State {
     pub firefox: FirefoxView,
     /// The Terminal page's state; read when the page is shown.
     pub terminal: TerminalView,
+    /// About page's live check state.
+    pub about: AboutView,
 }
 
 impl State {
-    pub fn new(ctx: &egui::Context, look: Appearance) -> Self {
+    pub fn new(look: Appearance) -> Self {
         let mut state = Self {
             look,
+            palette: Palette::current(),
+            frames: FramesSettings::load(),
             desktop: DesktopSettings::load(),
             desktop_pick: None,
             widgets_view: WidgetsView::default(),
@@ -77,7 +93,9 @@ impl State {
             launcher: LauncherSettings::load(),
             shell: ShellSettings::load(),
             saver: Saver::new(),
-            thumbs: Thumbs::new(ctx.clone()),
+            thumbs: GpuiIcons::new(),
+            open_dropdown: None,
+            custom_hex_fields: None,
             sound: SoundView::default(),
             display: DisplayView::default(),
             mouse: MouseView::default(),
@@ -95,9 +113,17 @@ impl State {
             icons: IconsView::default(),
             firefox: FirefoxView::default(),
             terminal: TerminalView::default(),
+            about: AboutView::default(),
         };
+        state.apply_look();
         state.rebuild_names();
         state
+    }
+
+    /// Accent color RGB bytes for rendering shellman's own vector app icons.
+    pub fn accent_rgb(&self) -> [u8; 3] {
+        let c = self.look.accent.resolve();
+        [c.r(), c.g(), c.b()]
     }
 
     pub fn rebuild_names(&mut self) {
@@ -114,9 +140,23 @@ impl State {
         self.dock.pins.get(index)?.icon_source()
     }
 
-    /// Make this window wear the look.
-    pub fn apply_look(&self, ctx: &egui::Context) {
-        self.look.apply(ctx);
+    /// Recomputes headless `shellman-ui` tokens and `Palette` from `self.look`.
+    pub fn apply_look(&mut self) {
+        let light = match self.look.theme {
+            ThemeChoice::Windows => {
+                if std::env::var("SHELLMAN_FORCE_LIGHT").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+                    true
+                } else {
+                    shellman_gpui::detect_windows_light_mode()
+                }
+            }
+            ThemeChoice::Light => true,
+            ThemeChoice::Dark => false,
+            ThemeChoice::Custom => !self.look.custom_theme.is_dark(),
+        };
+        theme::set_light(light);
+        self.look.apply_headless();
+        self.palette = Palette::current();
     }
 
     pub fn save_look(&self) {
@@ -152,12 +192,12 @@ impl State {
     /// Read every file again, after something else changed one (the dock pinning an app, say).
     /// True when anything differs. A file that cannot be read (caught half written, or broken)
     /// keeps what is held: it is never replaced by defaults, which the next edit would save.
-    pub fn reload(&mut self, ctx: &egui::Context) -> bool {
+    pub fn reload(&mut self) -> bool {
         let mut changed = false;
         if let Ok(look) = shellman_core::config::try_load::<Appearance>("appearance") {
             if look != self.look {
                 self.look = look;
-                self.apply_look(ctx);
+                self.apply_look();
                 changed = true;
             }
         }

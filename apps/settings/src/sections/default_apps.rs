@@ -1,48 +1,29 @@
-//! Default apps: which app opens each common file type and link, and a way to change it.
-//!
-//! Windows takes a new default only from its own Settings (see
-//! `shellman_core::system::default_apps_change` for what was tried and measured). So "Change"
-//! lists the apps that can open the type, as more rows of the list under its row, and picking one opens
-//! Windows' Settings on that app's page, where the person confirms. The page watches the
-//! choice in the registry and shows the new default as soon as Windows writes it. Without the
-//! host for Windows' own apps Settings cannot open, and the page says so and offers the switch.
+//! Default apps: which app opens each common file type and link, with an inline chooser.
 
+use super::winlink;
+use crate::app::SettingsView;
 use crate::page;
 use crate::state::State;
-use egui::{FontId, Sense, Vec2};
-use shellman_core::system::default_apps::{self as da, Entry};
+use gpui::{div, img, px, AnyElement, Context, Entity, IntoElement, ParentElement, StatefulInteractiveElement, Styled, Window};
 use shellman_core::apps_index::{App, AppIndex};
+use shellman_core::system::default_apps::{self as da, Entry};
 use shellman_core::system::default_apps_change::{self as dc, Candidate};
-use shellman_core::thumbs::Thumbs;
-use shellman_ui::theme::{self, colors, glyph, icon_font, shape};
-use shellman_ui::widgets::draw_text;
+use shellman_ui::theme::glyph;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// The height of an item's content; the list adds its own padding around it.
-const ROW_H: f32 = 36.0;
-const APP_H: f32 = 28.0;
-const ICON: f32 = 28.0;
+const ICON: f32 = 26.0;
 
 type Shared<T> = Arc<Mutex<Option<T>>>;
-
-/// The apps for one type and which of them is the default now.
 type Choices = (Vec<Candidate>, Option<usize>);
 
-/// "Change" open on one row.
 struct Chooser {
-    /// The row's index in `da::ITEMS`.
     item: usize,
     list: Shared<Choices>,
-    /// The app whose page in Windows' Settings was opened last, by name.
     sent: Option<String>,
-    /// Whether it has been scrolled into view.
-    shown: bool,
 }
 
-/// The page's live state; it reads again each time the page is shown, and again whenever
-/// Windows writes a new choice.
 #[derive(Default)]
 pub struct DefaultAppsView {
     entries: Shared<Vec<Entry>>,
@@ -50,7 +31,6 @@ pub struct DefaultAppsView {
     changed: Arc<AtomicBool>,
     watch: Option<dc::Watch>,
     chooser: Option<Chooser>,
-    /// The launcher's list of apps, for their icons (the Apps folder knows packaged apps' images).
     index: AppIndex,
 }
 
@@ -59,53 +39,58 @@ impl DefaultAppsView {
         *self = Self::default();
     }
 
-    fn start(&mut self, ctx: &egui::Context) {
+    fn start(&mut self) {
         if !self.started {
             self.started = true;
-            let repaint = ctx.clone();
-            self.index.refresh_if_older(std::time::Duration::from_secs(60), move || repaint.request_repaint());
-            self.read(ctx);
-            // SHELLMAN_DEFAULT_APPS_OPEN=.pdf: start with that row's chooser open (for screenshots).
+            self.index.refresh_if_older(std::time::Duration::from_secs(60), || {});
+            self.read();
             if let Ok(key) = std::env::var("SHELLMAN_DEFAULT_APPS_OPEN") {
                 if let Some(i) = da::ITEMS.iter().position(|it| it.0 == key) {
-                    self.open_chooser(ctx, i);
+                    self.open_chooser(i);
                 }
             }
-            let (flag, ctx) = (self.changed.clone(), ctx.clone());
+            let flag = self.changed.clone();
             self.watch = Some(dc::Watch::start(move || {
                 flag.store(true, Ordering::Relaxed);
-                ctx.request_repaint();
             }));
         }
-        if self.changed.swap(false, Ordering::Relaxed) {
-            self.read(ctx);
-            if let Some(ch) = &self.chooser {
-                load(ctx, ch.item, &ch.list);
-            }
-        }
+        self.poll();
     }
 
-    fn read(&self, ctx: &egui::Context) {
-        let (shared, ctx) = (self.entries.clone(), ctx.clone());
+    pub fn poll(&mut self) -> bool {
+        if self.changed.swap(false, Ordering::Relaxed) {
+            self.read();
+            if let Some(ch) = &self.chooser {
+                load_choices(ch.item, &ch.list);
+            }
+            return true;
+        }
+        self.entries.lock().ok().and_then(|g| g.as_ref().map(|_| ())).is_some()
+    }
+
+    fn read(&self) {
+        let shared = self.entries.clone();
         std::thread::spawn(move || {
             let v = da::read();
             if let Ok(mut s) = shared.lock() {
                 *s = Some(v);
             }
-            ctx.request_repaint();
         });
     }
 
-    fn open_chooser(&mut self, ctx: &egui::Context, item: usize) {
+    fn open_chooser(&mut self, item: usize) {
         let list: Shared<Choices> = Arc::default();
-        load(ctx, item, &list);
-        self.chooser = Some(Chooser { item, list, sent: None, shown: false });
+        load_choices(item, &list);
+        self.chooser = Some(Chooser {
+            item,
+            list,
+            sent: None,
+        });
     }
 }
 
-/// Ask Windows, on a worker, which apps can open item `item` and which one does now.
-fn load(ctx: &egui::Context, item: usize, out: &Shared<Choices>) {
-    let (out, ctx) = (out.clone(), ctx.clone());
+fn load_choices(item: usize, out: &Shared<Choices>) {
+    let out = out.clone();
     std::thread::spawn(move || {
         let (key, kind, _) = da::ITEMS[item];
         let list = dc::candidates(key, kind);
@@ -119,119 +104,24 @@ fn load(ctx: &egui::Context, item: usize, out: &Shared<Choices>) {
         if let Ok(mut s) = out.lock() {
             *s = Some((list, current));
         }
-        ctx.request_repaint();
     });
 }
 
-use super::winlink::open_link;
-
-pub fn show(ui: &mut egui::Ui, st: &mut State) {
-    page::heading(ui, "Default apps", "Which app opens each kind of file and link.");
-    st.default_apps.start(ui.ctx());
-    let apps = st.default_apps.index.apps();
-    let entries = st.default_apps.entries.lock().ok().and_then(|g| g.clone());
-    let Some(entries) = entries else {
-        page::group(ui, "", |ui| {
-            page::row_with(ui, |ui| {
-                ui.label(theme::muted("Asking Windows..."));
-            });
-        });
-        return;
-    };
-    // Settings is the only thing Windows takes a new default from, and it needs the host.
-    // SHELLMAN_PRETEND_HOST=on|off: look at the page as it is with the host on or off, without
-    // changing it (for screenshots).
-    // Reachable counts: a Change button starts the host on demand (`winlink::open_link`).
-    let host = super::winlink::host();
-    if !host {
-        st.default_apps.chooser = None;
-        page::group(ui, "To change a default", |ui| {
-            page::row_with(ui, |ui| {
-                ui.add(
-                    egui::Label::new(theme::muted("Windows only takes a new default app from its own Settings, and Settings cannot open while its host is off.").size(12.5))
-                        .wrap(),
-                );
-            });
-            super::winlink::windows_apps_choice(ui, st);
-        });
-    }
-
-    let open_at = st.default_apps.chooser.as_ref().map(|c| c.item);
-    let mut pressed = None;
-    let mut close = false;
-    let (view, thumbs) = (&mut st.default_apps, &mut st.thumbs);
-    // The chooser of the type being changed opens as more rows of the same list, right under it.
-    page::group(ui, "File types and links", |ui| {
-        for (i, e) in entries.iter().enumerate() {
-            let open = open_at == Some(i);
-            if row(ui, e, &apps, thumbs, host, open) {
-                pressed = Some(i);
-            }
-            if let Some(ch) = view.chooser.as_mut().filter(|_| open) {
-                let (key, kind, title) = da::ITEMS[i];
-                close = chooser(ui, ch, key, kind, title, &apps, thumbs);
-            }
-        }
-    });
-    if close {
-        view.chooser = None;
-    }
-    if let Some(i) = pressed {
-        if open_at == Some(i) {
-            view.chooser = None;
-        } else {
-            view.open_chooser(ui.ctx(), i);
-        }
-    }
-}
-
-/// A small button drawn at `rect` inside an item (the item has already taken its space),
-/// looking like the Apps page's row buttons: a quiet pill in the field fill.
-fn small_button(ui: &mut egui::Ui, text: &str, rect: egui::Rect) -> egui::Response {
-    let c = colors();
-    let resp = ui.interact(rect, ui.id().with(("row-button", rect.min.y as i32)), Sense::click());
-    let round = shape::pill(rect);
-    if c.high_contrast {
-        let (fill, edge) = if resp.hovered() { (c.accent_fill, c.on_accent) } else { (c.bg, c.text) };
-        ui.painter().rect(rect, round, fill, egui::Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
-    } else {
-        ui.painter().rect_filled(rect, round, if resp.hovered() { c.control_hover } else { c.field });
-    }
-    let ink = if c.high_contrast && resp.hovered() { c.on_accent } else { c.text };
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, FontId::proportional(13.0), ink);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// Where to take an app's icon from: its entry in the Apps folder when the launcher lists one of
-/// that name (packaged apps such as Photos have no program to ask, and the folder entry is what the
-/// launcher draws, through the icon pack), else the program or logo Windows named.
 fn icon_source(apps: &[App], name: Option<&str>, fallback: Option<&Path>) -> Option<PathBuf> {
     let found = name
         .map(str::trim)
         .filter(|n| !n.is_empty())
-        .and_then(|n| apps.iter().find(|a| !a.direct && a.is_listed() && a.name.trim().eq_ignore_ascii_case(n)));
+        .and_then(|n| {
+            apps.iter()
+                .find(|a| !a.direct && a.is_listed() && a.name.trim().eq_ignore_ascii_case(n))
+        });
     match found {
         Some(app) => Some(PathBuf::from(app.shell_path())),
         None => fallback.map(Path::to_path_buf),
     }
 }
 
-/// The app's icon centred at `at`: its program's or logo's image, or a plain glyph.
-fn icon(ui: &mut egui::Ui, at: egui::Pos2, source: Option<&Path>, thumbs: &mut Thumbs) {
-    let c = colors();
-    match source.and_then(|p| shellman_ui::app_icon::get(ui.ctx(), p, true, thumbs)) {
-        Some((id, size)) => {
-            let scale = (ICON / size.x).min(ICON / size.y);
-            egui::Image::from_texture((id, size)).paint_at(ui, egui::Rect::from_center_size(at, size * scale));
-        }
-        None => {
-            ui.painter().text(at, egui::Align2::CENTER_CENTER, glyph::APP, icon_font(18.0), c.muted);
-        }
-    }
-}
-
-/// What a row's right side holds: the "Change" button (or "Close" while its chooser is open)
-/// when Windows' Settings can open, else nothing to press.
+#[allow(dead_code)]
 pub fn action_label(host: bool, open: bool) -> Option<&'static str> {
     match (host, open) {
         (false, _) => None,
@@ -240,37 +130,6 @@ pub fn action_label(host: bool, open: bool) -> Option<&'static str> {
     }
 }
 
-/// One type, an item of the list: icon, name over its app, the key as typed, and its button.
-/// True when pressed.
-fn row(ui: &mut egui::Ui, e: &Entry, apps: &[App], thumbs: &mut Thumbs, host: bool, open: bool) -> bool {
-    let c = colors();
-    // The item whose chooser is open wears the selection wash, so it reads as the one being changed.
-    page::item(ui, open, |ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::hover());
-        let at = egui::pos2(rect.left() + ICON / 2.0, rect.center().y);
-        icon(ui, at, icon_source(apps, e.app.as_deref(), e.exe.as_deref()).as_deref(), thumbs);
-        let action = action_label(host, open);
-        let button_w = if action.is_some() { 84.0 } else { 0.0 };
-        let key_w = 90.0;
-        let text_left = at.x + ICON / 2.0 + 12.0;
-        let key_right = rect.right() - if button_w > 0.0 { button_w + 12.0 } else { 0.0 };
-        let text_right = key_right - key_w - 8.0;
-        let line = |top: f32, bottom: f32| egui::Rect::from_min_max(egui::pos2(text_left, top), egui::pos2(text_right, bottom));
-        draw_text(ui, line(rect.top(), rect.center().y), e.title, FontId::proportional(13.5), c.text, false);
-        let (app, color) = match &e.app {
-            Some(a) => (a.as_str(), c.muted),
-            None => (da::NO_APP, theme::with_alpha(c.muted, 170)),
-        };
-        draw_text(ui, line(rect.center().y, rect.bottom()), app, FontId::proportional(12.0), color, false);
-        let key = egui::Rect::from_min_max(egui::pos2(key_right - key_w, rect.top()), egui::pos2(key_right, rect.bottom()));
-        draw_text(ui, key, &da::key_label(e.key, e.kind), FontId::proportional(12.0), c.muted, true);
-        let Some(label) = action else { return false };
-        let b = egui::Rect::from_center_size(egui::pos2(rect.right() - button_w / 2.0, rect.center().y), Vec2::new(button_w, 30.0));
-        small_button(ui, label, b).clicked()
-    })
-}
-
-/// How the chooser names the type in a sentence: ".pdf files", "https links".
 pub fn type_words(key: &str, kind: da::Kind) -> String {
     match kind {
         da::Kind::Extension => format!("{key} files"),
@@ -278,70 +137,279 @@ pub fn type_words(key: &str, kind: da::Kind) -> String {
     }
 }
 
-/// What the chooser says over its list.
 pub fn chooser_note(what: &str, sent: Option<&str>) -> String {
     match sent {
-        Some(app) => format!("Windows Settings is open at {app}. Choose it there for {what}; this page shows the change as soon as Windows makes it."),
-        None => format!("Windows only takes a new default from its own Settings. Pick an app and Settings opens on its page, where you choose it for {what}."),
+        Some(app) => format!(
+            "Windows Settings is open at {app}. Choose it there for {what}; this page shows the change as soon as Windows makes it."
+        ),
+        None => format!(
+            "Windows only takes a new default from its own Settings. Pick an app and Settings opens on its page, where you choose it for {what}."
+        ),
     }
 }
 
-/// The apps for one type, as rows under its item. Picking one opens its page in Windows'
-/// Settings. True to close.
-fn chooser(ui: &mut egui::Ui, ch: &mut Chooser, key: &str, kind: da::Kind, title: &str, apps: &[App], thumbs: &mut Thumbs) -> bool {
-    let c = colors();
-    let typed = type_words(key, kind);
-    let loaded = ch.list.lock().ok().and_then(|g| g.clone());
-    let Some((list, current)) = loaded else {
-        page::row_with(ui, |ui| {
-            ui.label(theme::muted("Asking Windows...").size(12.5));
-        });
-        return false;
+pub fn show(
+    st: &mut State,
+    view: Entity<SettingsView>,
+    _window: &mut Window,
+    _cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let p = st.palette;
+    let accent = st.accent_rgb();
+    st.default_apps.start();
+
+    let apps = st.default_apps.index.apps();
+    let entries = st
+        .default_apps
+        .entries
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+
+    let Some(entries) = entries else {
+        return page::group("", vec![page::muted_row("Asking Windows...", &p)], &p)
+            .into_any_element();
     };
-    page::row_with(ui, |ui| {
-        ui.label(egui::RichText::new(format!("{title}: choose the app")).size(13.5).color(c.text));
-        ui.add(egui::Label::new(theme::muted(chooser_note(&typed, ch.sent.as_deref())).size(12.5)).wrap());
-    });
-    if list.is_empty() {
-        page::row_with(ui, |ui| {
-            ui.add(egui::Label::new(theme::muted("No app says it opens this type. Windows Settings may still offer some.").size(12.5)).wrap());
-        });
+
+    let host = winlink::host();
+    if !host {
+        st.default_apps.chooser = None;
     }
-    for (i, app) in list.iter().enumerate() {
-        let clicked = page::item(ui, current == Some(i), |ui| {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), APP_H), Sense::click());
-            let at = egui::pos2(rect.left() + ICON / 2.0, rect.center().y);
-            icon(ui, at, icon_source(apps, Some(&app.name), app.icon.as_deref().or(app.exe.as_deref())).as_deref(), thumbs);
-            let right = rect.right() - 140.0;
-            let name = egui::Rect::from_min_max(egui::pos2(at.x + ICON / 2.0 + 12.0, rect.top()), egui::pos2(right, rect.bottom()));
-            draw_text(ui, name, &app.name, FontId::proportional(13.5), c.text, false);
-            let side = egui::Rect::from_min_max(egui::pos2(right, rect.top()), rect.right_bottom());
-            let (tag, color) = if current == Some(i) { ("Current", c.accent_text) } else { ("Open in Settings", c.muted) };
-            draw_text(ui, side, tag, FontId::proportional(12.5), color, true);
-            theme::focus_ring(ui, &resp, rect.expand2(Vec2::new(6.0, 3.0)), shape::TILE);
-            resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-        });
-        if clicked {
-            open_link(app.link.clone());
-            ch.sent = Some(app.name.clone());
+
+    let open_at = st.default_apps.chooser.as_ref().map(|c| c.item);
+    let mut rows: Vec<AnyElement> = Vec::new();
+
+    for (i, e) in entries.iter().enumerate() {
+        let is_open = open_at == Some(i);
+        let src = icon_source(&apps, e.app.as_deref(), e.exe.as_deref());
+        let img_handle = src.and_then(|path| st.thumbs.get_exe(&path, true, accent));
+        let icon_el = match img_handle {
+            Some(image) => img(image).w(px(ICON)).h(px(ICON)).into_any_element(),
+            None => page::icon_glyph(glyph::APP, 16.0, p.muted)
+                .w(px(ICON))
+                .h(px(ICON))
+                .into_any_element(),
+        };
+
+        let (app_text, app_col) = match &e.app {
+            Some(a) => (a.as_str(), p.muted),
+            None => (da::NO_APP, p.muted),
+        };
+        let key_text = da::key_label(e.key, e.kind);
+
+        let mut right = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(div().text_size(px(12.)).text_color(p.muted).child(key_text));
+
+        if let Some(btn_label) = action_label(host, is_open) {
+            let v_act = view.clone();
+            right = right.child(page::action_button(
+                ("da-toggle", i),
+                btn_label,
+                false,
+                false,
+                true,
+                &p,
+                move |_, cx| {
+                    v_act.update(cx, |this, cx| {
+                        if this.st.default_apps.chooser.as_ref().map(|c| c.item) == Some(i) {
+                            this.st.default_apps.chooser = None;
+                        } else {
+                            this.st.default_apps.open_chooser(i);
+                        }
+                        cx.notify();
+                    });
+                },
+            ));
+        }
+
+        let row_line = div()
+            .w_full()
+            .py(px(4.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(icon_el)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(div().text_size(px(13.5)).text_color(p.text).child(e.title))
+                            .child(div().text_size(px(12.)).text_color(app_col).child(app_text.to_owned())),
+                    ),
+            )
+            .child(right);
+
+        rows.push(page::item(("da-row", i), is_open, row_line, &p).into_any_element());
+
+        if is_open {
+            if let Some(ch) = &st.default_apps.chooser {
+                let (key, kind, title) = da::ITEMS[i];
+                let typed = type_words(key, kind);
+                let sent = ch.sent.clone();
+                let loaded = ch.list.lock().ok().and_then(|g| g.clone());
+                let mut ch_rows: Vec<AnyElement> = Vec::new();
+                if let Some((list, current)) = loaded {
+                    ch_rows.push(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(format!("{title}: choose the app")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.muted)
+                                    .child(chooser_note(&typed, sent.as_deref())),
+                            )
+                            .into_any_element(),
+                    );
+                    if list.is_empty() {
+                        ch_rows.push(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(p.muted)
+                                .child("No app says it opens this type. Windows Settings may still offer some.")
+                                .into_any_element(),
+                        );
+                    }
+                    for (ci, app) in list.iter().enumerate() {
+                        let cur = current == Some(ci);
+                        let src_c = icon_source(&apps, Some(&app.name), app.icon.as_deref().or(app.exe.as_deref()));
+                        let img_c = src_c.and_then(|path| st.thumbs.get_exe(&path, true, accent));
+                        let icon_c = match img_c {
+                            Some(image) => img(image).w(px(22.)).h(px(22.)).into_any_element(),
+                            None => page::icon_glyph(glyph::APP, 14.0, p.muted)
+                                .w(px(22.))
+                                .h(px(22.))
+                                .into_any_element(),
+                        };
+                        let tag = if cur { "Current" } else { "Open in Settings" };
+                        let tag_col = if cur { p.accent_text } else { p.muted };
+                        let link = app.link.clone();
+                        let app_name = app.name.clone();
+                        let v_pick = view.clone();
+                        ch_rows.push(
+                            page::item(
+                                gpui::SharedString::from(format!("da-cand-{i}-{ci}")),
+                                cur,
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(10.))
+                                            .child(icon_c)
+                                            .child(div().text_size(px(13.)).text_color(p.text).child(app.name.clone())),
+                                    )
+                                    .child(div().text_size(px(12.)).text_color(tag_col).child(tag)),
+                                &p,
+                            )
+                            .on_click(move |_, _, cx| {
+                                winlink::open_link(link.clone());
+                                let nm = app_name.clone();
+                                v_pick.update(cx, |this, cx| {
+                                    if let Some(ch_m) = this.st.default_apps.chooser.as_mut() {
+                                        ch_m.sent = Some(nm);
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .into_any_element(),
+                        );
+                    }
+                    let v_close = view.clone();
+                    ch_rows.push(
+                        div()
+                            .pt(px(6.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(div().text_size(px(12.)).text_color(p.muted).child("More apps"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(page::action_button("da-all-win", "All default apps in Windows Settings", false, false, true, &p, |_, _| {
+                                        winlink::open_link(dc::SETTINGS_PAGE.to_owned());
+                                    }))
+                                    .child(page::action_button("da-close-ch", "Close", false, false, true, &p, move |_, cx| {
+                                        v_close.update(cx, |this, cx| {
+                                            this.st.default_apps.chooser = None;
+                                            cx.notify();
+                                        });
+                                    })),
+                            )
+                            .into_any_element(),
+                    );
+                } else {
+                    ch_rows.push(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(p.muted)
+                            .child("Asking Windows...")
+                            .into_any_element(),
+                    );
+                }
+                rows.push(
+                    div()
+                        .ml(px(28.))
+                        .my(px(4.))
+                        .p(px(12.))
+                        .rounded(px(10.))
+                        .bg(p.surface0)
+                        .border_1()
+                        .border_color(p.border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .children(ch_rows)
+                        .into_any_element(),
+                );
+            }
         }
     }
-    let mut close = false;
-    page::row(ui, "More apps", "Windows Settings lists every app that can be the default.", |ui| {
-        // Right to left: Close is the row's last button.
-        if ui.button("Close").clicked() {
-            close = true;
-        }
-        if ui.button("All default apps in Windows Settings").clicked() {
-            open_link(dc::SETTINGS_PAGE.to_owned());
-        }
-    });
-    if !ch.shown {
-        // Bring the whole list into view the first time it is drawn with its apps.
-        ch.shown = true;
-        ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+
+    let mut col = div().w_full().flex().flex_col();
+    if !host {
+        let host_rows = vec![
+            page::muted_row(
+                "Windows only takes a new default app from its own Settings, and Settings cannot open while its host is off.",
+                &p,
+            ),
+            winlink::windows_apps_choice(st, view),
+        ];
+        col = col.child(page::group("To change a default", host_rows, &p));
     }
-    close
+    col.child(page::group("File types and links", rows, &p))
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -352,14 +420,24 @@ mod tests {
     fn a_packaged_app_takes_its_icon_from_its_apps_folder_entry() {
         let apps = vec![
             App::new("Photos", "Microsoft.Windows.Photos_8wekyb3d8bbwe!App"),
-            App { direct: true, ..App::new("Notepad", r"C:\sm\Notepad.lnk") },
+            App {
+                direct: true,
+                ..App::new("Notepad", r"C:\sm\Notepad.lnk")
+            },
         ];
         let photos = icon_source(&apps, Some("photos "), None).unwrap();
-        assert_eq!(photos, PathBuf::from(r"shell:AppsFolder\Microsoft.Windows.Photos_8wekyb3d8bbwe!App"));
-        // The folder entry wins over the program Windows named; without one, that program is used.
-        assert_eq!(icon_source(&apps, Some("Photos"), Some(Path::new(r"C:\x\p.exe"))), Some(photos));
-        assert_eq!(icon_source(&apps, Some("Other"), Some(Path::new(r"C:\x\p.exe"))), Some(PathBuf::from(r"C:\x\p.exe")));
-        // A shortcut the folder lacks is not a folder entry.
+        assert_eq!(
+            photos,
+            PathBuf::from(r"shell:AppsFolder\Microsoft.Windows.Photos_8wekyb3d8bbwe!App")
+        );
+        assert_eq!(
+            icon_source(&apps, Some("Photos"), Some(Path::new(r"C:\x\p.exe"))),
+            Some(photos)
+        );
+        assert_eq!(
+            icon_source(&apps, Some("Other"), Some(Path::new(r"C:\x\p.exe"))),
+            Some(PathBuf::from(r"C:\x\p.exe"))
+        );
         assert_eq!(icon_source(&apps, Some("Notepad"), None), None);
         assert_eq!(icon_source(&apps, None, None), None);
     }

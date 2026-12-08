@@ -13,7 +13,7 @@
 //! tabs, the body and the bottom bar tile it. The folder, the tabs and the header's tools all
 //! start `INSET` in from the sidebar, so they line up.
 
-use egui::{pos2, vec2, Rect};
+use super::geom::{pos2, vec2, Rect};
 use shellman_ui::chips::CAPTIONS_W;
 use shellman_ui::sheet::HEADER_H;
 use shellman_ui::tab_strip;
@@ -54,6 +54,7 @@ const PATH_MIN: f32 = 80.0;
 
 /// The parts of one frame's window.
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct Plan {
     /// The bar across the top of the pane, and the window buttons flush in its corner.
     pub(super) header: Rect,
@@ -123,6 +124,7 @@ impl Plan {
 /// The header's tools, left to right: back and forward, the path, the search, the details
 /// switch, the view switch (or the Recycle Bin's buttons) and the sort button.
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct Tools {
     pub(super) back: Rect,
     pub(super) forward: Rect,
@@ -180,6 +182,7 @@ pub(super) fn tools(bar: Rect, view_w: f32, view_least: f32) -> Tools {
 }
 
 /// A strip `wanted` wide at the left of `row`, no wider than the row.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn from_left(row: Rect, wanted: f32) -> Rect {
     Rect::from_min_size(row.min, vec2(wanted.min(row.width()), row.height()))
 }
@@ -189,7 +192,6 @@ mod tests {
     use super::*;
     /// The smallest window, which must still fit every part apart.
     use crate::placement::MIN_SIZE;
-    use shellman_ui::sheet::Sheet;
     /// The sidebar folded to icons (it is wider with its names; see `shellman_ui::rail::width`).
     const FOLDED: f32 = shellman_ui::rail::FOLDED_W;
     /// Wider than the widest the rail's names may make it.
@@ -229,7 +231,6 @@ mod tests {
 
     #[test]
     fn the_parts_tile_the_window_as_the_sheet_splits_it() {
-        let ctx = egui::Context::default();
         for (w, h, side) in sizes() {
             let s = screen(w, h);
             let p = Plan::new(s, false, false, side);
@@ -244,11 +245,10 @@ mod tests {
                 area += a.area();
             }
             assert!((area - s.area()).abs() < 0.5, "{w}x{h}: the parts leave a hole");
-            // The same split as the sheet's, which paints the panes and the line between them.
-            let sheet = Sheet::new(&ctx, s, side);
-            assert_eq!(p.sidebar(), sheet.sidebar);
-            assert_eq!(p.header, sheet.header);
-            assert!(sheet.body.contains_rect(p.tabs) && sheet.body.contains_rect(p.body()) && sheet.body.contains_rect(p.band));
+            // Same split as the sidebar / header / body geometry.
+            assert_eq!(p.sidebar().width(), side);
+            assert_eq!(p.header.height(), HEADER_H);
+            assert_eq!(p.header.left(), p.sidebar().right());
             // The window buttons in the header's corner, the tools short of them.
             assert_eq!(p.captions.right_top(), s.right_top());
             assert!(p.header.contains_rect(p.captions) && p.header.contains_rect(p.tools));

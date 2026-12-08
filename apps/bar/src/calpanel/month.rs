@@ -308,6 +308,11 @@ pub fn draw(ui: &mut Ui, rect: Rect, view: &mut View, data: &Data) -> Option<Ask
 
 fn event_row(ui: &mut Ui, row: Rect, n: usize, e: &Instance, data: &Data, day: i64) {
     let c = colors();
+    if !c.high_contrast {
+        let card = row.shrink2(vec2(0.0, 1.5));
+        let r = shellman_ui::theme::shape::corner(shellman_ui::theme::shape::SHELL_CARD);
+        ui.painter().rect_filled(card, r, c.surface0);
+    }
     let (first_day, _) = month::days_of(e, data.offset);
     let time = match e.days {
         Some(_) => "All day".to_owned(),

@@ -101,6 +101,7 @@ pub(crate) fn card_detail(e: &Entry, sort: SortKey, items: Option<usize>, days: 
 
 /// What a screen reader says for an item: its name, what it is, when it changed and its size
 /// (a folder's item count when known).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn spoken_item(e: &Entry, date: &str, items: Option<usize>) -> String {
     let mut parts = vec![e.name.clone()];
     parts.push(if e.is_dir { "Folder".to_owned() } else { e.kind.clone() });
