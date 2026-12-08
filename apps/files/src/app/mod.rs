@@ -757,6 +757,7 @@ impl FilesView {
         cx: &mut Context<Self>,
     ) -> Self {
         let hwnd = shellman_gpui::window::win32_hwnd(window).unwrap_or(0);
+        shellman_gpui::window::set_frame_config(hwnd, shellman_ui::sheet::HEADER_H, false);
         if let Some(ref s) = session {
             crate::pick::host::set_owner(hwnd, s.req.owner);
         }

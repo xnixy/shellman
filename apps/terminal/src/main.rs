@@ -129,6 +129,13 @@ fn run_window(launch: cli::Launch, handoff: Option<defterm::server::Arrived>) {
     let mut handoff_cell = handoff;
 
     Application::new().run(move |cx| {
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
         let launch = launch_cell.take().unwrap_or_default();
         let handoff = handoff_cell.take();
         if let Err(err) = shellman_gpui::window::open_window(

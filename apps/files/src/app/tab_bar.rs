@@ -224,7 +224,22 @@ impl super::FilesView {
             .gap(px(4.0))
             .child(strip)
             .child(new_btn)
-            .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, |ev, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(hwnd) = shellman_gpui::window::win32_hwnd(window) {
+                            if ev.click_count == 2 {
+                                shellman_gpui::window::toggle_maximize(hwnd);
+                            } else {
+                                shellman_gpui::window::begin_window_drag(hwnd);
+                            }
+                        }
+                    }),
+            )
             .into_any_element()
     }
 }

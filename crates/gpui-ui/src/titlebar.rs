@@ -3,8 +3,8 @@
 
 use crate::theme::Palette;
 use gpui::{
-    div, px, rgb, Div, FontWeight, InteractiveElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, WindowControlArea,
+    div, px, rgb, Div, FontWeight, InteractiveElement, ParentElement, SharedString, Styled,
+    WindowControlArea,
 };
 
 pub const TITLEBAR_H: f32 = 43.0;
@@ -72,7 +72,6 @@ pub fn render_titlebar(cfg: TitlebarConfig<'_>, is_maximized: bool, p: &Palette)
             .text_color(p.subtext)
             .window_control_area(WindowControlArea::Min)
             .hover(|s| s.bg(p.row_hover).text_color(p.text))
-            .on_click(|_, window, _| window.minimize_window())
             .child("\u{E921}"),
     );
 
@@ -92,7 +91,6 @@ pub fn render_titlebar(cfg: TitlebarConfig<'_>, is_maximized: bool, p: &Palette)
                 .text_color(p.subtext)
                 .window_control_area(WindowControlArea::Max)
                 .hover(|s| s.bg(p.row_hover).text_color(p.text))
-                .on_click(|_, window, _| window.zoom_window())
                 .child(max_glyph),
         );
     }
@@ -113,8 +111,7 @@ pub fn render_titlebar(cfg: TitlebarConfig<'_>, is_maximized: bool, p: &Palette)
     if cfg.close_enabled {
         close = close
             .window_control_area(WindowControlArea::Close)
-            .hover(|s| s.bg(rgb(0xc42b1c)).text_color(rgb(0xffffff)))
-            .on_click(|_, window, _| window.remove_window());
+            .hover(|s| s.bg(rgb(0xc42b1c)).text_color(rgb(0xffffff)));
     } else {
         close = close.opacity(0.35);
     }

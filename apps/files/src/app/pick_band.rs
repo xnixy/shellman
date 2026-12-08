@@ -47,11 +47,19 @@ impl super::FilesView {
         };
         let can_add = self.app.tabs[self.app.active].loc.dir().is_some();
 
-        let mut row = div()
-            .h(px(super::plan::TABS_H))
-            .w_full()
-            .px(px(super::plan::INSET + 4.0))
+        let mut title_drag = div()
+            .h_full()
             .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Left, |ev, window, cx| {
+                cx.stop_propagation();
+                if let Some(hwnd) = shellman_gpui::window::win32_hwnd(window) {
+                    if ev.click_count == 2 {
+                        shellman_gpui::window::toggle_maximize(hwnd);
+                    } else {
+                        shellman_gpui::window::begin_window_drag(hwnd);
+                    }
+                }
+            })
             .flex()
             .items_center()
             .gap(px(10.0))
@@ -74,7 +82,7 @@ impl super::FilesView {
                     .child(title),
             );
         if !client.is_empty() {
-            row = row.child(
+            title_drag = title_drag.child(
                 div()
                     .max_w(px(200.0))
                     .overflow_hidden()
@@ -85,6 +93,15 @@ impl super::FilesView {
                     .child(client),
             );
         }
+
+        let mut row = div()
+            .h(px(super::plan::TABS_H))
+            .w_full()
+            .px(px(super::plan::INSET + 4.0))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(title_drag);
         if can_add {
             row = row.child(secondary_button(
                 "pick-new-folder",
@@ -97,7 +114,22 @@ impl super::FilesView {
                 }),
             ));
         }
-        row = row.child(div().flex_1());
+        row = row.child(
+            div()
+                .flex_1()
+                .h_full()
+                .window_control_area(WindowControlArea::Drag)
+                .on_mouse_down(MouseButton::Left, |ev, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(hwnd) = shellman_gpui::window::win32_hwnd(window) {
+                        if ev.click_count == 2 {
+                            shellman_gpui::window::toggle_maximize(hwnd);
+                        } else {
+                            shellman_gpui::window::begin_window_drag(hwnd);
+                        }
+                    }
+                }),
+        );
         if let Some(t) = toast {
             row = row.child(div().text_size(px(12.5)).text_color(p.accent_text).child(t));
         }

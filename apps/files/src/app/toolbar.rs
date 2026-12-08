@@ -142,7 +142,6 @@ impl super::FilesView {
                     .text_color(p.subtext)
                     .window_control_area(WindowControlArea::Min)
                     .hover(|s| s.bg(p.row_hover).text_color(p.text))
-                    .on_click(|_, window, _| window.minimize_window())
                     .child("\u{E921}"),
             )
             .child(
@@ -158,7 +157,6 @@ impl super::FilesView {
                     .text_color(p.subtext)
                     .window_control_area(WindowControlArea::Max)
                     .hover(|s| s.bg(p.row_hover).text_color(p.text))
-                    .on_click(|_, window, _| window.zoom_window())
                     .child(max_glyph),
             )
             .child(
@@ -174,10 +172,6 @@ impl super::FilesView {
                     .text_color(p.subtext)
                     .window_control_area(WindowControlArea::Close)
                     .hover(|s| s.bg(rgb(0xC42B1C)).text_color(gpui::white()))
-                    .on_click(cx.listener(|this, _, window, _| {
-                        this.app.pick_closing();
-                        window.remove_window();
-                    }))
                     .child("\u{E8BB}"),
             );
 
@@ -189,7 +183,6 @@ impl super::FilesView {
             .flex()
             .items_center()
             .gap(px(8.0))
-            .window_control_area(WindowControlArea::Drag)
             .child(div().flex().items_center().gap(px(6.0)).child(back).child(fwd))
             .child(path_el)
             .child(search_el)
@@ -201,6 +194,22 @@ impl super::FilesView {
             tools = tools.child(s);
         }
 
+        let drag_spacer = div()
+            .w(px(20.0))
+            .h_full()
+            .flex_shrink_0()
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Left, |ev, window, cx| {
+                cx.stop_propagation();
+                if let Some(hwnd) = shellman_gpui::window::win32_hwnd(window) {
+                    if ev.click_count == 2 {
+                        shellman_gpui::window::toggle_maximize(hwnd);
+                    } else {
+                        shellman_gpui::window::begin_window_drag(hwnd);
+                    }
+                }
+            });
+
         div()
             .h(px(shellman_ui::sheet::HEADER_H))
             .w_full()
@@ -208,6 +217,7 @@ impl super::FilesView {
             .items_center()
             .justify_between()
             .child(tools)
+            .child(drag_spacer)
             .child(captions)
             .into_any_element()
     }

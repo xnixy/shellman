@@ -736,6 +736,9 @@ impl TerminalView {
         let palette = Palette::current();
         let scale = window.scale_factor();
         let hwnd = shellman_gpui::window::win32_hwnd(window);
+        if let Some(h) = hwnd {
+            shellman_gpui::window::set_frame_config(h, TABS_H, false);
+        }
         let app = TerminalApp::new(scale, Appearance::load_or(Appearance::default()), hwnd, launch, handoff)?;
         let find_input = cx.new(|cx| TextField::new("", "Find", palette, cx));
         let focus_handle = cx.focus_handle();
