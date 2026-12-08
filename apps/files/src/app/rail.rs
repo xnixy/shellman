@@ -399,6 +399,16 @@ impl super::FilesView {
             .h(px(shellman_ui::sheet::HEADER_H))
             .w_full()
             .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Left, |ev, window, cx| {
+                cx.stop_propagation();
+                if let Some(hwnd) = shellman_gpui::window::win32_hwnd(window) {
+                    if ev.click_count == 2 {
+                        shellman_gpui::window::toggle_maximize(hwnd);
+                    } else {
+                        shellman_gpui::window::begin_window_drag(hwnd);
+                    }
+                }
+            })
             .px(px(if folded { 0.0 } else { 18.0 }))
             .flex()
             .items_center()

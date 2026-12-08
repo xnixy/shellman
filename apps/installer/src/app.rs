@@ -585,11 +585,15 @@ impl Render for InstallerView {
             Page::Done(_) => self.render_done(cx),
         };
         let footer = self.render_footer(cx);
+        let close_enabled = !matches!(self.page, Page::Working);
+        if let Some(hwnd) = shellman_gpui::window::win32_hwnd(window) {
+            shellman_gpui::window::set_close_enabled(hwnd, close_enabled);
+        }
         let cfg = TitlebarConfig {
             title: "shellman",
             subtitle: Some(self.page_name()),
             allow_maximize: false,
-            close_enabled: !matches!(self.page, Page::Working),
+            close_enabled,
         };
         setup::page(cfg, window.is_maximized(), body, footer, &self.palette)
     }
