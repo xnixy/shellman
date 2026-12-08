@@ -102,9 +102,11 @@ pub struct Shelf {
 }
 
 /// The settings: `desktop.json`, or for a preview the defaults (the shelf and both widgets on
-/// the primary monitor, whatever the owner has set).
+/// the primary monitor, whatever the owner has set), unless the preview has a test config folder
+/// of its own (`SHELLMAN_CONFIG_DIR`, for staged screenshots): then that folder's.
 fn settings_for(preview: bool) -> DesktopSettings {
-    if preview {
+    let own_folder = std::env::var_os(shellman_core::config::DIR_OVERRIDE).is_some_and(|d| !d.is_empty());
+    if preview && !own_folder {
         DesktopSettings::default()
     } else {
         DesktopSettings::load()

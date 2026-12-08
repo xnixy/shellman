@@ -2213,14 +2213,19 @@ Left to do:
 - Snap layouts: hovering a window's maximize button should show Windows' layouts. The buttons are
   drawn by shellman, and `window.rs` answers `HTCLIENT` there, so it needs `HTMAXBUTTON` over the
   button's rect and the non-client mouse messages handled.
-- README screenshots: Files, Terminal, Settings, Task Manager and the control centre are new (20
-  Nov, test copies with `SHELLMAN_INSTANCE`/`SHELLMAN_CONFIG_DIR` over a plain gradient, made-up
-  files). The dock, top bar panels and widgets still show the old look, since a new shot would
-  show real events, notifications and weather. The launcher has none: it lists the installed apps
-  of whoever takes it. Alt+Tab and Task View have none: they preview every open window on every
-  monitor, so a shot needs a session with only staged windows open (Alt+Tab's test copy shows
-  with `SHELLMAN_TEST_SUMMON=1`, Task View's with `SHELLMAN_TEST_AT`). Check each preview at full
-  size before publishing: a 4K window shrunk into a Task View tile stays readable.
+- README screenshots (8 Dec): all retaken on GPUI, with made-up content only. Test copies
+  (`SHELLMAN_INSTANCE=readme`, `SHELLMAN_CONFIG_DIR` with staged `dock.json`, `desktop.json` and
+  `cache/calendar.json`, `SHELLMAN_ONLY_MONITOR`, `SHELLMAN_SHELF_FOLDERS`) on a spare monitor over a
+  gradient window, with the installed shell stopped meanwhile. The calendar shows the cached events
+  of an account whose server does not exist, which needs a throwaway password under
+  `shellman/caldav/<instance>` (delete it after). The bar's `--gpui-preview` gives the sample
+  notifications; it starts no calendar feed, so the now pill and the calendar come from
+  `--no-shell`. The shelf's `--gpui-preview` reads the test config folder when one is given. The
+  dock lists every running app, so its shots are cropped to the pinned part. The dock's progress
+  bars reach only the real shell's task window, so they have no shot. Task Manager is shown on
+  Performance: its process list names the owner's windows. The launcher has none: it lists the
+  installed apps of whoever takes it. Alt+Tab and Task View have none: they preview every open
+  window on every monitor.
 - Motion: open, close and slide panels on the compositor (Windows.UI.Composition animations)
   instead of egui frames. That needs egui drawn into the glass's own visual tree (a Direct3D 11
   painter into a composition swapchain) rather than an OpenGL window over it; first measure the

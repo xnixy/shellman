@@ -35,7 +35,7 @@ want it. It runs on its own copy of ConPTY, so it doesn't depend on the one your
 
 Processes grouped by app (with their icons), live graphs, services and startup apps.
 
-![Task Manager, Processes page](docs/screenshots/task-manager.png)
+![Task Manager, Performance page](docs/screenshots/task-manager.png)
 
 ### Settings
 
@@ -61,11 +61,11 @@ restart, shut down and sign out. It opens from the right end of the top bar.
 ### Dock
 
 Hover an app to see its windows. Drag icons around, drop files on them, and watch badges and
-progress bars. The Recycle Bin lives at the end.
+progress bars. The Recycle Bin lives at the end. Every app gets a tile from the Neon pack.
+
+![The dock](docs/screenshots/dock.png)
 
 ![Dock with window previews](docs/screenshots/dock-previews.png)
-
-![Dock with progress bars and an attention mark](docs/screenshots/dock-badges.png)
 
 ### Top bar
 
