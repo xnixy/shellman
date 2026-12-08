@@ -2,14 +2,14 @@
 //! tiles two to a row. The chip turns a radio on or off; the rest of the tile (or a right click)
 //! opens the matching Settings page.
 
-use super::kit::{self, clipped_text, label_font, small_font, CHIP, GAP, TILE_INSET, TILE_RADIUS};
-use egui::{Align2, CornerRadius, Pos2, Rect, Sense, Ui, Vec2};
+use super::kit::{self, clipped_text, label_font, small_font, CHIP, GAP, TILE_INSET};
+use egui::{Align2, Pos2, Rect, Sense, Ui, Vec2};
 use shellman_core::system::radios::{Connectivity, Kind, Switch};
 use shellman_core::system::status::Network;
 use shellman_ui::chips::soft_colors;
-use shellman_ui::theme::{self, colors, glyph, icon_font, with_alpha};
+use shellman_ui::theme::{self, colors, glyph, icon_font, shape, with_alpha};
 
-const TILE_HEIGHT: f32 = 66.0;
+const TILE_HEIGHT: f32 = 58.0;
 
 /// Whether there is any tile to show.
 pub fn has_tiles(n: &Connectivity) -> bool {
@@ -135,7 +135,8 @@ fn tile(ui: &mut Ui, rect: Rect, t: &Tile, links: bool) -> Option<Asked> {
     // The tile opens its Settings page (a link-like button); without a page it is a label.
     let role = if links { egui::WidgetType::Button } else { egui::WidgetType::Label };
     theme::speak(&body, role, || tile_name(t, links));
-    theme::focus_ring(ui, &body, rect, TILE_RADIUS as f32);
+    let pill = shape::pill(rect);
+    theme::focus_ring(ui, &body, rect, TILE_HEIGHT / 2.0);
     let chip_center = Pos2::new(rect.left() + TILE_INSET + CHIP / 2.0, rect.center().y);
     let chip_rect = Rect::from_center_size(chip_center, Vec2::splat(CHIP));
     let chip_sense = if t.toggle.is_some() { Sense::click() } else { Sense::hover() };
@@ -146,7 +147,7 @@ fn tile(ui: &mut Ui, rect: Rect, t: &Tile, links: bool) -> Option<Asked> {
         theme::focus_ring(ui, &chip_resp, chip_rect, CHIP / 2.0);
     }
     let chip_hover = chip_resp.hovered() && t.toggle.is_some();
-    // On: the accent fills the tile. Off: a soft tile with a hairline.
+    // On: the accent fills the pill. Off: a soft pill with a hairline.
     let (on_fill, on_fg) = kit::on_colors(&c);
     let (soft, soft_hover, line) = soft_colors(c.light);
     let body_hover = links && body.hovered() && !chip_resp.hovered();
@@ -158,8 +159,8 @@ fn tile(ui: &mut Ui, rect: Rect, t: &Tile, links: bool) -> Option<Asked> {
     } else {
         (if body_hover { soft_hover } else { soft }, line, c.text, c.muted)
     };
-    ui.painter().rect(rect, CornerRadius::same(TILE_RADIUS), fill, stroke, egui::StrokeKind::Inside);
-    // The chip is a round well in the tile: a veil of the ink colour, stronger when hovered.
+    ui.painter().rect(rect, pill, fill, stroke, egui::StrokeKind::Inside);
+    // The chip is a round well in the pill: a veil of the ink colour, stronger when hovered.
     let veil = with_alpha(ink, match (t.on, chip_hover) {
         (_, true) => 70,
         (true, false) => 40,
@@ -171,16 +172,21 @@ fn tile(ui: &mut Ui, rect: Rect, t: &Tile, links: bool) -> Option<Asked> {
         ui.painter().circle_filled(chip_center, CHIP / 2.0, veil);
     }
     if body_hover && !t.on {
-        theme::contrast_outline(ui, rect, TILE_RADIUS as f32, true, false);
+        theme::contrast_outline(ui, rect, TILE_HEIGHT / 2.0, true, false);
     }
     ui.painter().text(chip_center, Align2::CENTER_CENTER, t.glyph, icon_font(kit::GLYPH), ink);
     let text_left = chip_rect.right() + 10.0;
-    let text_width = rect.right() - 26.0 - text_left;
+    let text_right = if links { rect.right() - 28.0 } else { rect.right() - 12.0 };
+    let text_width = (text_right - text_left).max(1.0);
     clipped_text(ui, Pos2::new(text_left, rect.center().y - 1.0), Align2::LEFT_BOTTOM, t.title, label_font(), ink, text_width);
     clipped_text(ui, Pos2::new(text_left, rect.center().y + 1.0), Align2::LEFT_TOP, &t.detail, small_font(), detail, text_width);
     if links {
-        let chevron = Pos2::new(rect.right() - 16.0, rect.center().y);
-        ui.painter().text(chevron, Align2::CENTER_CENTER, glyph::CHEVRON, icon_font(10.0), with_alpha(detail, 170));
+        if t.toggle.is_some() && !c.high_contrast {
+            let split_x = rect.right() - 26.0;
+            ui.painter().vline(split_x, (rect.top() + 12.0)..=(rect.bottom() - 12.0), egui::Stroke::new(1.0_f32, with_alpha(ink, 45)));
+        }
+        let chevron = Pos2::new(rect.right() - 15.0, rect.center().y);
+        ui.painter().text(chevron, Align2::CENTER_CENTER, glyph::CHEVRON, icon_font(10.0), with_alpha(detail, 185));
     }
     if chip_resp.clicked() {
         return t.toggle.map(Asked::Toggle);

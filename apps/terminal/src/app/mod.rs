@@ -1,15 +1,6 @@
-//! The window: one sheet of glass (`shellman_ui::sheet`) with no sidebar. The tabs sit in its
-//! header bar with Windows' own buttons flush in the corner, and the terminal fills the body.
-//! egui draws the chrome; the grid is drawn by the renderer inside the body, through a paint
-//! callback.
-//!
-//! Each tab owns one or more panes (`splits::Panes`), each a shell (`Session`) in a rectangle
-//! of the body (a box of its own once there are several); a small pool of renderers draws the shown tab's panes, one each, and is reused
-//! whichever tab is shown. A frame happens only
-//! when something changed: new output in the shown tab (its pty thread wakes the window), input,
-//! a resize, the theme, or the cursor's blink (a timer, only while a program asked for a blinking
-//! cursor and the window has the focus). A tab not shown wakes the window only for its dot,
-//! title, bell or exit, so it costs no frames while it runs.
+//! The terminal window in GPUI: header tab strip (`strip.rs`), body panes (`splits.rs`), native
+//! GPUI grid painter (`render/gpui_paint.rs`), floating Find popover (`find.rs`), keyboard &
+//! Win32 input (`input.rs`, `win32_input.rs`), and pointer protocols (`pointer.rs`).
 
 mod find;
 mod input;
@@ -22,39 +13,41 @@ pub mod win32_input;
 use crate::cli::Launch;
 use crate::config::Config;
 use crate::defterm::server::Arrived;
-use crate::pty::Pty;
+use crate::geom::{pos2, vec2, Rect};
 use crate::instance;
 use crate::profiles::{self, Profile};
+use crate::pty::Pty;
+use crate::render::gpui_paint::{self, PaintCache};
 use crate::render::{Frame, Renderer};
 use crate::session::{Session, Size, Start};
 use crate::splits::{self, Axis, Dir, Panes};
 use crate::stats::Stats;
 use crate::tabs::Tabs;
-use egui::{pos2, vec2, Rect};
-use shellman_ui::appearance::Appearance;
-use shellman_ui::glass::islands::{self, Island};
-use shellman_ui::glass::{GlassPanel, Style};
-use shellman_ui::sheet::{self, Sheet};
-use shellman_ui::theme::{self, AccentChoice};
+use gpui::{
+    canvas, deferred, div, px, App, AppContext, Bounds, Context, Entity, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollWheelEvent, SharedString,
+    StatefulInteractiveElement, Styled, Window,
+};
+use shellman_gpui::{init_theme, Appearance, Palette, TextField};
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-/// The row the tabs sit in, inside the header bar (the strip's tabs are 10 less).
-const TABS_H: f32 = 40.0;
-/// Space between the header's edges and the tabs, and between the tabs and the window buttons.
-const TABS_GAP: f32 = 8.0;
-/// The window's corner radius (Windows 11's, 0 when maximized).
-pub const RADIUS: f32 = sheet::RADIUS;
+/// The header tab strip height in logical pixels.
+pub const TABS_H: f32 = 40.0;
+/// Space between the header's left edge and tabs.
+pub const TABS_GAP: f32 = 8.0;
 /// Space between the body's edge and a box around a pane, once there are several panes.
 const MARGIN: f32 = 8.0;
 /// How far find sits in from the body's top and right edges.
 const FIND_GAP: f32 = 12.0;
-/// A pane's box when there are several: its corners, and the outline of the focused one.
-const PANE_RADIUS: f32 = shellman_ui::theme::shape::FIELD;
-/// Space between a pane's edge and the grid. More than the corner's inset (about 0.3 of the
-/// radius), so the grid's square corners never reach the rounded ones: the window's own corners
-/// at the bottom of the body, a pane box's when there are several.
+/// A pane's box radius when there are several panes.
+const PANE_RADIUS: f32 = 10.0;
+/// Space between a pane's edge and the grid.
 const PADDING: f32 = 14.0;
 
 /// One shell in a tab.
@@ -64,8 +57,7 @@ pub struct Pane {
     /// Stays open after its program exits (`--hold`); `held` once that was said in it.
     hold: bool,
     held: bool,
-    /// The WSL distribution it runs (a profile's), whose POSIX directories a new tab of that
-    /// same distribution may start in.
+    /// The WSL distribution it runs (a profile's).
     distro: Option<String>,
 }
 
@@ -85,14 +77,27 @@ impl Tab {
 /// A renderer and the snapshot it last drew; slot `i` draws the shown tab's pane `i`.
 struct Slot {
     renderer: Renderer,
-    frame: Frame,
+    frame: Rc<RefCell<Frame>>,
+    cache: Rc<RefCell<PaintCache>>,
     /// What its last snapshot was taken with (pane and look); None draws afresh.
     drawn: Option<view::Drawn>,
 }
 
 impl Slot {
     fn new(renderer: Renderer) -> Self {
-        Self { renderer, frame: Frame { cols: 0, rows: 0, cells: Vec::new(), cursor: None, blinking: false, clusters: Default::default() }, drawn: None }
+        Self {
+            renderer,
+            frame: Rc::new(RefCell::new(Frame {
+                cols: 0,
+                rows: 0,
+                cells: Vec::new(),
+                cursor: None,
+                blinking: false,
+                clusters: Default::default(),
+            })),
+            cache: Rc::new(RefCell::new(PaintCache::default())),
+            drawn: None,
+        }
     }
 }
 
@@ -113,26 +118,32 @@ pub struct TerminalApp {
     font_pt: f32,
     /// Renderers for the shown panes (at least one).
     slots: Vec<Slot>,
-    panel: GlassPanel,
     look: Appearance,
-    /// Wakes the window; every tab's pty thread holds one.
+    /// Shared dirty signal set by PTY threads and inbox watcher.
+    dirty: Arc<AtomicBool>,
+    /// Wakes the tick loop; every tab's PTY thread holds one.
     wake: Arc<dyn Fn() + Send + Sync>,
     view: view::View,
-    keys: input::KeyState,
     pointer: pointer::Pointer,
     strip: strip::StripState,
-    /// Where the focused pane's grid was drawn last frame, in points.
+    /// Where the focused pane's grid was drawn last frame, in logical points.
     grid: Rect,
+    /// Latest body rectangle in logical points.
+    body_rect: Rect,
+    /// Find popover rectangle when open, in logical points.
+    find_rect: Option<Rect>,
     /// The shown tab's panes as laid out last frame, and the dividers between them.
     placed: Vec<Placed>,
     pane_layout: splits::Layout,
     /// The divider being dragged (its split's path).
     dragging: Option<Vec<bool>>,
-    /// Whether the window had the focus last frame (focus reports go out on a change).
+    /// Whether the window had focus last frame.
     focused: bool,
+    /// Whether Chrome/Tabs hold focus (toggled by Ctrl+F6).
+    chrome_focus: bool,
     /// The window's title as last set (the shown tab's).
     window_title: String,
-    /// Wakes the window when Settings saves the look (glass, accent), to follow it live.
+    /// Wakes when Settings saves appearance or terminal config.
     look_watch: shellman_core::watch::Watcher,
     /// Launches another start of the terminal handed to this window (`instance`).
     inbox: instance::Inbox,
@@ -141,81 +152,125 @@ pub struct TerminalApp {
     win32_keys: Option<Arc<win32_input::Gate>>,
     /// Find in the scrollback.
     find: find::Find,
-    /// Steps of `SHELLMAN_TERMINAL_SCRIPT` not yet run (a preview; see `script.rs`).
+    /// Steps of `SHELLMAN_TERMINAL_SCRIPT` not yet run.
     script: std::collections::VecDeque<script::Step>,
+    /// Start minimized (`Arrived::minimized`).
+    start_minimized: bool,
+    /// Activated window request (e.g. a second launch opened a tab).
+    bring_to_front: bool,
+    /// Request to close the window (last tab exited or closed).
+    pub(super) should_close: bool,
+    /// Next script step timer.
+    next_script_at: Option<Instant>,
 }
 
 impl TerminalApp {
     /// `launch`: what the first tab runs, and where; or `handoff`, a console Windows handed over.
-    pub fn new(ctx: &egui::Context, look: Appearance, panel: GlassPanel, hwnd: Option<isize>, launch: Launch, handoff: Option<Arrived>) -> Result<Self, String> {
-        let config = if handoff.is_some() { Config::read() } else { Config::load() };
+    pub fn new(
+        ppp: f32,
+        look: Appearance,
+        hwnd: Option<isize>,
+        launch: Launch,
+        handoff: Option<Arrived>,
+    ) -> Result<Self, String> {
+        let config = if handoff.is_some() {
+            Config::read()
+        } else {
+            Config::load()
+        };
         let detecting = shellman_core::timing::span("terminal: profiles detect");
         let profiles = profiles::build(&profiles::detect());
         drop(detecting);
-        let ppp = ctx.pixels_per_point();
         let font_pt = config.font_size;
-        let rendering = shellman_core::timing::span("terminal: renderer (font atlas)");
+        let rendering = shellman_core::timing::span("terminal: renderer (font metrics)");
         let renderer = Renderer::new(view::font_px(font_pt, ppp), &config.font_family)?;
         drop(rendering);
-        let wake_ctx = ctx.clone();
-        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake_ctx.request_repaint());
-        let look_watch = shellman_core::watch::Watcher::quick(ctx.clone());
-        if let Some(dir) = shellman_ui::appearance::file().and_then(|f| f.parent().map(|p| p.to_path_buf())) {
+
+        let dirty = Arc::new(AtomicBool::new(true));
+        let wake_dirty = dirty.clone();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            wake_dirty.store(true, Ordering::Release);
+        });
+
+        let look_watch = shellman_core::watch::Watcher::headless_quick();
+        if let Some(dir) =
+            shellman_ui::appearance::file().and_then(|f| f.parent().map(|p| p.to_path_buf()))
+        {
             look_watch.set_dirs(vec![dir]);
         }
-        let minimized = handoff.as_ref().is_some_and(Arrived::minimized);
+
+        let start_minimized = handoff.as_ref().is_some_and(Arrived::minimized);
         let cell = cell_size(&renderer);
         let starting = shellman_core::timing::span("terminal: shell started");
         let (first, distro) = match handoff {
-            Some(arrived) => (attach(arrived, cell, &config, wake.clone()).map_err(|e| format!("could not show the console: {e}"))?, None),
+            Some(arrived) => (
+                attach(arrived, cell, &config, wake.clone())
+                    .map_err(|e| format!("could not show the console: {e}"))?,
+                None,
+            ),
             None => {
                 let (command, dir, distro) = plan(&profiles, &config, &launch, None);
-                (spawn(&command, Some(dir), cell, &config, wake.clone()).map_err(|e| format!("could not start {command}: {e}"))?, distro)
+                (
+                    spawn(&command, Some(dir), cell, &config, wake.clone())
+                        .map_err(|e| format!("could not start {command}: {e}"))?,
+                    distro,
+                )
             }
         };
         drop(starting);
-        if minimized {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-        }
         let inbox = instance::listen(wake.clone());
+        let has_script = std::env::var("SHELLMAN_TERMINAL_SCRIPT").is_ok();
         Ok(Self {
-            tabs: Tabs::new(Tab { id: 0, panes: Panes::new(Pane { id: 1, session: first, hold: launch.hold && launch.command.is_some(), held: false, distro }) }),
+            tabs: Tabs::new(Tab {
+                id: 0,
+                panes: Panes::new(Pane {
+                    id: 1,
+                    session: first,
+                    hold: launch.hold && launch.command.is_some(),
+                    held: false,
+                    distro,
+                }),
+            }),
             next_id: 2,
             profiles,
             font_pt,
             slots: vec![Slot::new(renderer)],
-            panel,
             look,
+            dirty,
             wake,
             view: view::View::new(),
-            keys: input::KeyState::default(),
             pointer: pointer::Pointer::default(),
             strip: strip::StripState::default(),
             grid: Rect::NOTHING,
+            body_rect: Rect::NOTHING,
+            find_rect: None,
             placed: Vec::new(),
             pane_layout: splits::Layout::default(),
             dragging: None,
             focused: true,
+            chrome_focus: false,
             window_title: String::new(),
             look_watch,
             inbox,
             stats: Stats::from_env(),
             config,
-            win32_keys: hwnd.map(|h| win32_input::install(h, ctx.clone())),
+            win32_keys: hwnd.map(win32_input::install),
             find: find::Find::default(),
-            script: std::env::var("SHELLMAN_TERMINAL_SCRIPT").map(|s| script::parse(&s).into()).unwrap_or_default(),
+            script: std::env::var("SHELLMAN_TERMINAL_SCRIPT")
+                .map(|s| script::parse(&s).into())
+                .unwrap_or_default(),
+            start_minimized,
+            bring_to_front: false,
+            should_close: false,
+            next_script_at: has_script.then(Instant::now),
         })
     }
 
-    /// Open a tab running `profile` (an index into the profiles; None for the default), in the
-    /// shown tab's directory when its shell reports one.
     fn new_tab(&mut self, profile: Option<usize>) {
         let (command, dir, distro) = self.launch_for(profile);
         self.open_tab(&command, dir, false, distro);
     }
 
-    /// What a new tab or pane of `profile` runs (None for the default), where, and its WSL
-    /// distribution: in the focused pane's directory when its shell reports one.
     fn launch_for(&self, profile: Option<usize>) -> (String, PathBuf, Option<String>) {
         let p = match profile.and_then(|i| self.profiles.get(i)) {
             Some(p) => p,
@@ -224,20 +279,40 @@ impl TerminalApp {
         let shown = self.tabs.current().pane();
         let cwd = shown.session.cwd();
         let dir = match &cwd {
-            Some(path) => profiles::Dir::Reported { path, distro: shown.distro.as_deref() },
+            Some(path) => profiles::Dir::Reported {
+                path,
+                distro: shown.distro.as_deref(),
+            },
             None => profiles::Dir::None,
         };
         let (command, dir) = p.launch(dir, &home());
         (command, dir, p.distro().map(str::to_owned))
     }
 
-    /// Start a pane running `command` in `dir`.
-    fn start_pane(&mut self, command: &str, dir: PathBuf, hold: bool, distro: Option<String>) -> Option<Pane> {
-        match spawn(command, Some(dir), cell_size(&self.slots[0].renderer), &self.config, self.wake.clone()) {
+    fn start_pane(
+        &mut self,
+        command: &str,
+        dir: PathBuf,
+        hold: bool,
+        distro: Option<String>,
+    ) -> Option<Pane> {
+        match spawn(
+            command,
+            Some(dir),
+            cell_size(&self.slots[0].renderer),
+            &self.config,
+            self.wake.clone(),
+        ) {
             Ok(session) => {
                 let id = self.next_id;
                 self.next_id += 1;
-                Some(Pane { id, session, hold, held: false, distro })
+                Some(Pane {
+                    id,
+                    session,
+                    hold,
+                    held: false,
+                    distro,
+                })
             }
             Err(e) => {
                 eprintln!("terminal: could not start {command}: {e}");
@@ -246,39 +321,41 @@ impl TerminalApp {
         }
     }
 
-    /// Open a tab running `command` in `dir`, right after the shown one, and show it.
     fn open_tab(&mut self, command: &str, dir: PathBuf, hold: bool, distro: Option<String>) {
         if let Some(pane) = self.start_pane(command, dir, hold, distro) {
             let id = self.next_id;
             self.next_id += 1;
             self.leave_tab();
-            self.tabs.open(Tab { id, panes: Panes::new(pane) });
+            self.tabs.open(Tab {
+                id,
+                panes: Panes::new(pane),
+            });
             self.enter_tab();
         }
     }
 
-    /// Split the focused pane (`None`: whichever way suits its shape); the new pane runs the
-    /// default profile in the focused pane's directory, and takes the focus. Refused when the
-    /// halves would be too small.
     fn split(&mut self, axis: Option<Axis>) {
         let focus = self.tabs.current().panes.focus();
-        let Some(&rect) = self.pane_layout.panes.get(focus) else { return };
+        let Some(&rect) = self.pane_layout.panes.get(focus) else {
+            return;
+        };
         let axis = axis.unwrap_or_else(|| Panes::<Pane>::auto_axis(rect));
         if !Panes::<Pane>::can_split(rect, axis) {
             return;
         }
         let (command, dir, distro) = self.launch_for(None);
-        let Some(pane) = self.start_pane(&command, dir, false, distro) else { return };
+        let Some(pane) = self.start_pane(&command, dir, false, distro) else {
+            return;
+        };
         pane.session.set_shown(true);
         self.focus_report(false);
         self.tabs.current_mut().panes.split(axis, pane);
         self.focus_changed();
     }
 
-    /// Ctrl+Shift+W: close the focused pane; the tab when it is the only one.
-    fn close_pane(&mut self, ctx: &egui::Context) {
+    fn close_pane(&mut self) {
         if self.tabs.current().panes.len() == 1 {
-            self.close_tab(ctx, self.tabs.active());
+            self.close_tab(self.tabs.active());
             return;
         }
         let tab = self.tabs.current_mut();
@@ -287,7 +364,6 @@ impl TerminalApp {
         self.focus_changed();
     }
 
-    /// Focus pane `i` of the shown tab.
     fn focus_pane(&mut self, i: usize) {
         if i != self.tabs.current().panes.focus() && i < self.tabs.current().panes.len() {
             self.focus_report(false);
@@ -296,21 +372,23 @@ impl TerminalApp {
         }
     }
 
-    /// Alt+arrow: focus the pane that way.
     fn focus_towards(&mut self, d: Dir) {
-        if let Some(i) = splits::neighbour(&self.pane_layout.panes, self.tabs.current().panes.focus(), d) {
+        if let Some(i) =
+            splits::neighbour(&self.pane_layout.panes, self.tabs.current().panes.focus(), d)
+        {
             self.focus_pane(i);
         }
     }
 
-    /// Alt+Shift+arrow: move the divider beside the focused pane.
     fn nudge_pane(&mut self, d: Dir) {
         let layout = self.pane_layout.clone();
         self.tabs.current_mut().panes.nudge(&layout, d, 24.0);
     }
 
-    /// The focused pane's program hears the window's focus moved in or out of it, when it
-    /// asked to (DECSET 1004) and the window has the focus.
+    fn toggle_chrome_focus(&mut self) {
+        self.chrome_focus = !self.chrome_focus;
+    }
+
     fn focus_report(&self, gained: bool) {
         let s = &self.tabs.current().pane().session;
         if self.focused && s.mode().contains(alacritty_terminal::term::TermMode::FOCUS_IN_OUT) {
@@ -318,8 +396,6 @@ impl TerminalApp {
         }
     }
 
-    /// Another pane took the focus: it hears so, a press under way is forgotten, and its cursor
-    /// shows at once.
     fn focus_changed(&mut self) {
         self.focus_report(true);
         self.pointer.reset();
@@ -327,11 +403,10 @@ impl TerminalApp {
         self.view.restart_blink();
     }
 
-    /// Tabs another start of the terminal handed over: each opens, and the window comes forward.
-    fn take_handed_over(&mut self, ctx: &egui::Context) {
+    fn take_handed_over(&mut self) -> bool {
         let launches: Vec<Launch> = std::mem::take(&mut *self.inbox.lock().unwrap());
         if launches.is_empty() {
-            return;
+            return false;
         }
         for launch in launches {
             let shown = self.tabs.current().pane();
@@ -339,14 +414,13 @@ impl TerminalApp {
             let (command, dir, distro) = plan(&self.profiles, &self.config, &launch, cwd);
             self.open_tab(&command, dir, launch.hold && launch.command.is_some(), distro);
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.bring_to_front = true;
+        true
     }
 
-    /// Close tab `i`; the last one closes the window.
-    fn close_tab(&mut self, ctx: &egui::Context, i: usize) {
+    pub(super) fn close_tab(&mut self, i: usize) {
         if self.tabs.len() == 1 {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.should_close = true;
             return;
         }
         let shown = i == self.tabs.active();
@@ -359,8 +433,7 @@ impl TerminalApp {
         }
     }
 
-    /// Show tab `i`, telling both tabs.
-    fn select_tab(&mut self, i: usize) {
+    pub(super) fn select_tab(&mut self, i: usize) {
         if i != self.tabs.active() && i < self.tabs.len() {
             self.leave_tab();
             self.tabs.select(i);
@@ -368,8 +441,6 @@ impl TerminalApp {
         }
     }
 
-    /// The shown tab is about to be hidden: it stops waking the window, and a program that
-    /// tracks focus hears it lost it.
     fn leave_tab(&mut self) {
         for p in self.tabs.current().panes.iter() {
             p.session.set_shown(false);
@@ -378,7 +449,6 @@ impl TerminalApp {
         self.pointer.reset();
     }
 
-    /// A tab was just shown: all its panes draw.
     fn enter_tab(&mut self) {
         for p in self.tabs.current().panes.iter() {
             p.session.set_shown(true);
@@ -387,38 +457,41 @@ impl TerminalApp {
         self.view.restart_blink();
     }
 
-    /// Follow the Windows app mode, the Windows accent while that is the choice, and the look
-    /// Settings saves (glass amount, accent).
-    fn track_system(&mut self, ctx: &egui::Context) {
-        if !self.look_watch.poll().is_empty() {
-            let look = Appearance::load_or(self.look);
-            if look != self.look {
-                self.look = look;
-                look.apply(ctx);
-            }
-            self.reload_config();
+    fn track_system(&mut self, palette: &mut Palette) -> bool {
+        if self.look_watch.poll().is_empty() {
+            return false;
         }
-        theme::set_light(ctx.theme() == egui::Theme::Light);
-        if self.look.accent == AccentChoice::System {
-            theme::set_accent(ctx, AccentChoice::System.resolve());
-        }
+        let look = init_theme();
+        self.look = look;
+        *palette = Palette::current();
+        self.reload_config();
+        self.slots.iter_mut().for_each(|s| {
+            s.drawn = None;
+            s.cache.borrow_mut().invalidate();
+        });
+        self.mark_shown_dirty();
+        true
     }
 
-    /// Whether the next keys go to the shown tab's console whole (win32-input-mode): it asked
-    /// for them and nothing else (the profile menu) has the keyboard.
-    fn gate_keys(&self, ctx: &egui::Context) {
+    fn gate_keys(&self, find_focused: bool) {
         if let Some(gate) = &self.win32_keys {
             let s = &self.tabs.current().pane().session;
-            let active = s.win32_input() && !self.strip.menu_open() && !self.find.has_focus(ctx) && !self.chrome_has_focus(ctx);
-            gate.set(active, active && s.with_term(crate::select::has), self.tabs.current().panes.len() > 1);
+            let active = s.win32_input()
+                && !self.strip.menu_open
+                && !find_focused
+                && !self.chrome_focus;
+            gate.set(
+                active,
+                active && s.with_term(crate::select::has),
+                self.tabs.current().panes.len() > 1,
+            );
         }
     }
 
-    /// `terminal.json` changed (Settings saved it): what can change in a running window does.
-    /// The font and its size (zoom starts over), the history kept, copy-on-select, the default
-    /// profile and what a second start does; `default_terminal` is read where it is used.
     fn reload_config(&mut self) {
-        let Some(new) = Config::try_read() else { return };
+        let Some(new) = Config::try_read() else {
+            return;
+        };
         if new == self.config {
             return;
         }
@@ -428,6 +501,7 @@ impl TerminalApp {
                 if let Err(e) = slot.renderer.set_family(&self.config.font_family) {
                     eprintln!("terminal: {e}");
                 }
+                slot.cache.borrow_mut().invalidate();
             }
             self.mark_shown_dirty();
         }
@@ -446,35 +520,47 @@ impl TerminalApp {
         }
     }
 
-    /// Every shown pane's snapshot is taken again (the font changed).
     fn mark_shown_dirty(&self) {
         for p in self.tabs.current().panes.iter() {
             p.session.mark_dirty();
         }
     }
 
-    /// Panes whose shell exited close, and tabs with them; the window closes with the last.
-    fn reap(&mut self, ctx: &egui::Context) -> bool {
+    fn reap(&mut self) -> bool {
         let gone = |p: &Pane| p.session.exited() && !p.hold;
-        if !self.tabs.iter().flat_map(|t| t.panes.iter()).any(|p| p.session.exited() && !p.held) {
+        if !self
+            .tabs
+            .iter()
+            .flat_map(|t| t.panes.iter())
+            .any(|p| p.session.exited() && !p.held)
+        {
             return true;
         }
-        // A held pane says its program ended, and stays.
         for t in self.tabs.iter_mut() {
-            for p in t.panes.iter_mut().filter(|p| p.hold && !p.held && p.session.exited()) {
+            for p in t
+                .panes
+                .iter_mut()
+                .filter(|p| p.hold && !p.held && p.session.exited())
+            {
                 p.held = true;
-                let code = p.session.exit_code().map_or_else(|| "?".to_owned(), |c| c.to_string());
-                p.session.print(&format!("\r\n\x1b[0m[process exited with code {code}; Ctrl+Shift+W closes it]"));
+                let code = p
+                    .session
+                    .exit_code()
+                    .map_or_else(|| "?".to_owned(), |c| c.to_string());
+                p.session.print(&format!(
+                    "\r\n\x1b[0m[process exited with code {code}; Ctrl+Shift+W closes it]"
+                ));
             }
         }
         let shown = self.tabs.current().pane().id;
-        // A tab's last pane stays in `retain`: the tab goes then.
         for t in self.tabs.iter_mut() {
             t.panes.retain(|p| !gone(p));
         }
-        let left = self.tabs.retain(|t| !(t.panes.len() == 1 && gone(t.pane())));
+        let left = self
+            .tabs
+            .retain(|t| !(t.panes.len() == 1 && gone(t.pane())));
         if !left {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.should_close = true;
             return false;
         }
         if self.tabs.current().pane().id != shown {
@@ -483,117 +569,39 @@ impl TerminalApp {
         true
     }
 
-    /// Focus in and out, to the program in the shown tab when it asked (DECSET 1004).
-    fn track_focus(&mut self, ctx: &egui::Context) {
-        let focused = ctx.input(|i| i.focused);
-        if focused != self.focused {
-            self.focused = focused;
-            let s = &self.tabs.current().pane().session;
-            if s.mode().contains(alacritty_terminal::term::TermMode::FOCUS_IN_OUT) {
-                s.report(crate::mouse::focus(focused));
-            }
-            self.view.restart_blink();
+    fn track_focus(&mut self, focused: bool) -> bool {
+        if focused == self.focused {
+            return false;
         }
+        self.focused = focused;
+        let s = &self.tabs.current().pane().session;
+        if s.mode()
+            .contains(alacritty_terminal::term::TermMode::FOCUS_IN_OUT)
+        {
+            s.report(crate::mouse::focus(focused));
+        }
+        self.view.restart_blink();
+        true
     }
 
-    /// OSC 52 copies, bells, and the window's title.
-    fn track_tabs(&mut self, ctx: &egui::Context) {
+    fn track_tabs(&mut self, cx: &mut Context<TerminalView>) -> (Option<String>, bool) {
         for p in self.tabs.iter().flat_map(|t| t.panes.iter()) {
             if let Some(text) = p.session.take_copy() {
-                ctx.copy_text(text);
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
             }
         }
         let s = &self.tabs.current().pane().session;
-        if s.take_bell() && !self.focused {
-            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
-        }
+        let _bell = s.take_bell() && !self.focused;
         let title = s.title();
-        if title != self.window_title {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{title} - Terminal")));
-            self.window_title = title;
-        }
+        let new_title = if title != self.window_title {
+            self.window_title = title.clone();
+            Some(format!("{title} - Terminal"))
+        } else {
+            None
+        };
+        (new_title, false)
     }
 
-    fn layout(&mut self, ctx: &egui::Context, cpu: Option<f32>) {
-        self.panel.set_style(Style::from_theme(RADIUS));
-        let ppp = ctx.pixels_per_point();
-        let px = view::font_px(self.font_pt, ppp);
-        for slot in &mut self.slots {
-            if let Err(e) = slot.renderer.set_px(px) {
-                eprintln!("terminal: {e}");
-            }
-        }
-        let mut list: Vec<Island> = Vec::new();
-        egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| {
-            let screen = ctx.screen_rect();
-            let under = ui.painter().add(egui::Shape::Noop);
-            let sheet = Sheet::new(ctx, screen, 0.0);
-            list.push(sheet.island());
-            sheet.paint(ui);
-
-            // The header: dragging empty space moves the window, a double click maximizes it
-            // (the sheet's), and the tabs go over it. The title is the tab's, so the bar has none.
-            sheet.header(ui, "");
-            let buttons = sheet.header.right() - shellman_ui::chips::CAPTIONS_W;
-            let top = sheet.header.top() + (sheet::HEADER_H - TABS_H) / 2.0;
-            let row = Rect::from_min_max(pos2(sheet.header.left() + TABS_GAP, top), pos2(buttons - TABS_GAP, top + TABS_H));
-            self.tab_strip(ui, row);
-
-            // The panes in the body; the gaps between them are dividers.
-            let several = self.tabs.current().panes.len() > 1;
-            let room = if several { sheet.body.shrink(MARGIN) } else { sheet.body };
-            self.pane_layout = self.tabs.current().panes.layout(room);
-            self.dividers(ui, room);
-            let n = self.pane_layout.panes.len();
-            self.ensure_slots(n);
-            self.placed.clear();
-            let c = theme::colors();
-            for i in 0..n {
-                let pane = self.pane_layout.panes[i];
-                if several && !c.high_contrast {
-                    ui.painter().rect(pane, theme::shape::corner(PANE_RADIUS), c.card, egui::Stroke::new(1.0_f32, c.hairline), egui::StrokeKind::Inside);
-                }
-                let grid = self.fit(i, pane.shrink(PADDING), ppp);
-                self.placed.push(Placed { pane, grid });
-            }
-            // A press on another pane focuses it, before the pointer acts on the focused one.
-            self.focus_pressed(ctx);
-            let focus = self.tabs.current().panes.focus();
-            let pane = self.placed[focus].pane;
-            self.grid = self.placed[focus].grid;
-            self.name_panes(ui);
-            self.pointer(ctx, pane);
-
-            let started = Instant::now();
-            let mut rows = 0;
-            for i in 0..n.min(self.slots.len()) {
-                rows += self.redraw_if_changed(ctx, i);
-                ui.painter().add(self.slots[i].renderer.paint(self.placed[i].grid));
-            }
-            self.stats.frame(cpu, started.elapsed(), rows);
-            if several {
-                // The focused pane is outlined (in high contrast, in the highlight colour).
-                ui.painter().rect_stroke(pane.shrink(1.0), theme::shape::corner(PANE_RADIUS), egui::Stroke::new(2.0_f32, c.accent_fill), egui::StrokeKind::Inside);
-            }
-
-            if self.find.open {
-                let w = find::box_width(sheet.body.width());
-                let rect = Rect::from_min_size(pos2(sheet.body.right() - FIND_GAP - w, sheet.body.top() + FIND_GAP), vec2(w, find::HEIGHT));
-                list.push(Island::new(rect, theme::shape::POPOVER));
-                self.find_box(ctx, rect);
-            }
-            if let Some(popup) = self.profile_menu(ctx) {
-                list.push(Island::new(popup, shellman_ui::theme::shape::POPOVER));
-            }
-            list.extend(shellman_ui::hover::islands(ctx));
-            if !self.panel.composed() {
-                ui.painter().set(under, egui::Shape::Vec(islands::under(screen, &list, &self.panel.style())));
-            }
-        });
-        self.panel.set_islands(&list, ctx.pixels_per_point());
-    }
-
-    /// Enough renderers for `n` panes (made at the first one's size and font).
     fn ensure_slots(&mut self, n: usize) {
         while self.slots.len() < n {
             match Renderer::new(self.slots[0].renderer.px(), &self.config.font_family) {
@@ -606,105 +614,66 @@ impl TerminalApp {
         }
     }
 
-    /// The gaps between panes: dragging one moves it (the cursor says so on hover). `room` is
-    /// where the panes go.
-    fn dividers(&mut self, ui: &mut egui::Ui, room: Rect) {
-        let dividers = self.pane_layout.dividers.clone();
-        let mut moved = false;
-        for d in &dividers {
-            let id = egui::Id::new(("terminal-divider", d.path.clone()));
-            let resp = ui.interact(d.gap, id, egui::Sense::drag());
-            if resp.hovered() || resp.dragged() {
-                ui.ctx().set_cursor_icon(match d.axis {
-                    Axis::Across => egui::CursorIcon::ResizeColumn,
-                    Axis::Down => egui::CursorIcon::ResizeRow,
-                });
-            }
-            if resp.drag_started() {
-                self.dragging = Some(d.path.clone());
-            }
-            if self.dragging.as_ref() == Some(&d.path) {
-                if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
-                    self.tabs.current_mut().panes.drag(d, p);
-                    moved = true;
-                }
+    fn layout_panes(&mut self, viewport: (f32, f32), ppp: f32) {
+        let px_size = view::font_px(self.font_pt, ppp);
+        for slot in &mut self.slots {
+            if let Err(e) = slot.renderer.set_px(px_size) {
+                eprintln!("terminal: {e}");
             }
         }
-        if ui.input(|i| !i.pointer.primary_down()) {
-            self.dragging = None;
+        let body = Rect::from_min_max(pos2(0.0, TABS_H), pos2(viewport.0, viewport.1));
+        self.body_rect = body;
+        let several = self.tabs.current().panes.len() > 1;
+        let room = if several { body.shrink(MARGIN) } else { body };
+        self.pane_layout = self.tabs.current().panes.layout(room);
+        let n = self.pane_layout.panes.len();
+        self.ensure_slots(n);
+        self.placed.clear();
+        for i in 0..n {
+            let pane = self.pane_layout.panes[i];
+            let grid = self.fit(i, pane.shrink(PADDING), ppp);
+            self.placed.push(Placed { pane, grid });
         }
-        if moved {
-            self.pane_layout = self.tabs.current().panes.layout(room);
+        let focus = self.tabs.current().panes.focus();
+        if let Some(p) = self.placed.get(focus) {
+            self.grid = p.grid;
         }
+        let started = Instant::now();
+        let mut rows = 0;
+        for i in 0..n.min(self.slots.len()) {
+            rows += self.redraw_if_changed(i);
+        }
+        self.stats.frame(None, started.elapsed(), rows);
     }
 
-    /// A press on a pane other than the focused one focuses it.
-    fn focus_pressed(&mut self, ctx: &egui::Context) {
-        if self.strip.menu_open() || self.placed.len() < 2 {
-            return;
-        }
-        let pressed = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
-        let Some(pos) = pressed else { return };
-        if !ctx.layer_id_at(pos).is_none_or(|l| l.order == egui::Order::Background) {
-            return;
-        }
-        if let Some(i) = self.placed.iter().position(|p| p.pane.contains(pos)) {
-            self.focus_pane(i);
-        }
-    }
-
-    /// Each pane is a widget a screen reader names ("Terminal, Windows PowerShell", with its
-    /// place when there are several); presses on it are the terminal's, not the gaps' (which
-    /// move the window). The focused pane holds egui's keyboard focus, with Tab, the arrows and
-    /// Esc locked to it: otherwise Tab (completion, in a console that is not sent whole keys)
-    /// would move egui's focus onto a tab or button, and the next Enter would press it. Ctrl+F6
-    /// lets go of it on purpose (`focus_chrome`).
-    fn name_panes(&mut self, ui: &mut egui::Ui) {
-        let tab = self.tabs.current();
-        let n = self.placed.len();
-        let focus = tab.panes.focus();
-        let held = ui.memory(|m| m.focused());
-        let ids: Vec<egui::Id> = tab.panes.iter().map(|p| pane_id(p.id)).collect();
-        for (i, (p, placed)) in tab.panes.iter().zip(&self.placed).enumerate() {
-            let title = strip::tab_title(&p.session);
-            let name = if n > 1 { format!("Terminal pane {} of {n}, {title}", i + 1) } else { format!("Terminal, {title}") };
-            let id = ids[i];
-            let resp = ui.interact(placed.pane, id, egui::Sense::click_and_drag());
-            resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Other, true, i == focus, &name));
-            if i == focus {
-                if held.is_none_or(|h| ids.contains(&h) && h != id) && !self.strip.menu_open() {
-                    resp.request_focus();
-                }
-                let all = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
-                ui.memory_mut(|m| m.set_focus_lock_filter(id, all));
+    fn step_find(&mut self, changed: bool, go: Option<bool>) -> bool {
+        let pane = self.tabs.current().pane();
+        let (id, seq) = (pane.id, pane.session.output_seq());
+        let generation = self.find.generation;
+        let find = &mut self.find;
+        let more = pane.session.with_term_quiet(|t| {
+            let more = find.step(t, id, seq, changed);
+            if let Some(up) = go {
+                find.go(t, up);
             }
-        }
-    }
-
-    /// Whether a tab or button has the keyboard (Ctrl+F6): keys are egui's then, not the shell's.
-    pub(super) fn chrome_has_focus(&self, ctx: &egui::Context) -> bool {
-        let pane = pane_id(self.tabs.current().pane().id);
-        ctx.memory(|m| m.focused()).is_some_and(|f| f != pane) && !self.find.has_focus(ctx)
-    }
-
-    /// Ctrl+F6: give the keyboard to the shown tab in the strip (Tab goes on to the buttons).
-    fn focus_chrome(&mut self, ctx: &egui::Context) {
-        let pane = pane_id(self.tabs.current().pane().id);
-        ctx.memory_mut(|m| {
-            m.surrender_focus(pane);
-            m.request_focus(egui::Id::new(("term-tab", self.tabs.current().id)));
+            more
         });
+        more || self.find.generation != generation || self.find.recount_due(seq).is_some()
     }
 
-    /// The next step of `SHELLMAN_TERMINAL_SCRIPT`, once the panes are laid out (a frame apart,
-    /// so each step sees the last one's layout).
-    fn run_script(&mut self, ctx: &egui::Context) {
-        if self.pane_layout.panes.is_empty() {
-            return;
+    fn run_script(&mut self) -> bool {
+        let Some(due) = self.next_script_at else {
+            return false;
+        };
+        if Instant::now() < due {
+            return false;
         }
-        let Some(step) = self.script.pop_front() else { return };
+        let Some(step) = self.script.pop_front() else {
+            self.next_script_at = None;
+            return false;
+        };
         match step {
-            script::Step::Key(s) => self.run(ctx, s),
+            script::Step::Key(s) => self.run(s),
             script::Step::Type(t) => self.tabs.current().pane().session.write(t.into_bytes()),
             script::Step::Find(q) => {
                 self.find.show();
@@ -712,44 +681,8 @@ impl TerminalApp {
                 self.find.changed_by_script();
             }
         }
-        ctx.request_repaint_after(std::time::Duration::from_millis(300));
-    }
-
-    /// Find's box: its contents, what was asked of it, and counting on, in the focused pane. It
-    /// floats over the grid's top right corner, a popover of its own like the profile menu.
-    fn find_box(&mut self, ctx: &egui::Context, rect: Rect) {
-        let c = theme::colors();
-        let mut out = None;
-        egui::Area::new(egui::Id::new("find-box")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
-            ui.set_min_size(rect.size());
-            ui.set_max_size(rect.size());
-            let _ = ui.interact(rect, egui::Id::new("find-box-bg"), egui::Sense::click_and_drag());
-            ui.painter().rect(rect, theme::shape::corner(theme::shape::POPOVER), c.popup, egui::Stroke::new(1.0_f32, c.hairline), egui::StrokeKind::Inside);
-            out = Some(find::contents(ui, rect, &mut self.find));
-        });
-        let Some(out) = out else { return };
-        if out.close {
-            self.find.close();
-            self.tabs.current().pane().session.mark_dirty();
-            return;
-        }
-        let pane = self.tabs.current().pane();
-        let (id, seq) = (pane.id, pane.session.output_seq());
-        let generation = self.find.generation;
-        let find = &mut self.find;
-        let more = pane.session.with_term_quiet(|t| {
-            let more = find.step(t, id, seq, out.changed);
-            if let Some(up) = out.go {
-                find.go(t, up);
-            }
-            more
-        });
-        // The box drew the count before this step: one more frame shows what it found.
-        if more || self.find.generation != generation {
-            ctx.request_repaint();
-        } else if let Some(due) = self.find.recount_due(seq) {
-            ctx.request_repaint_after(due);
-        }
+        self.next_script_at = (!self.script.is_empty()).then(|| Instant::now() + Duration::from_millis(300));
+        true
     }
 
     /// The renderers' cell size and font metrics (all alike).
@@ -757,98 +690,668 @@ impl TerminalApp {
         self.slots[0].renderer.metrics()
     }
 
-    /// Fit pane `i`'s grid to `room`: as many whole cells as fit, the grid starting on a whole
-    /// pixel. Returns the grid's rectangle in points.
     fn fit(&mut self, i: usize, room: Rect, ppp: f32) -> Rect {
         let m = self.metrics();
         let left = (room.left() * ppp).ceil();
         let top = (room.top() * ppp).ceil();
         let cols = (((room.right() * ppp).floor() - left) as i32 / m.cell_w).max(2);
         let rows = (((room.bottom() * ppp).floor() - top) as i32 / m.cell_h).max(1);
-        let size = Size { cols: cols as u16, rows: rows as u16, cell_w: m.cell_w as u16, cell_h: m.cell_h as u16 };
+        let size = Size {
+            cols: cols as u16,
+            rows: rows as u16,
+            cell_w: m.cell_w as u16,
+            cell_h: m.cell_h as u16,
+        };
         if let Some(p) = self.tabs.current_mut().panes.iter_mut().nth(i) {
             p.session.resize(size);
         }
-        Rect::from_min_size(pos2(left / ppp, top / ppp), vec2((cols * m.cell_w) as f32 / ppp, (rows * m.cell_h) as f32 / ppp))
+        Rect::from_min_size(
+            pos2(left / ppp, top / ppp),
+            vec2(
+                (cols * m.cell_w) as f32 / ppp,
+                (rows * m.cell_h) as f32 / ppp,
+            ),
+        )
     }
 }
 
-/// A pane's widget id (its focus and screen-reader node).
-fn pane_id(id: u64) -> egui::Id {
-    egui::Id::new(("terminal-pane", id))
+pub struct TerminalView {
+    pub(super) app: TerminalApp,
+    focus_handle: FocusHandle,
+    find_input: Entity<TextField>,
+    palette: Palette,
+    last_find_query: String,
+    find_was_open: bool,
+    initial_focus_done: bool,
+    last_scale: f32,
 }
 
-/// The open pane whose id is `id`, in any tab: where input typed into it goes. None once it
-/// closed (input for it is dropped, never sent to whichever pane has the focus now).
+impl TerminalView {
+    pub fn new(
+        launch: Launch,
+        handoff: Option<Arrived>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Self, String> {
+        let palette = Palette::current();
+        let scale = window.scale_factor();
+        let hwnd = shellman_gpui::window::win32_hwnd(window);
+        let app = TerminalApp::new(scale, Appearance::load_or(Appearance::default()), hwnd, launch, handoff)?;
+        let find_input = cx.new(|cx| TextField::new("", "Find", palette, cx));
+        let focus_handle = cx.focus_handle();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let res = this.update(cx, |this, cx| {
+                    this.tick(cx);
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        Ok(Self {
+            app,
+            focus_handle,
+            find_input,
+            palette,
+            last_find_query: String::new(),
+            find_was_open: false,
+            initial_focus_done: false,
+            last_scale: scale,
+        })
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let mut redraw = self.app.dirty.swap(false, Ordering::AcqRel);
+        if self.app.drain_win32_keys() {
+            redraw = true;
+        }
+        if !self.app.reap() {
+            cx.notify();
+            return;
+        }
+        if self.app.take_handed_over() {
+            redraw = true;
+        }
+        if self.app.track_system(&mut self.palette) {
+            self.find_input
+                .update(cx, |tf, _| tf.set_palette(self.palette));
+            redraw = true;
+        }
+        if self.app.tick_autoscroll(self.last_scale) {
+            redraw = true;
+        }
+        if self.app.run_script() {
+            redraw = true;
+        }
+        // Check blink timer or find recount due.
+        let blink_due = self
+            .app
+            .slots
+            .first()
+            .and_then(|s| self.app.view.blink_phase(s.frame.borrow().blinking).1)
+            .is_some_and(|_| self.app.focused);
+        let pane = self.app.tabs.current().pane();
+        let seq = pane.session.output_seq();
+        let shown_dirty = pane.session.mode();
+        let _ = shown_dirty;
+        if self.app.find.open && self.app.find.recount_due(seq).is_some_and(|d| d.is_zero()) {
+            if self.app.step_find(false, None) {
+                redraw = true;
+            }
+        }
+        if self.app.tabs.current().panes.iter().any(|p| p.session.output_seq() != 0) && blink_due {
+            redraw = true;
+        }
+        // Check any background tab mark updates or clipboard writes periodically.
+        if redraw
+            || self.app.tabs.iter().flat_map(|t| t.panes.iter()).any(|p| p.session.exited())
+        {
+            cx.notify();
+        }
+    }
+
+    fn render_find_bar(&mut self, body_w: f32, window: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if !self.app.find.open {
+            self.app.find_rect = None;
+            return None;
+        }
+        let w = find::box_width(body_w);
+        let parts = find::parts(w);
+        self.app.find_rect = Some(Rect::from_min_size(
+            pos2(body_w - FIND_GAP - w, TABS_H + FIND_GAP),
+            vec2(w, find::HEIGHT),
+        ));
+
+        let p = &self.palette;
+        let label = if parts.count {
+            self.app.find.count_label()
+        } else {
+            String::new()
+        };
+        let case_on = self.app.find.case;
+        let has_focus = self.find_input.focus_handle(cx).is_focused(window);
+        let border = if has_focus { p.accent } else { p.border };
+
+        let mut bar = div()
+            .id("term-find-bar")
+            .absolute()
+            .top(px(FIND_GAP))
+            .right(px(FIND_GAP))
+            .w(px(w))
+            .h(px(find::HEIGHT))
+            .px(px(10.))
+            .rounded(px(12.))
+            .bg(gpui::Rgba { a: 0.98, ..p.crust })
+            .border_1()
+            .border_color(border)
+            .shadow_md()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w(px(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .font_family("Segoe MDL2 Assets")
+                    .text_size(px(12.))
+                    .text_color(p.muted)
+                    .child("\u{E721}"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(64.))
+                    .child(self.find_input.clone()),
+            );
+
+        if parts.count && !label.is_empty() {
+            bar = bar.child(
+                div()
+                    .px(px(4.))
+                    .text_size(px(11.5))
+                    .text_color(p.muted)
+                    .whitespace_nowrap()
+                    .child(SharedString::from(label)),
+            );
+        }
+
+        if parts.case {
+            bar = bar.child(
+                div()
+                    .id("term-find-case")
+                    .w(px(28.))
+                    .h(px(28.))
+                    .rounded(px(999.))
+                    .bg(if case_on { p.accent } else { p.card })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(if case_on { p.on_accent } else { p.subtext })
+                    .hover(|s| if case_on { s } else { s.bg(p.row_hover) })
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.app.find.toggle_case();
+                        this.app.step_find(true, None);
+                        cx.notify();
+                    }))
+                    .child("Aa"),
+            );
+        }
+
+        bar = bar
+            .child(
+                div()
+                    .id("term-find-up")
+                    .w(px(28.))
+                    .h(px(28.))
+                    .rounded(px(999.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .font_family("Segoe MDL2 Assets")
+                    .text_size(px(11.))
+                    .text_color(p.subtext)
+                    .hover(|s| s.bg(p.row_hover).text_color(p.text))
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.app.step_find(false, Some(true));
+                        cx.notify();
+                    }))
+                    .child("\u{E70E}"),
+            )
+            .child(
+                div()
+                    .id("term-find-down")
+                    .w(px(28.))
+                    .h(px(28.))
+                    .rounded(px(999.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .font_family("Segoe MDL2 Assets")
+                    .text_size(px(11.))
+                    .text_color(p.subtext)
+                    .hover(|s| s.bg(p.row_hover).text_color(p.text))
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.app.step_find(false, Some(false));
+                        cx.notify();
+                    }))
+                    .child("\u{E70D}"),
+            )
+            .child(
+                div()
+                    .id("term-find-close")
+                    .w(px(28.))
+                    .h(px(28.))
+                    .rounded(px(999.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .font_family("Segoe MDL2 Assets")
+                    .text_size(px(10.))
+                    .text_color(p.subtext)
+                    .hover(|s| s.bg(p.row_hover).text_color(p.text))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.app.find.close();
+                        this.app.tabs.current().pane().session.mark_dirty();
+                        this.focus_handle.focus(window);
+                        cx.notify();
+                    }))
+                    .child("\u{E8BB}"),
+            );
+
+        Some(deferred(bar))
+    }
+}
+
+impl Focusable for TerminalView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.app.should_close {
+            window.remove_window();
+        }
+        if std::mem::take(&mut self.app.start_minimized) {
+            window.minimize_window();
+        }
+        if std::mem::take(&mut self.app.bring_to_front) {
+            window.activate_window();
+        }
+        if !self.initial_focus_done {
+            self.initial_focus_done = true;
+            self.focus_handle.focus(window);
+        }
+
+        let ppp = window.scale_factor().max(1.0);
+        self.last_scale = ppp;
+        let vp = window.viewport_size();
+        let viewport = (f32::from(vp.width).max(1.0), f32::from(vp.height).max(1.0));
+        let win_active = window.is_window_active();
+        let is_maximized = window.is_maximized();
+        let find_focused = self.find_input.focus_handle(cx).is_focused(window);
+
+        self.app.track_focus(win_active);
+        let (title_opt, _) = self.app.track_tabs(cx);
+        if let Some(title) = title_opt {
+            window.set_window_title(&title);
+        }
+
+        // Sync Find query bidirectionally between `Find` (script) and `TextField` (user typing).
+        if self.app.find.open {
+            if self.app.find.query != self.last_find_query {
+                let q = self.app.find.query.clone();
+                self.find_input.update(cx, |tf, cx| tf.set_text(q, cx));
+                self.last_find_query = self.app.find.query.clone();
+                self.app.step_find(true, None);
+            } else {
+                let current_tf = self.find_input.read(cx).text().to_owned();
+                if current_tf != self.last_find_query {
+                    self.last_find_query = current_tf.clone();
+                    if self.app.find.set_query(current_tf) {
+                        self.app.step_find(true, None);
+                    }
+                }
+            }
+            if self.app.find.take_focus_request() {
+                self.find_input.focus_handle(cx).focus(window);
+                self.find_input.update(cx, |tf, cx| tf.select_all(cx));
+            }
+            self.find_was_open = true;
+        } else if self.find_was_open {
+            self.find_was_open = false;
+            self.last_find_query.clear();
+            self.find_input.update(cx, |tf, cx| tf.set_text("", cx));
+            self.focus_handle.focus(window);
+        }
+
+        self.app.gate_keys(find_focused);
+        self.app.layout_panes(viewport, ppp);
+
+        let p = self.palette;
+        let several = self.app.placed.len() > 1;
+        let focus_idx = self.app.tabs.current().panes.focus();
+        let mut body = div()
+            .id("terminal-body")
+            .relative()
+            .flex_1()
+            .w_full()
+            .cursor(self.app.cursor_style(false, false))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.focus_handle.focus(window);
+                    this.app.chrome_focus = false;
+                    let scale = window.scale_factor().max(1.0);
+                    if this.app.on_mouse_down(event, scale, cx) {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    let scale = window.scale_factor().max(1.0);
+                    if this.app.on_mouse_down(event, scale, cx) {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                let scale = window.scale_factor().max(1.0);
+                let body = this.app.body_rect;
+                let room = if this.app.tabs.current().panes.len() > 1 {
+                    body.shrink(MARGIN)
+                } else {
+                    body
+                };
+                if this.app.on_mouse_move(event, scale, room) {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    let scale = window.scale_factor().max(1.0);
+                    this.app.strip.dragging = None;
+                    if this.app.on_mouse_up(event, scale, cx) {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    let scale = window.scale_factor().max(1.0);
+                    if this.app.on_mouse_up(event, scale, cx) {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
+                let scale = window.scale_factor().max(1.0);
+                if this.app.on_scroll_wheel(event, scale) {
+                    cx.notify();
+                }
+            }));
+
+        let n = self.app.placed.len().min(self.app.slots.len());
+        for i in 0..n {
+            let placed = self.app.placed[i];
+            let pane_r = placed.pane;
+            let grid_r = placed.grid;
+            let slot = &self.app.slots[i];
+            let frame_rc = slot.frame.clone();
+            let cache_rc = slot.cache.clone();
+            let metrics = slot.renderer.metrics();
+            let render_px = slot.renderer.px();
+            let family = slot.renderer.family().to_owned();
+            let is_focus = i == focus_idx;
+            let blink_on = if is_focus {
+                let blinking = frame_rc.borrow().blinking;
+                self.app.view.blink_phase(blinking).0
+            } else {
+                true
+            };
+
+            let grid_canvas = canvas(
+                |_bounds, _window, _cx| (),
+                move |bounds: Bounds<gpui::Pixels>, _, window, cx| {
+                    let frame = frame_rc.borrow();
+                    let mut cache = cache_rc.borrow_mut();
+                    gpui_paint::paint_frame(
+                        &frame,
+                        metrics,
+                        render_px,
+                        &family,
+                        blink_on,
+                        bounds,
+                        &mut cache,
+                        window,
+                        cx,
+                    );
+                },
+            )
+            .size_full();
+
+            let mut pane_box = div()
+                .id(("term-pane", i))
+                .absolute()
+                .left(px(pane_r.left()))
+                .top(px(pane_r.top() - TABS_H))
+                .w(px(pane_r.width()))
+                .h(px(pane_r.height()));
+
+            if several {
+                pane_box = pane_box
+                    .rounded(px(PANE_RADIUS))
+                    .bg(p.card)
+                    .border(if is_focus { px(2.) } else { px(1.) })
+                    .border_color(if is_focus { p.accent } else { p.border });
+            }
+
+            pane_box = pane_box.child(
+                div()
+                    .absolute()
+                    .left(px(grid_r.left() - pane_r.left()))
+                    .top(px(grid_r.top() - pane_r.top()))
+                    .w(px(grid_r.width()))
+                    .h(px(grid_r.height()))
+                    .child(grid_canvas),
+            );
+
+            body = body.child(pane_box);
+        }
+
+        if let Some(find_el) = self.render_find_bar(viewport.0, window, cx) {
+            body = body.child(find_el);
+        }
+
+        if let Some((tip, pos)) = &self.app.pointer.link_tip {
+            body = body.child(deferred(
+                div()
+                    .absolute()
+                    .left(px(pos.x.clamp(8.0, (viewport.0 - 320.0).max(8.0))))
+                    .top(px((pos.y - TABS_H - 28.0).max(4.0)))
+                    .max_w(px(360.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .bg(gpui::Rgba { a: 0.98, ..p.crust })
+                    .border_1()
+                    .border_color(p.border)
+                    .shadow_sm()
+                    .text_size(px(11.))
+                    .text_color(p.text)
+                    .whitespace_nowrap()
+                    .overflow_x_hidden()
+                    .child(SharedString::from(tip.clone())),
+            ));
+        }
+
+        let header = strip::render_strip(self, is_maximized, &p, cx);
+        let profile_menu = strip::render_profile_menu(self, window, &p, cx);
+
+        let mut root = div()
+            .id("terminal-root")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(p.bg)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let find_focused = this.find_input.focus_handle(cx).is_focused(window);
+                if this.app.handle_key_down(event, find_focused, cx) {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .child(header)
+            .child(body);
+
+        if let Some(menu) = profile_menu {
+            root = root.child(menu);
+        }
+        root
+    }
+}
+
 fn typing_pane(tabs: &Tabs<Tab>, id: u64) -> Option<&Pane> {
     tabs.iter().flat_map(|t| t.panes.iter()).find(|p| p.id == id)
 }
 
-/// The renderer's cell size in pixels, which a new shell starts sized by.
 fn cell_size(renderer: &Renderer) -> (u16, u16) {
     let m = renderer.metrics();
     (m.cell_w as u16, m.cell_h as u16)
 }
 
-/// Start a shell sized like the shown grid (fixed on its first frame). A folder that is not
-/// there (or not a folder) is found by CreateProcess itself, not probed beforehand: the shell
-/// then starts in home instead.
-fn spawn(command: &str, dir: Option<PathBuf>, cell: (u16, u16), config: &Config, wake: Arc<dyn Fn() + Send + Sync>) -> std::io::Result<Session> {
-    let size = Size { cols: 80, rows: 24, cell_w: cell.0, cell_h: cell.1 };
-    let fallback = dir.as_ref().map(|_| home()).filter(|h| Some(h) != dir.as_ref());
-    match Session::start(Start { command, dir, size, scrollback: config.scrollback }, wake.clone()) {
+fn spawn(
+    command: &str,
+    dir: Option<PathBuf>,
+    cell: (u16, u16),
+    config: &Config,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) -> std::io::Result<Session> {
+    let size = Size {
+        cols: 80,
+        rows: 24,
+        cell_w: cell.0,
+        cell_h: cell.1,
+    };
+    let fallback = dir
+        .as_ref()
+        .map(|_| home())
+        .filter(|h| Some(h) != dir.as_ref());
+    match Session::start(
+        Start {
+            command,
+            dir,
+            size,
+            scrollback: config.scrollback,
+        },
+        wake.clone(),
+    ) {
         Err(e) if fallback.is_some() => {
             eprintln!("terminal: {e}; starting in the home folder");
-            Session::start(Start { command, dir: fallback, size, scrollback: config.scrollback }, wake)
+            Session::start(
+                Start {
+                    command,
+                    dir: fallback,
+                    size,
+                    scrollback: config.scrollback,
+                },
+                wake,
+            )
         }
         started => started,
     }
 }
 
-/// What a tab for `launch` runs and where, and the WSL distribution it is: its command, else
-/// its profile's shell (the default when none is named or the name is unknown), in its folder,
-/// else `cwd` (the shown tab's reported directory, with the distribution that tab runs), else
-/// the folder this was started in, else home.
-fn plan(profiles: &[Profile], config: &Config, launch: &Launch, cwd: Option<(String, Option<String>)>) -> (String, PathBuf, Option<String>) {
+fn plan(
+    profiles: &[Profile],
+    config: &Config,
+    launch: &Launch,
+    cwd: Option<(String, Option<String>)>,
+) -> (String, PathBuf, Option<String>) {
     let started = start_dir();
     let dir = match (&launch.dir, &cwd, &started) {
         (Some(d), _, _) => profiles::Dir::Given(d),
-        (None, Some((path, distro)), _) => profiles::Dir::Reported { path, distro: distro.as_deref() },
+        (None, Some((path, distro)), _) => profiles::Dir::Reported {
+            path,
+            distro: distro.as_deref(),
+        },
         (None, None, Some(d)) => profiles::Dir::Given(d),
         (None, None, None) => profiles::Dir::None,
     };
     match &launch.command {
         Some(command) => {
-            // Any shell can run a command: only a Windows folder is somewhere to start it.
             let p = profiles::pick(profiles, "Command Prompt");
             let (_, dir) = p.launch(dir, &home());
             (command.clone(), dir, None)
         }
         None => {
-            let p = profiles::pick(profiles, launch.profile.as_deref().unwrap_or(&config.default_profile));
+            let p = profiles::pick(
+                profiles,
+                launch.profile.as_deref().unwrap_or(&config.default_profile),
+            );
             let (command, dir) = p.launch(dir, &home());
             (command, dir, p.distro().map(str::to_owned))
         }
     }
 }
 
-/// Show a handed-over console in a tab sized like the shown grid (fixed on its first frame).
-fn attach(arrived: Arrived, cell: (u16, u16), config: &Config, wake: Arc<dyn Fn() + Send + Sync>) -> std::io::Result<Session> {
-    let size = Size { cols: 80, rows: 24, cell_w: cell.0, cell_h: cell.1 };
-    // A console's title is often its exe's whole path: shortened as a program's title is.
-    let name = arrived.title.map(|t| crate::session::short_title(&t)).unwrap_or(arrived.program);
+fn attach(
+    arrived: Arrived,
+    cell: (u16, u16),
+    config: &Config,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) -> std::io::Result<Session> {
+    let size = Size {
+        cols: 80,
+        rows: 24,
+        cell_w: cell.0,
+        cell_h: cell.1,
+    };
+    let name = arrived
+        .title
+        .map(|t| crate::session::short_title(&t))
+        .unwrap_or(arrived.program);
     let pty = Pty::handoff(arrived.handles, size.into())?;
     Session::attach(pty, name, size, config.scrollback, wake)
 }
 
-/// A console started hidden: no window. Its output is read (so it never blocks) and dropped,
-/// until its program ends.
+/// A console started hidden: no window. Its output is read and dropped until its program ends.
 pub fn run_hidden(arrived: Arrived) {
     use alacritty_terminal::event::WindowSize;
     use alacritty_terminal::tty::{EventedPty, EventedReadWrite};
     use std::io::Read;
-    let size = WindowSize { num_lines: 24, num_cols: 80, cell_width: 1, cell_height: 1 };
-    let Ok(mut pty) = Pty::handoff(arrived.handles, size) else { return };
+    let size = WindowSize {
+        num_lines: 24,
+        num_cols: 80,
+        cell_width: 1,
+        cell_height: 1,
+    };
+    let Ok(mut pty) = Pty::handoff(arrived.handles, size) else {
+        return;
+    };
     let mut sink = [0u8; 64 * 1024];
     loop {
         while pty.reader().read(&mut sink).unwrap_or(0) > 0 {}
@@ -860,53 +1363,22 @@ pub fn run_hidden(arrived: Arrived) {
 }
 
 fn home() -> PathBuf {
-    std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\"))
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("C:\\"))
 }
 
 /// The directory the first tab starts in: the one this was started in, unless that is only
 /// where Windows starts programs (the system folder, or the exe's own).
 pub fn start_dir() -> Option<PathBuf> {
     let here = std::env::current_dir().ok()?;
-    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf()));
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|p| p.to_path_buf()));
     let system = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32"));
-    let same = |a: &PathBuf, b: &Option<PathBuf>| b.as_ref().is_some_and(|b| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()));
+    let same = |a: &PathBuf, b: &Option<PathBuf>| {
+        b.as_ref()
+            .is_some_and(|b| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+    };
     (!same(&here, &exe_dir) && !same(&here, &system)).then_some(here)
-}
-
-impl eframe::App for TerminalApp {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0; 4]
-    }
-
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        // This frame's keys were typed into the tab shown now; closing tabs and tabs handed
-        // over may show another before they are sent.
-        let typed_into = self.tabs.current().pane().id;
-        if !self.reap(ctx) {
-            return;
-        }
-        self.take_handed_over(ctx);
-        self.track_system(ctx);
-        self.track_focus(ctx);
-        shellman_ui::app_icon::sync_window_icon(ctx, shellman_ui::app_icon::Kind::Shellman);
-        self.input(ctx, typed_into);
-        self.track_tabs(ctx);
-        let cpu = self.stats.on().then(|| frame.info().cpu_usage).flatten();
-        self.layout(ctx, cpu);
-        self.gate_keys(ctx);
-        self.run_script(ctx);
-        shellman_ui::timing::content(ctx, "first frame", 0);
-        // The shell's first bytes (its prompt) are drawn in this frame.
-        if self.tabs.current().pane().session.output_seq() > 0 {
-            shellman_ui::timing::content(ctx, "shell prompt", 0);
-        }
-    }
-
-    fn on_exit(&mut self, gl: Option<&egui_glow::glow::Context>) {
-        if let Some(gl) = gl {
-            for slot in &self.slots {
-                slot.renderer.destroy(gl);
-            }
-        }
-    }
 }

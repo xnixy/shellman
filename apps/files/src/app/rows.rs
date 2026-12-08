@@ -1,16 +1,26 @@
 //! Pieces of a file row: its icon. (Its right-click menu is in `menu`.)
 
-use egui::{Align2, Color32, CornerRadius, Rect, TextureId, Ui, Vec2};
+use gpui::{div, img, px, AnyElement, Image, IntoElement, ParentElement, Rgba, Styled};
 use shellman_core::fsops::Entry;
-use shellman_core::thumbs;
-use shellman_ui::theme::{self, glyph, icon_font};
-use shellman_ui::widgets::folder_icon;
+use shellman_gpui::Palette;
+use shellman_ui::theme::glyph;
 use std::path::Path;
+use std::sync::Arc;
+
+fn mix_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    Rgba {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+}
 
 /// A glyph and color for a file, by its type.
-pub(super) fn file_icon(e: &Entry, c: &theme::Colors) -> (char, Color32) {
+pub(super) fn file_icon(e: &Entry, p: &Palette) -> (char, Rgba) {
     if e.is_dir {
-        return (glyph::FOLDER_FILL, c.accent_text);
+        return (glyph::FOLDER_FILL, p.accent_text);
     }
     let ext = Path::new(&e.name)
         .extension()
@@ -36,51 +46,69 @@ pub(super) fn file_icon(e: &Entry, c: &theme::Colors) -> (char, Color32) {
         "xls" | "xlsx" | "csv" | "ods" => (glyph::DOC, [40, 160, 96]),
         "ppt" | "pptx" | "odp" => (glyph::DOC, [222, 112, 48]),
         "exe" | "msi" | "appx" | "msix" | "dll" => (glyph::APP, [120, 128, 220]),
-        _ => return (glyph::FILE, c.muted),
+        _ => return (glyph::FILE, p.muted),
     };
-    let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-    let col = if c.light {
-        theme::mix(col, Color32::BLACK, 0.12)
+    let col = Rgba {
+        r: rgb[0] as f32 / 255.0,
+        g: rgb[1] as f32 / 255.0,
+        b: rgb[2] as f32 / 255.0,
+        a: 1.0,
+    };
+    let col = if p.is_light {
+        mix_rgba(col, Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, 0.12)
     } else {
-        theme::mix(col, Color32::WHITE, 0.15)
+        mix_rgba(col, Rgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, 0.15)
     };
     (g, col)
 }
 
-/// The icon of a list row, in one 20pt slot centred on `center` so names line up whatever the
-/// file is: a folder drawing, a cropped photo, a fitted program icon, or just a coloured glyph.
+/// The icon of a list row in a 20px slot: folder glyph, cropped photo, fitted program icon, or
+/// coloured file glyph.
 pub(super) fn list_icon(
-    ui: &Ui,
-    center: egui::Pos2,
     e: &Entry,
-    thumb: Option<(TextureId, Vec2)>,
-    c: &theme::Colors,
-    dim: impl Fn(Color32) -> Color32,
-) {
-    let slot = Rect::from_center_size(center, Vec2::splat(20.0));
+    thumb: Option<Arc<Image>>,
+    p: &Palette,
+    cut: bool,
+) -> AnyElement {
+    let opacity = if cut { 0.45 } else { 1.0 };
     if e.is_dir {
-        let icon = Rect::from_center_size(center, Vec2::new(18.0, 14.0));
-        folder_icon(ui.painter(), icon, c.accent_text, dim);
-    } else if let Some((id, size)) = thumb {
-        let image = egui::Image::from_texture((id, size)).tint(dim(Color32::WHITE));
-        if thumbs::is_program(&e.name) {
-            let fitted = size * (20.0 / size.x).min(20.0 / size.y);
-            image.paint_at(ui, Rect::from_center_size(center, fitted));
-        } else {
-            // Centre crop, so photos of any shape fill the same square.
-            let (u, v) = (
-                (1.0 - size.y / size.x).max(0.0) / 2.0,
-                (1.0 - size.x / size.y).max(0.0) / 2.0,
-            );
-            let uv = Rect::from_min_max(egui::pos2(u, v), egui::pos2(1.0 - u, 1.0 - v));
-            image
-                .uv(uv)
-                .corner_radius(CornerRadius::same(4))
-                .paint_at(ui, slot);
-        }
-    } else {
-        let (g, gcol) = file_icon(e, c);
-        ui.painter()
-            .text(center, Align2::CENTER_CENTER, g, icon_font(15.0), dim(gcol));
+        return div()
+            .w(px(20.0))
+            .h(px(20.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .opacity(opacity)
+            .font_family("Segoe Fluent Icons")
+            .text_size(px(16.0))
+            .text_color(p.accent_text)
+            .child(glyph::FOLDER_FILL.to_string())
+            .into_any_element();
     }
+    if let Some(image) = thumb {
+        return div()
+            .w(px(20.0))
+            .h(px(20.0))
+            .rounded(px(4.0))
+            .overflow_hidden()
+            .opacity(opacity)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(img(image).w(px(20.0)).h(px(20.0)))
+            .into_any_element();
+    }
+    let (g, gcol) = file_icon(e, p);
+    div()
+        .w(px(20.0))
+        .h(px(20.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .opacity(opacity)
+        .font_family("Segoe Fluent Icons")
+        .text_size(px(15.0))
+        .text_color(gcol)
+        .child(g.to_string())
+        .into_any_element()
 }

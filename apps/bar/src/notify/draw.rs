@@ -104,6 +104,9 @@ pub fn draw(ctx: &egui::Context, view: &View, replies: &mut HashMap<u32, String>
         }
         for card in &view.cards {
             out.islands.push(Island { opacity: card.opacity, ..Island::new(card.rect, RADIUS) });
+            if let Some(n) = card.group.filter(|&n| n >= 2 && !colors().high_contrast) {
+                draw_stack_depth(ui, card, n);
+            }
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(card.rect));
             child.multiply_opacity(card.opacity);
             draw_card(&mut child, card, replies, icons, &mut out);
@@ -123,6 +126,24 @@ pub fn draw(ctx: &egui::Context, view: &View, replies: &mut HashMap<u32, String>
         }
     });
     out
+}
+
+/// Stepped card lips tucked below a grouped notification (`:second-in-stack`, `:lower-in-stack`).
+fn draw_stack_depth(ui: &Ui, card: &Card, count: usize) {
+    let c = colors();
+    let clip = Rect::from_min_max(pos2(card.rect.left(), card.rect.bottom()), pos2(card.rect.right(), card.rect.bottom() + 9.0));
+    let p = ui.painter().with_clip_rect(clip);
+    let layers: &[(f32, f32, u8)] = if count >= 3 {
+        &[(20.0, 8.0, 120), (10.0, 4.0, 175)]
+    } else {
+        &[(10.0, 4.0, 175)]
+    };
+    for &(inset, drop, alpha) in layers {
+        let r = card.rect.shrink2(vec2(inset, 0.0)).translate(vec2(0.0, drop));
+        let fill = with_alpha(c.popup, ((alpha as f32) * card.opacity).round() as u8);
+        let stroke = egui::Stroke::new(1.0_f32, c.hairline.gamma_multiply(card.opacity * 0.7));
+        p.rect(r, (RADIUS - 2.0).max(8.0) as u8, fill, stroke, egui::StrokeKind::Inside);
+    }
 }
 
 fn draw_card(ui: &mut Ui, card: &Card, replies: &mut HashMap<u32, String>, icons: Icons, out: &mut Drawn) {
@@ -236,7 +257,7 @@ fn draw_card(ui: &mut Ui, card: &Card, replies: &mut HashMap<u32, String>, icons
         let field = Rect::from_min_max(r.min, pos2(send.left() - BUTTON_GAP, r.bottom()));
         // Glasshouse's text field: the faint fill inside a hairline, 12 pt round.
         let (fill, _, line) = soft_colors(c.light);
-        ui.painter().rect(field, theme::shape::corner(theme::shape::FIELD), fill, line, egui::StrokeKind::Inside);
+        ui.painter().rect(field, theme::shape::corner(theme::shape::SHELL_MENU_ROW), fill, line, egui::StrokeKind::Inside);
         let text = replies.entry(t.id).or_default();
         let edit = egui::TextEdit::singleline(text)
             .id(egui::Id::new(("toast reply", t.id)))

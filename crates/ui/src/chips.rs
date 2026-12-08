@@ -193,8 +193,8 @@ pub fn round_icon(
     resp
 }
 
-/// The width of one window button, as Windows draws its own.
-pub const CAPTION_W: f32 = 46.0;
+/// The width of one window button (Guesthouse 36 pt compact caption strip).
+pub const CAPTION_W: f32 = 36.0;
 /// Minimize, maximize and close side by side.
 pub const CAPTIONS_W: f32 = CAPTION_W * 3.0;
 
@@ -230,7 +230,11 @@ fn buttons(ui: &mut Ui, rect: Rect, flush: Option<f32>) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
     let (g, tip) = if maximized { (glyph::RESTORE, "Restore") } else { (glyph::MAXIMIZE, "Maximize") };
-    if caption(ui, at(1.0), "window-max", g, false, tip, round).clicked() {
+    let max_rect = at(1.0);
+    if flush.is_some() {
+        crate::window::set_max_button_rect_for_ctx(ui.ctx(), max_rect);
+    }
+    if caption(ui, max_rect, "window-max", g, false, tip, round).clicked() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
     }
     if caption(ui, at(2.0), "window-min", glyph::MINIMIZE, false, "Minimize", round).clicked() {
@@ -245,14 +249,15 @@ fn caption(ui: &mut Ui, rect: Rect, id: &str, g: char, close: bool, name: &str, 
     crate::access::describe(&resp, || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
     let resp = resp.on_hover_text(name);
     theme::focus_ring(ui, &resp, rect, 6.0);
-    let (hovered, pressed) = (resp.hovered(), resp.is_pointer_button_down_on());
+    let pointer_in = ui.input(|i| i.pointer.latest_pos().is_some_and(|p| rect.contains(p)));
+    let (hovered, pressed) = (resp.hovered() || pointer_in, resp.is_pointer_button_down_on());
     // Windows' own close red, and its pressed shade.
     let red = if pressed { Color32::from_rgb(200, 60, 49) } else { Color32::from_rgb(196, 43, 28) };
     let (fill, fg) = match (hovered, close, c.high_contrast) {
         (true, _, true) => (c.accent_fill, c.on_accent),
         (true, true, false) => (red, Color32::WHITE),
         (true, false, false) => (if pressed { c.press_soft } else { c.hover_soft }, c.text),
-        _ => (Color32::TRANSPARENT, c.text),
+        _ => (Color32::TRANSPARENT, c.subtext),
     };
     ui.painter().rect_filled(rect, round, fill);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, g, icon_font(10.0), fg);

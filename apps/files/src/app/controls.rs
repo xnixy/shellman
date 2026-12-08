@@ -1,11 +1,8 @@
 //! The header's sort button: how the folder is sorted, and whether hidden items show.
 
 use super::actions::Action;
+use super::popup::{Anchor, Entry};
 use super::tab::SortKey;
-use egui::{Id, Rect, Ui};
-use shellman_ui::chips::round_icon;
-use shellman_ui::menu::popup::{Anchor, Entry};
-use shellman_ui::theme::glyph;
 
 /// The keys the sort menu offers, with their names.
 const KEYS: [(SortKey, &str); 4] = [
@@ -16,15 +13,11 @@ const KEYS: [(SortKey, &str); 4] = [
 ];
 
 impl super::FileMan {
-    /// A quiet round button at `rect` that opens the sort menu under it.
-    pub(super) fn sort_button(&mut self, ui: &mut Ui, rect: Rect) {
-        let tip = "Sort, and hidden items";
-        let resp = round_icon(ui, rect, Id::new("sort"), glyph::SORT_DOWN, true, false, tip).on_hover_text(tip);
-        if resp.clicked() {
-            let tab = &self.tabs[self.active];
-            let entries = sort_entries(tab.sort, tab.ascending, self.settings.show_hidden);
-            super::menu::request(Anchor::under(ui.ctx(), resp.rect), "sort", entries);
-        }
+    /// Open the sort & hidden-items menu at `anchor`.
+    pub(super) fn open_sort_menu(&self, anchor: Anchor) {
+        let tab = &self.tabs[self.active];
+        let entries = sort_entries(tab.sort, tab.ascending, self.settings.show_hidden);
+        super::menu::request(anchor, "sort", entries);
     }
 }
 

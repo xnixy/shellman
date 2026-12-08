@@ -1,33 +1,22 @@
-//! Startup apps: the programs that start when you sign in, each with a switch. All reading and
-//! writing is done by a worker (`StartupPage`), which also hears when the Run keys change; the
-//! page draws what it last published and sends it what was switched.
+//! Startup apps: programs that start at sign-in, with their icons and enable switches.
 
+use crate::app::SettingsView;
 use crate::page;
 use crate::state::State;
-use egui::{Align, FontId, Layout, Sense, UiBuilder, Vec2};
+use gpui::{div, img, px, AnyElement, Context, Entity, IntoElement, ParentElement, Styled, Window};
 use shellman_core::startup::rows::Row;
 use shellman_core::startup::worker::{Page, StartupPage};
-use shellman_core::thumbs::Thumbs;
-use shellman_ui::theme::{self, colors, glyph, icon_font};
-use shellman_ui::widgets::{draw_text, toggle};
+use shellman_ui::theme::glyph;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// The height of an item's content; the list adds its own padding around it.
-const ROW_H: f32 = 36.0;
-const ICON: f32 = 28.0;
-
-/// The page's live state. The worker starts when the page is first drawn and ends when another
-/// page is shown, so nothing runs for it otherwise.
 #[derive(Default)]
 pub struct StartupView {
     handle: Option<StartupPage>,
     page: Page,
     loaded: bool,
-    /// Switches pressed and not yet confirmed by a new reading (a UAC prompt may be open), so the
-    /// switch follows the press. A new reading replaces them, which is also how a refused
-    /// prompt puts the switch back.
-    pending: HashMap<String, bool>,
+    /// Optimistic switch states keyed by `Row::key()`.
+    optimistic: HashMap<String, bool>,
 }
 
 impl StartupView {
@@ -37,101 +26,137 @@ impl StartupView {
         }
     }
 
-    fn start(&mut self, ctx: &egui::Context) {
+    fn start(&mut self) {
         if self.handle.is_none() {
-            let ctx = ctx.clone();
-            self.handle = Some(StartupPage::start(Arc::new(move || ctx.request_repaint())));
+            self.handle = Some(StartupPage::start(Arc::new(|| {})));
         }
     }
 
-    fn poll(&mut self) {
-        if let Some(page) = self.handle.as_ref().and_then(StartupPage::take) {
-            self.page = page;
-            self.loaded = true;
-            self.pending.clear();
-        }
+    pub fn poll(&mut self) -> bool {
+        let Some(page) = self.handle.as_ref().and_then(StartupPage::take) else {
+            return false;
+        };
+        self.page = page;
+        self.loaded = true;
+        self.optimistic.clear();
+        true
     }
 }
 
-pub fn show(ui: &mut egui::Ui, st: &mut State) {
-    page::heading(ui, "Startup apps", "Programs that start when you sign in. Turn one off to stop it starting; it stays listed.");
-    st.startup.start(ui.ctx());
+pub fn show(
+    st: &mut State,
+    view: Entity<SettingsView>,
+    _window: &mut Window,
+    _cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let p = st.palette;
+    let accent = st.accent_rgb();
+    st.startup.start();
     st.startup.poll();
-    let StartupView { handle, page, loaded, pending } = &mut st.startup;
-    let Some(handle) = handle.as_ref() else { return };
-    if !*loaded {
-        page::group(ui, "", |ui| {
-            page::row_with(ui, |ui| {
-                ui.label(theme::muted("Reading the startup apps..."));
-            });
-        });
-        return;
+
+    if !st.startup.loaded {
+        return page::group(
+            "Startup apps",
+            vec![page::muted_row("Reading startup programs...", &p)],
+            &p,
+        )
+        .into_any_element();
     }
-    page::group(ui, "Starts when you sign in", |ui| {
-        if page.rows.is_empty() {
-            page::row_with(ui, |ui| {
-                ui.label(theme::muted("No app is set to start when you sign in."));
-            });
-        }
-        for r in &page.rows {
+
+    let mut rows: Vec<AnyElement> = Vec::new();
+    if let Some(notice) = &st.startup.page.notice {
+        rows.push(page::note_row(notice, Some(false), &p));
+    }
+
+    if st.startup.page.rows.is_empty() {
+        rows.push(page::muted_row("No startup programs found.", &p));
+    } else {
+        let list: Vec<Row> = st.startup.page.rows.clone();
+        for (i, r) in list.iter().enumerate() {
             let key = r.key();
-            let mut on = pending.get(&key).copied().unwrap_or(r.item.enabled);
-            if row(ui, r, &mut on, &mut st.thumbs) {
-                pending.insert(key, on);
-                handle.set_enabled(&r.item, on);
-            }
-        }
-        if let Some(why) = &page.notice {
-            page::row_with(ui, |ui| {
-                ui.add(egui::Label::new(theme::muted(why).size(12.5)).wrap());
+            let on = st
+                .startup
+                .optimistic
+                .get(&key)
+                .copied()
+                .unwrap_or(r.item.enabled);
+            let icon_img = r
+                .exe
+                .as_ref()
+                .filter(|_| !r.missing)
+                .and_then(|path| st.thumbs.get_exe(path, false, accent));
+            let icon_el = match icon_img {
+                Some(image) => img(image).w(px(26.)).h(px(26.)).into_any_element(),
+                None => page::icon_glyph(glyph::APP, 16.0, p.muted)
+                    .w(px(26.))
+                    .h(px(26.))
+                    .into_any_element(),
+            };
+            let title = if r.missing {
+                format!("{}  (Missing)", r.title)
+            } else {
+                r.title.clone()
+            };
+            let title_color = if r.missing || !on { p.muted } else { p.text };
+
+            let item = r.item.clone();
+            let key_clone = key.clone();
+            let v = view.clone();
+            let sw = page::toggle(("startup-tog", i), on, r.item.area().is_none(), &p, move |next_on, _, cx| {
+                v.update(cx, |this, cx| {
+                    this.st.startup.optimistic.insert(key_clone.clone(), next_on);
+                    if let Some(h) = &this.st.startup.handle {
+                        h.set_enabled(&item, next_on);
+                    }
+                    cx.notify();
+                });
             });
+
+            let line = div()
+                .w_full()
+                .py(px(4.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(icon_el)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .text_color(title_color)
+                                        .overflow_x_hidden()
+                                        .whitespace_nowrap()
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(p.muted)
+                                        .overflow_x_hidden()
+                                        .whitespace_nowrap()
+                                        .child(r.detail()),
+                                ),
+                        ),
+                )
+                .child(div().flex_shrink_0().child(sw));
+
+            rows.push(page::item(("startup-row", i), false, line, &p).into_any_element());
         }
-    });
-    page::group(ui, "", |ui| {
-        page::row_with(ui, |ui| {
-            ui.add(egui::Label::new(theme::muted("Startup tasks of Store apps are not listed here.").size(12.5)).wrap());
-        });
-    });
-}
+    }
 
-/// One item of the list: icon, name over command, and the switch. True when the switch was
-/// pressed.
-fn row(ui: &mut egui::Ui, r: &Row, on: &mut bool, thumbs: &mut Thumbs) -> bool {
-    let c = colors();
-    page::item(ui, false, |ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::hover());
-        // An item whose program is gone, and one that is off, are dimmer than one that will run.
-        let (text, sub) = if r.missing || !*on { (c.muted, theme::with_alpha(c.muted, 170)) } else { (c.text, c.muted) };
-
-        let icon = egui::Rect::from_center_size(egui::pos2(rect.left() + ICON / 2.0, rect.center().y), Vec2::splat(ICON));
-        let image = r.exe.as_ref().filter(|_| !r.missing).and_then(|p| shellman_ui::app_icon::get(ui.ctx(), p, true, thumbs));
-        match image {
-            Some((id, size)) => {
-                let scale = (ICON / size.x).min(ICON / size.y);
-                let tint = if *on && !r.missing { egui::Color32::WHITE } else { theme::with_alpha(egui::Color32::WHITE, 120) };
-                egui::Image::from_texture((id, size))
-                    .tint(tint)
-                    .paint_at(ui, egui::Rect::from_center_size(icon.center(), size * scale));
-            }
-            None => {
-                ui.painter().text(icon.center(), egui::Align2::CENTER_CENTER, glyph::APP, icon_font(18.0), c.muted);
-            }
-        }
-
-        let switch_w = 46.0;
-        let text_left = icon.right() + 12.0;
-        let text_right = rect.right() - switch_w - 8.0;
-        let mut title = r.title.clone();
-        if r.missing {
-            title.push_str("  (Missing)");
-        }
-        let line = |top: f32, bottom: f32| egui::Rect::from_min_max(egui::pos2(text_left, top), egui::pos2(text_right, bottom));
-        draw_text(ui, line(rect.top(), rect.center().y), &title, FontId::proportional(13.5), text, false);
-        draw_text(ui, line(rect.center().y, rect.bottom()), &r.detail(), FontId::proportional(12.0), sub, false);
-
-        let controls = egui::Rect::from_min_max(egui::pos2(rect.right() - switch_w, rect.top()), rect.right_bottom());
-        let mut child = ui.new_child(UiBuilder::new().max_rect(controls).layout(Layout::right_to_left(Align::Center)));
-        // Named by the item, so a screen reader says which program the switch starts.
-        toggle(&mut child, on, &r.title).changed()
-    })
+    page::group("Startup apps", rows, &p).into_any_element()
 }

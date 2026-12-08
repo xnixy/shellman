@@ -22,6 +22,7 @@ impl Stats {
         Self { file, since: Instant::now(), frames: 0, cpu_sum: 0.0, cpu_max: 0.0, prepare_sum: 0.0, prepare_max: 0.0, rows: 0 }
     }
 
+    #[allow(dead_code)]
     pub fn on(&self) -> bool {
         self.file.is_some()
     }

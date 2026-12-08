@@ -26,10 +26,9 @@ fn wanted(asked: u64, now: u64) -> bool {
 }
 
 impl Counts {
-    pub(super) fn new(ctx: &egui::Context) -> Self {
+    pub(super) fn new() -> Self {
         let (ask, asks) = channel::<(PathBuf, u64)>();
         let (reply, done) = channel();
-        let ctx = ctx.clone();
         let round = Arc::new(AtomicU64::new(0));
         let now = round.clone();
         std::thread::spawn(move || {
@@ -47,7 +46,6 @@ impl Counts {
                 if reply.send((dir, n)).is_err() {
                     return;
                 }
-                ctx.request_repaint();
             }
         });
         Self {
@@ -104,7 +102,7 @@ mod tests {
     fn leaving_a_folder_cancels_its_counts() {
         assert!(wanted(3, 3));
         assert!(!wanted(2, 3), "asked before the tab left: skipped");
-        let mut c = Counts::new(&egui::Context::default());
+        let mut c = Counts::new();
         let dir = std::env::temp_dir();
         assert_eq!(c.get(&dir), None);
         c.cancel();
@@ -116,7 +114,7 @@ mod tests {
 
     #[test]
     fn only_so_many_counts_are_kept() {
-        let mut c = Counts::new(&egui::Context::default());
+        let mut c = Counts::new();
         let nowhere = std::env::temp_dir().join(format!("shellman-counts-nowhere-{}", std::process::id()));
         for i in 0..MAX_KNOWN * 2 + 10 {
             c.get(&nowhere.join(i.to_string()));

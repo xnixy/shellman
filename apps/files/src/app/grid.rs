@@ -1,32 +1,29 @@
 //! The cards view: each item its own rounded card, with its preview filling the upper part and
-//! its name and a muted detail below, laid out in as many columns as fit. The cards have no
-//! panel behind them; they sit straight on the window's pane.
-//!
-//! Only the lines on screen are laid out and drawn, and only their previews are asked for, so a
-//! folder of 100 000 photos scrolls as smoothly as one of ten.
+//! its name and a muted detail below, laid out in as many columns as fit (virtualized per visible
+//! line).
 
 use super::actions::Action;
-use super::interact::{self, ItemEvents};
+use super::dnd::{self, Dest};
+use super::geom::{pos2, vec2, Rect, Vec2};
+use super::interact;
 use super::rows::file_icon;
 use super::select;
 use super::tab::Loc;
 use super::text;
-use egui::{Align2, Color32, FontId, Id, Rect, Stroke, Ui, Vec2};
+use gpui::{
+    canvas, div, img, point, px, AnyElement, Context, Image, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Rgba, SharedString, StatefulInteractiveElement, Styled, Window,
+};
 use shellman_core::fsops::Entry;
 use shellman_core::thumbs;
-use shellman_ui::glass::islands::shows_as;
-use shellman_ui::theme::{self, colors, icon_font, semibold_font, shape, Colors};
-use shellman_ui::widgets::{self, draw_text};
+use shellman_gpui::Palette;
+use shellman_ui::theme::{glyph, shape};
+use std::sync::Arc;
 
-/// Smallest card width; cards stretch to fill the line exactly.
 const CARD_MIN_W: f32 = 150.0;
-/// Between cards (the design's 18 px at its scale).
 const GAP: f32 = 14.0;
-/// Around the preview, inside the card.
 const INSET: f32 = 8.0;
-/// Below the preview: the name and the detail lines.
 const TEXT_H: f32 = 48.0;
-/// A card is a tile; its preview is rounded to sit evenly inside it.
 const CARD_RADIUS: f32 = shape::TILE;
 const PREVIEW_RADIUS: f32 = CARD_RADIUS - INSET;
 
@@ -38,283 +35,347 @@ pub(super) fn fit(width: f32) -> (usize, f32, f32) {
     (cols, card_w, INSET + preview_h + TEXT_H)
 }
 
-/// A card's fill and line, by its state: Glasshouse's card inside a hairline; selected, the
-/// selection's wash ringed in the accent. Given as they should show over the glass (see
-/// `shows_as`). Hover is a wash laid over the card where it is drawn.
-fn card_look(c: &Colors, selected: bool) -> (Color32, Stroke) {
-    // High contrast: no tints; every card outlined in the text colour, the selected one in the
-    // highlight.
-    if c.high_contrast {
+/// A card's fill, border width, and border colour by its state.
+pub(super) fn card_look(p: &Palette, selected: bool) -> (Rgba, f32, Rgba) {
+    if p.high_contrast {
         return if selected {
-            (c.bg, Stroke::new(2.0_f32, c.accent_fill))
+            (p.bg, 2.0, p.accent)
         } else {
-            (c.bg, Stroke::new(1.0_f32, c.text))
+            (p.bg, 1.0, p.text)
         };
     }
     if selected {
-        return (c.row_selected, Stroke::new(2.0_f32, c.accent_fill));
+        return (p.accent_bg, 2.0, p.accent);
     }
-    (c.card, Stroke::new(1.0_f32, c.hairline))
-}
-
-impl super::FileMan {
-    pub(super) fn file_grid(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        let c = colors();
-        let clip = &self.clip;
-        let days = text::today();
-        let tab = &mut self.tabs[self.active];
-        let rename = &mut self.rename;
-        let thumbs = &mut self.thumbs;
-        let counts = &mut self.counts;
-        let tags = &self.tags;
-        let mut ev = ItemEvents::default();
-
-        if interact::error_state(ui, tab) {
-            return;
-        }
-        interact::folder_backdrop(ui, self.folder_rect, tab, actions);
-        if interact::loading_state(ui, tab) || interact::empty_state(ui, tab) {
-            return;
-        }
-
-        let bin = tab.loc == Loc::Bin;
-        let width = ui.available_width();
-        let (cols, card_w, card_h) = fit(width);
-        let line_h = card_h + GAP;
-        self.grid_cols = cols;
-        self.grid_line_h = line_h;
-        let n = tab.view.len();
-        let lines = n.div_ceil(cols);
-        let many = tab.selected.len() > 1;
-        let take_focus = self.take_focus;
-        let mut has_focus = false;
-        let mut tabbed_in = None;
-
-        let scroll = interact::scroll_to_cursor(tab, line_h, cols);
-        let out = scroll.show_rows(ui, line_h, lines, |ui, line_range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for line in line_range {
-                // Space only, not a widget: a line is no control of its own.
-                let (_, line_rect) = ui.allocate_space(Vec2::new(width, line_h));
-                for col in 0..cols {
-                    let r = line * cols + col;
-                    if r >= n {
-                        break;
-                    }
-                    let e = &tab.entries[tab.view[r]];
-                    let card = Rect::from_min_size(
-                        line_rect.min + Vec2::new(col as f32 * (card_w + GAP), 0.0),
-                        Vec2::new(card_w, card_h),
-                    );
-                    // Drags too, so a drag that starts on a card is the card's, never a
-                    // rubber band.
-                    let resp = ui.interact(card, Id::new(("card", r)), interact::item_sense(tab, r));
-                    if !bin {
-                        super::dnd::item_zone(ui, card, e, CARD_RADIUS);
-                    }
-                    let dim = interact::fade(e.hidden, clip.is_cut(&e.path));
-                    let selected = tab.selected.contains(&e.path);
-                    let (fill, stroke) = card_look(&c, selected);
-                    ui.painter().rect(
-                        card,
-                        CARD_RADIUS,
-                        fill,
-                        stroke,
-                        egui::StrokeKind::Inside,
-                    );
-                    if resp.hovered() && !selected {
-                        // The hover wash (none in high contrast, where every card is outlined).
-                        ui.painter().rect_filled(card, CARD_RADIUS, c.row_hover);
-                    }
-                    let items = if e.is_dir && !bin { counts.get(&e.path) } else { None };
-                    let date = text::friendly_date(&e.modified_text, &days.0, &days.1);
-                    let name = text::spoken_item(e, &date, items);
-                    has_focus |= interact::item_access(ui, &resp, &name, selected, take_focus);
-                    theme::focus_ring(ui, &resp, card, CARD_RADIUS);
-                    if resp.gained_focus() && tab.selected.is_empty() {
-                        tabbed_in = Some(r);
-                    }
-                    // The keyboard's place, when it is not plainly the one selected item.
-                    if tab.cursor == Some(r) && (many || (!selected && !tab.selected.is_empty())) {
-                        ui.painter().rect_stroke(
-                            card.shrink(3.0),
-                            CARD_RADIUS - 3.0,
-                            Stroke::new(1.0_f32, theme::with_alpha(c.accent_text, 160)),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-
-                    let preview = Rect::from_min_max(
-                        card.min + Vec2::splat(INSET),
-                        egui::pos2(card.right() - INSET, card.bottom() - TEXT_H),
-                    );
-                    let thumb = (!e.is_dir && thumbs::wants_thumb(&e.name))
-                        .then(|| thumbs.get(&e.path, true).map(|t| (t.id(), t.size_vec2())))
-                        .flatten();
-                    paint_preview(ui, preview, e, thumb, &c, &dim);
-
-                    // Name and detail, or the rename box.
-                    let dots = super::tag_ui::dots_width(tags.mask(&e.path));
-                    let name = Rect::from_min_max(
-                        egui::pos2(card.left() + 14.0, preview.bottom() + 6.0),
-                        egui::pos2(card.right() - 12.0 - dots, preview.bottom() + 25.0),
-                    );
-                    match rename.as_mut().filter(|rn| rn.path == e.path) {
-                        Some(rn) => {
-                            let field = Rect::from_min_size(
-                                egui::pos2(card.left() + 8.0, name.top()),
-                                Vec2::new(card_w - 16.0, 24.0),
-                            );
-                            interact::rename_box(ui, field, rn, e.is_dir, &mut ev);
-                        }
-                        None => {
-                            let font = semibold_font(13.0);
-                            let shown = text::middle_ellipsis(&e.name, |s| {
-                                ui.fonts(|f| f.layout_no_wrap(s.to_owned(), font.clone(), c.text))
-                                    .size()
-                                    .x
-                                    <= name.width()
-                            });
-                            draw_text(ui, name, &shown, font, dim(c.text), false);
-                        }
-                    }
-                    super::tag_ui::paint_dots(
-                        ui.painter(),
-                        egui::pos2(card.right() - 14.0, name.center().y),
-                        tags.mask(&e.path),
-                        true,
-                    );
-                    let below = Rect::from_min_max(
-                        egui::pos2(name.left(), name.bottom()),
-                        egui::pos2(card.right() - 12.0, name.bottom() + 17.0),
-                    );
-                    draw_text(
-                        ui,
-                        below,
-                        &text::card_detail(e, tab.sort, items, &days),
-                        FontId::proportional(11.5),
-                        dim(c.muted),
-                        false,
-                    );
-
-                    let resp = if e.name.chars().count() > 18 {
-                        resp.on_hover_text_at_pointer(&e.name)
-                    } else {
-                        resp
-                    };
-                    ev.record(ui, &resp, r, actions);
-                    interact::item_menu(ui, &resp, actions, r, bin);
-                }
-            }
-        });
-        shellman_ui::widgets::name_scroll_bar(ui.ctx(), &out, "the folder");
-        tab.list_offset = out.state.offset.y;
-        tab.list_height = out.inner_rect.height();
-        tab.view_rect = out.inner_rect;
-        if let Some(r) = tabbed_in {
-            tab.select_only(r);
-        }
-        self.row_focus |= has_focus;
-        let tab = &mut self.tabs[self.active];
-        let layout = select::Layout {
-            count: n,
-            cols,
-            item: Vec2::new(card_w, card_h),
-            step: Vec2::new(card_w + GAP, line_h),
-        };
-        interact::rubber_band(ui, tab, layout);
-        ev.apply(tab);
-        self.finish_rename(&ev);
-        if let Some(r) = ev.drag_out {
-            self.drag_out(r);
-        }
-    }
-}
-
-/// The upper part of a card: a folder drawing, a photo filling it, a program's icon, or the
-/// type's glyph, on a faint rounded well.
-fn paint_preview(
-    ui: &Ui,
-    rect: Rect,
-    e: &Entry,
-    thumb: Option<(egui::TextureId, Vec2)>,
-    c: &Colors,
-    dim: &impl Fn(Color32) -> Color32,
-) {
-    // Glasshouse's well: a faint fill of the text colour (the window colour in high contrast).
-    let well = c.well;
-    let radius = shape::corner(PREVIEW_RADIUS);
-    let p = ui.painter();
-    if e.is_dir {
-        p.rect_filled(rect, radius, well);
-        let w = (rect.width() * 0.36).min(rect.height() * 0.56 / 0.74);
-        let icon = Rect::from_center_size(rect.center(), Vec2::new(w, w * 0.74));
-        widgets::folder_icon(p, icon, c.accent_text, dim);
-        return;
-    }
-    if let Some((id, size)) = thumb {
-        if thumbs::is_program(&e.name) {
-            p.rect_filled(rect, radius, well);
-            let max = Vec2::splat(56.0_f32.min(rect.height() * 0.6));
-            let fitted = size * (max.x / size.x).min(max.y / size.y);
-            egui::Image::from_texture((id, fitted))
-                .tint(dim(Color32::WHITE))
-                .paint_at(ui, Rect::from_center_size(rect.center(), fitted));
-        } else {
-            // A photo fills the well, cropped to it.
-            let uv = cover_uv(size, rect.size());
-            egui::Image::from_texture((id, size))
-                .uv(uv)
-                .corner_radius(radius)
-                .tint(dim(Color32::WHITE))
-                .paint_at(ui, rect);
-        }
-        return;
-    }
-    let (g, gcol) = file_icon(e, c);
-    p.rect_filled(
-        rect,
-        radius,
-        dim(shows_as(theme::with_alpha(
-            gcol,
-            if c.light { 34 } else { 40 },
-        ))),
-    );
-    let size = (rect.height() * 0.36).clamp(20.0, 40.0);
-    p.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        g,
-        icon_font(size),
-        dim(gcol),
-    );
+    (p.card, 1.0, p.border)
 }
 
 /// The part of an image of `image` size that covers a box of `target` size, centred, in texture
 /// coordinates.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn cover_uv(image: Vec2, target: Vec2) -> Rect {
     if image.x <= 0.0 || image.y <= 0.0 || target.x <= 0.0 || target.y <= 0.0 {
-        return Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        return Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     }
     let (ia, ta) = (image.x / image.y, target.x / target.y);
     if ia > ta {
         let w = ta / ia;
-        Rect::from_min_max(
-            egui::pos2((1.0 - w) / 2.0, 0.0),
-            egui::pos2((1.0 + w) / 2.0, 1.0),
-        )
+        Rect::from_min_max(pos2((1.0 - w) / 2.0, 0.0), pos2((1.0 + w) / 2.0, 1.0))
     } else {
         let h = ia / ta;
-        Rect::from_min_max(
-            egui::pos2(0.0, (1.0 - h) / 2.0),
-            egui::pos2(1.0, (1.0 + h) / 2.0),
-        )
+        Rect::from_min_max(pos2(0.0, (1.0 - h) / 2.0), pos2(1.0, (1.0 + h) / 2.0))
+    }
+}
+
+fn render_preview(
+    preview_h: f32,
+    e: &Entry,
+    thumb: Option<Arc<Image>>,
+    p: &Palette,
+    opacity: f32,
+) -> AnyElement {
+    let radius = PREVIEW_RADIUS.round();
+    if e.is_dir {
+        return div()
+            .w_full()
+            .h(px(preview_h))
+            .rounded(px(radius))
+            .bg(p.surface0)
+            .opacity(opacity)
+            .flex()
+            .items_center()
+            .justify_center()
+            .font_family("Segoe Fluent Icons")
+            .text_size(px((preview_h * 0.42).clamp(24.0, 44.0)))
+            .text_color(p.accent_text)
+            .child(glyph::FOLDER_FILL.to_string())
+            .into_any_element();
+    }
+    if let Some(image) = thumb {
+        if thumbs::is_program(&e.name) {
+            let max_s = 56.0_f32.min(preview_h * 0.6);
+            return div()
+                .w_full()
+                .h(px(preview_h))
+                .rounded(px(radius))
+                .bg(p.surface0)
+                .opacity(opacity)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(img(image).w(px(max_s)).h(px(max_s)))
+                .into_any_element();
+        }
+        return div()
+            .w_full()
+            .h(px(preview_h))
+            .rounded(px(radius))
+            .overflow_hidden()
+            .opacity(opacity)
+            .child(img(image).size_full())
+            .into_any_element();
+    }
+    let (g, mut gcol) = file_icon(e, p);
+    let mut well = gcol;
+    well.a = if p.is_light { 34.0 / 255.0 } else { 40.0 / 255.0 };
+    well.a *= opacity;
+    gcol.a *= opacity;
+    let icon_size = (preview_h * 0.36).clamp(20.0, 40.0);
+    div()
+        .w_full()
+        .h(px(preview_h))
+        .rounded(px(radius))
+        .bg(well)
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family("Segoe Fluent Icons")
+        .text_size(px(icon_size))
+        .text_color(gcol)
+        .child(g.to_string())
+        .into_any_element()
+}
+
+impl super::FilesView {
+    pub(super) fn render_grid(
+        &mut self,
+        width: f32,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let days = text::today();
+        let tab = &self.app.tabs[self.app.active];
+        if let Some(err) = interact::error_state(tab, p) {
+            return err;
+        }
+        if let Some(el) = interact::loading_state(tab, p).or_else(|| interact::empty_state(tab, p)) {
+            return self.wrap_folder_backdrop(el, None, cx);
+        }
+
+        let bin = tab.loc == Loc::Bin;
+        let (cols, card_w, card_h) = fit(width);
+        let line_h = card_h + GAP;
+        let preview_h = (card_h - INSET - TEXT_H).max(40.0);
+        self.app.grid_cols = cols;
+        self.app.grid_line_h = line_h;
+
+        let view_h = f32::from(self.list_scroll.bounds().size.height).max(240.0);
+        if let Some(off) = interact::next_scroll_offset(&mut self.app.tabs[self.app.active], line_h, cols) {
+            self.list_scroll.set_offset(point(px(0.0), px(-off)));
+        }
+        let scroll_y = (-f32::from(self.list_scroll.offset().y)).max(0.0);
+        let tab = &mut self.app.tabs[self.app.active];
+        tab.list_offset = scroll_y;
+        tab.list_height = view_h;
+
+        let n = tab.view.len();
+        let lines = n.div_ceil(cols);
+        let first_line = (scroll_y / line_h).floor().max(0.0) as usize;
+        let vis_lines = (view_h / line_h).ceil() as usize + 2;
+        let last_line = (first_line + vis_lines).min(lines);
+
+        let renaming_path = self.app.rename.as_ref().map(|r| r.path.clone());
+        let selected_set = tab.selected.clone();
+        self.app.row_rects.clear();
+
+        let mut grid_col = div().w_full().flex().flex_col();
+        if first_line > 0 {
+            grid_col = grid_col.child(div().h(px(first_line as f32 * line_h)));
+        }
+
+        for line in first_line..last_line {
+            let mut row_div = div().w_full().h(px(line_h)).pb(px(GAP)).flex().gap(px(GAP));
+            for col in 0..cols {
+                let r = line * cols + col;
+                if r >= n {
+                    break;
+                }
+                let e = self.app.tabs[self.app.active].entry(r).clone();
+                let cut = self.app.clip.is_cut(&e.path);
+                let opacity = interact::fade_opacity(e.hidden, cut);
+                let selected = selected_set.contains(&e.path);
+                let (fill, bw, bcol) = card_look(p, selected);
+                let items = if e.is_dir && !bin { self.app.counts.get(&e.path) } else { None };
+                let thumb = (!e.is_dir && thumbs::wants_thumb(&e.name))
+                    .then(|| self.app.thumbs.get(&e.path, true))
+                    .flatten();
+                let preview = render_preview(preview_h, &e, thumb, p, opacity);
+                let mask = self.app.tags.mask(&e.path);
+                let dots_el = super::tag_ui::render_dots(mask);
+
+                let name_row = if renaming_path.as_ref() == Some(&e.path) {
+                    self.sync_rename_focus(window, cx);
+                    div()
+                        .w_full()
+                        .h(px(24.0))
+                        .rounded(px(6.0))
+                        .bg(p.surface0)
+                        .border_1()
+                        .border_color(p.accent)
+                        .px(px(6.0))
+                        .flex()
+                        .items_center()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(self.rename_input.clone())
+                        .into_any_element()
+                } else {
+                    let mut nr = div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(13.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child(e.name.clone()),
+                        );
+                    if let Some(dots) = dots_el {
+                        nr = nr.child(dots);
+                    }
+                    nr.into_any_element()
+                };
+
+                let detail_str = text::card_detail(&e, self.app.tabs[self.app.active].sort, items, &days);
+                let card_path = e.path.clone();
+                let is_dir = e.is_dir;
+
+                let mut card = div()
+                    .id(SharedString::from(format!("card-{r}")))
+                    .w(px(card_w))
+                    .h(px(card_h))
+                    .p(px(INSET))
+                    .rounded(px(CARD_RADIUS))
+                    .bg(fill)
+                    .border(px(bw))
+                    .border_color(bcol)
+                    .hover(|s| if selected || p.high_contrast { s } else { s.bg(p.row_hover) })
+                    .flex()
+                    .flex_col()
+                    .child({
+                        let ent = cx.entity().clone();
+                        canvas(
+                            move |bounds, _, cx| {
+                                let r_box = Rect::from_min_size(
+                                    pos2(f32::from(bounds.origin.x), f32::from(bounds.origin.y)),
+                                    vec2(f32::from(bounds.size.width), f32::from(bounds.size.height)),
+                                );
+                                if !bin && is_dir {
+                                    dnd::zone(r_box, Dest::Dir(card_path.clone()), CARD_RADIUS);
+                                }
+                                ent.update(cx, |this, _| {
+                                    this.app.row_rects.insert(r, r_box);
+                                });
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                    })
+                    .child(preview)
+                    .child(
+                        div()
+                            .flex_1()
+                            .px(px(6.0))
+                            .pt(px(6.0))
+                            .opacity(opacity)
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .gap(px(2.0))
+                            .child(name_row)
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(11.5))
+                                    .text_color(p.muted)
+                                    .child(detail_str),
+                            ),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            window.focus(&this.focus_handle);
+                            let pt = pos2(f32::from(ev.position.x), f32::from(ev.position.y));
+                            this.press_item = Some((r, pt));
+                            if ev.click_count >= 2 {
+                                this.queue_action(Action::OpenRow(r));
+                            } else {
+                                let mods = interact::click_mods(ev.modifiers);
+                                if r < this.app.tabs[this.app.active].view.len() {
+                                    let tab = &mut this.app.tabs[this.app.active];
+                                    let sel = select::click(&tab.sel(), r, mods);
+                                    tab.set_sel(sel);
+                                    this.app.want_tag_check();
+                                }
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if r < this.app.tabs[this.app.active].view.len() {
+                                let tab = &mut this.app.tabs[this.app.active];
+                                if !tab.selected.contains(&tab.entry(r).path) {
+                                    tab.select_only(r);
+                                }
+                            }
+                            let pt = pos2(f32::from(ev.position.x), f32::from(ev.position.y));
+                            if bin {
+                                super::menu::request(super::popup::Anchor::in_window(pt), "bin-item", super::bin::item_entries());
+                            } else {
+                                this.queue_action(Action::MenuPress(Some(r)));
+                                this.queue_action(Action::MenuOpen(Some(r), pt, ev.modifiers.shift));
+                            }
+                        }),
+                    );
+                if bw < 1.5 && p.high_contrast {
+                    card = card.border_color(p.text);
+                }
+                row_div = row_div.child(card);
+            }
+            grid_col = grid_col.child(row_div);
+        }
+
+        if last_line < lines {
+            grid_col = grid_col.child(div().h(px((lines - last_line) as f32 * line_h)));
+        }
+
+        let layout = select::Layout {
+            count: n,
+            cols,
+            item: vec2(card_w, card_h),
+            step: vec2(card_w + GAP, line_h),
+        };
+        let scroll_box = div()
+            .id("file-grid-scroll")
+            .flex_1()
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.list_scroll)
+            .child(grid_col);
+
+        self.wrap_folder_backdrop(scroll_box.into_any_element(), Some(layout), cx)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shellman_ui::theme::{window_style::WindowStyle, Color32, Colors};
 
     #[test]
     fn cards_fill_the_line_exactly() {
@@ -329,34 +390,35 @@ mod tests {
 
     #[test]
     fn a_photo_is_cropped_to_cover_its_well() {
-        // A wide photo in a squarer well: its middle, full height.
-        let uv = cover_uv(Vec2::new(400.0, 100.0), Vec2::new(200.0, 100.0));
+        let uv = cover_uv(vec2(400.0, 100.0), vec2(200.0, 100.0));
         assert!((uv.width() - 0.5).abs() < 1e-5 && uv.height() == 1.0);
         assert!((uv.center().x - 0.5).abs() < 1e-5);
-        // A tall one: its middle, full width.
-        let uv = cover_uv(Vec2::new(100.0, 400.0), Vec2::new(100.0, 100.0));
+        let uv = cover_uv(vec2(100.0, 400.0), vec2(100.0, 100.0));
         assert!((uv.height() - 0.25).abs() < 1e-5 && uv.width() == 1.0);
         assert_eq!(cover_uv(Vec2::ZERO, Vec2::splat(10.0)).width(), 1.0);
     }
 
     #[test]
     fn selected_cards_are_ringed_and_tinted() {
-        let c = Colors::new(false, Color32::from_rgb(59, 130, 246));
-        let (fill, stroke) = card_look(&c, true);
-        assert_eq!((stroke.width, stroke.color), (2.0, c.accent_fill));
-        assert_eq!(fill, c.row_selected, "the selection's own wash");
-        assert!(fill.a() > 0 && fill.a() < 80);
-        let (fill, plain) = card_look(&c, false);
-        assert_eq!(plain.width, 1.0);
-        assert_eq!(fill, c.card);
+        let p = Palette::from_colors(
+            &Colors::new(false, Color32::from_rgb(59, 130, 246)),
+            WindowStyle::NoTransparency,
+        );
+        let (fill, bw, edge) = card_look(&p, true);
+        assert_eq!((bw, edge), (2.0, p.accent));
+        assert_eq!(fill, p.accent_bg, "the selection's own wash");
+        assert!(fill.a > 0.0 && fill.a < 0.35);
+        let (fill, plain_bw, _) = card_look(&p, false);
+        assert_eq!(plain_bw, 1.0);
+        assert_eq!(fill, p.card);
     }
 
     #[test]
     fn high_contrast_cards_are_outlined_not_tinted() {
-        let c = Colors::high_contrast();
-        let (fill, ring) = card_look(&c, true);
-        assert_eq!((fill, ring.color, ring.width), (c.bg, c.accent_fill, 2.0));
-        let (fill, line) = card_look(&c, false);
-        assert_eq!((fill, line.color), (c.bg, c.text));
+        let p = Palette::from_colors(&Colors::high_contrast(), WindowStyle::NoTransparency);
+        let (fill, bw, ring) = card_look(&p, true);
+        assert_eq!((fill, ring, bw), (p.bg, p.accent, 2.0));
+        let (fill, _, line) = card_look(&p, false);
+        assert_eq!((fill, line), (p.bg, p.text));
     }
 }

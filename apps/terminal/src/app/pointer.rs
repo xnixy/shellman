@@ -1,14 +1,19 @@
 //! The mouse over the grid: selecting (drag, double-click words, triple-click lines, Shift+click
 //! extends, Alt+drag a block), copying and pasting with the right button, links (Ctrl+click),
-//! the wheel, and reports to programs that track the mouse (Shift takes it back from them).
+//! the wheel, divider drag, and reports to programs that track the mouse (Shift takes it back).
 
+use crate::geom::{Pos2, Rect, pos2};
 use crate::keys::Mods;
 use crate::mouse::{self, Action, Button, Modes};
 use crate::select::{self, Kind};
 use crate::snapshot::Hover;
+use crate::splits::Axis;
 use alacritty_terminal::index::Side;
 use alacritty_terminal::term::TermMode;
-use egui::{Pos2, Rect};
+use gpui::{
+    ClipboardItem, Context, CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ScrollDelta, ScrollWheelEvent,
+};
 use std::time::{Duration, Instant};
 
 /// A button held down on the grid.
@@ -31,9 +36,13 @@ pub struct Pointer {
     /// Wheel movement not yet a whole line, in lines.
     wheel: f32,
     /// The link under the pointer and where to open it.
-    link: Option<String>,
-    /// The hover label naming the OSC 8 link under the pointer (its id), while one shows.
-    label: Option<egui::Id>,
+    pub link: Option<String>,
+    /// Floating tooltip label and top-left anchor for OSC 8 hyperlink hover.
+    pub link_tip: Option<(String, Pos2)>,
+    /// Latest pointer position in logical window points.
+    pub last_pos: Option<Pos2>,
+    /// Divider axis currently hovered/dragged.
+    divider_hover: Option<Axis>,
 }
 
 impl Pointer {
@@ -42,6 +51,12 @@ impl Pointer {
         self.down = None;
         self.reported_cell = None;
         self.link = None;
+        self.link_tip = None;
+        self.divider_hover = None;
+    }
+
+    pub fn is_selecting(&self) -> bool {
+        matches!(self.down, Some(Down { selecting: true, .. }))
     }
 }
 
@@ -54,23 +69,52 @@ struct Spot {
     beyond: i32,
 }
 
+#[inline]
+fn to_pos2(p: gpui::Point<gpui::Pixels>) -> Pos2 {
+    pos2(f32::from(p.x), f32::from(p.y))
+}
+
+#[inline]
+fn to_mods(m: gpui::Modifiers) -> Mods {
+    Mods {
+        shift: m.shift,
+        ctrl: m.control,
+        alt: m.alt,
+    }
+}
+
 impl super::TerminalApp {
     /// The cell under `pos` in the shown grid.
-    fn spot(&self, ctx: &egui::Context, pos: Pos2) -> Spot {
-        let ppp = ctx.pixels_per_point();
+    fn spot(&self, ppp: f32, pos: Pos2) -> Spot {
         let m = self.metrics();
         let size = self.tabs.current().pane().session.size();
         let x = ((pos.x - self.grid.left()) * ppp).max(0.0);
         let y = (pos.y - self.grid.top()) * ppp;
-        let col = ((x / m.cell_w as f32) as usize).min(size.cols as usize - 1);
-        let side = if x - (col as i32 * m.cell_w) as f32 >= m.cell_w as f32 / 2.0 { Side::Right } else { Side::Left };
+        let cols = (size.cols as usize).max(1);
+        let rows = (size.rows as i32).max(1);
+        let col = ((x / m.cell_w as f32) as usize).min(cols - 1);
+        let side = if x - (col as i32 * m.cell_w) as f32 >= m.cell_w as f32 / 2.0 {
+            Side::Right
+        } else {
+            Side::Left
+        };
         let r = (y / m.cell_h as f32).floor() as i32;
-        let rows = size.rows as i32;
-        let beyond = if r < 0 { r } else if r >= rows { r - rows + 1 } else { 0 };
-        Spot { col, row: r.clamp(0, rows - 1) as usize, side, beyond }
+        let beyond = if r < 0 {
+            r
+        } else if r >= rows {
+            r - rows + 1
+        } else {
+            0
+        };
+        Spot {
+            col,
+            row: r.clamp(0, rows - 1) as usize,
+            side,
+            beyond,
+        }
     }
 
-    fn modes(&self) -> Modes {
+    pub(super) fn modes(&self) -> Modes {
         let s = &self.tabs.current().pane().session;
         let m = s.mode();
         Modes {
@@ -92,85 +136,81 @@ impl super::TerminalApp {
         }
     }
 
-    /// Everything the mouse did this frame over the island.
-    pub(super) fn pointer(&mut self, ctx: &egui::Context, island: Rect) {
-        if self.strip.menu_open() || self.grid.width() <= 0.0 {
-            return;
+    pub(super) fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        ppp: f32,
+        cx: &mut Context<super::TerminalView>,
+    ) -> bool {
+        if self.strip.menu_open || self.grid.width() <= 0.0 {
+            return false;
         }
-        let events = ctx.input(|i| i.events.clone());
+        let pos = to_pos2(event.position);
+        self.pointer.last_pos = Some(pos);
+        if self.find_rect.is_some_and(|r| r.contains(pos)) {
+            return false;
+        }
+
+        // Split divider drag starts here if clicking a gap between panes.
+        if event.button == MouseButton::Left {
+            if let Some(d) = self
+                .pane_layout
+                .dividers
+                .iter()
+                .find(|d| d.gap.expand(2.0).contains(pos))
+            {
+                self.dragging = Some(d.path.clone());
+                self.pointer.divider_hover = Some(d.axis);
+                return true;
+            }
+        }
+
+        // Click on another pane focuses it first.
+        if self.placed.len() > 1 {
+            if let Some(i) = self.placed.iter().position(|p| p.pane.contains(pos)) {
+                if i != self.tabs.current().panes.focus() {
+                    self.focus_pane(i);
+                    self.grid = self.placed[i].grid;
+                }
+            }
+        }
+
+        let focus = self.tabs.current().panes.focus();
+        let Some(placed) = self.placed.get(focus).copied() else {
+            return false;
+        };
+        if !placed.pane.contains(pos) {
+            return false;
+        }
+
+        let button = match event.button {
+            MouseButton::Left => Button::Left,
+            MouseButton::Right => Button::Right,
+            MouseButton::Middle => Button::Middle,
+            _ => return false,
+        };
+        let mods = to_mods(event.modifiers);
         let modes = self.modes();
-        for e in &events {
-            match *e {
-                egui::Event::PointerButton { pos, button, pressed, modifiers } => {
-                    let mods = Mods { shift: modifiers.shift, ctrl: modifiers.ctrl, alt: modifiers.alt };
-                    let button = match button {
-                        egui::PointerButton::Primary => Button::Left,
-                        egui::PointerButton::Secondary => Button::Right,
-                        egui::PointerButton::Middle => Button::Middle,
-                        _ => continue,
-                    };
-                    if pressed {
-                        if island.contains(pos) && self.over_grid_layer(ctx, pos) {
-                            self.press(ctx, button, mods, pos, &modes);
-                        }
-                    } else {
-                        self.release(ctx, button, mods, pos);
-                    }
-                }
-                egui::Event::PointerMoved(pos) => {
-                    let mods = ctx.input(|i| i.modifiers);
-                    let mods = Mods { shift: mods.shift, ctrl: mods.ctrl, alt: mods.alt };
-                    self.moved(ctx, pos, mods, &modes);
-                }
-                egui::Event::MouseWheel { unit, delta, modifiers } => {
-                    let over = ctx.input(|i| i.pointer.hover_pos()).filter(|p| island.contains(*p));
-                    if let Some(pos) = over {
-                        self.wheel(ctx, unit, delta, modifiers, pos, &modes);
-                    }
-                }
-                _ => {}
-            }
-        }
-        // A selection held past the grid's top or bottom keeps scrolling.
-        if let Some(Down { selecting: true, .. }) = self.pointer.down {
-            if let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) {
-                let spot = self.spot(ctx, pos);
-                if spot.beyond != 0 {
-                    let lines = -spot.beyond.signum() * (spot.beyond.abs().min(10));
-                    let s = &self.tabs.current().pane().session;
-                    s.with_term_mut(|t| {
-                        t.scroll_display(alacritty_terminal::grid::Scroll::Delta(lines));
-                        let p = select::point_at(t, spot.col, spot.row);
-                        select::extend(t, p, spot.side);
-                    });
-                    ctx.request_repaint_after(Duration::from_millis(40));
-                }
-            }
-        }
-        self.hover(ctx, island, &modes);
-    }
+        let spot = self.spot(ppp, pos);
 
-    /// Whether `pos` is on the window's own layer (not a popup over it).
-    fn over_grid_layer(&self, ctx: &egui::Context, pos: Pos2) -> bool {
-        ctx.layer_id_at(pos).is_none_or(|l| l.order == egui::Order::Background)
-    }
-
-    fn press(&mut self, ctx: &egui::Context, button: Button, mods: Mods, pos: Pos2, modes: &Modes) {
-        let spot = self.spot(ctx, pos);
-        // A program that tracks the mouse gets it, unless Shift is held.
         if modes.tracking() && !mods.shift {
-            self.pointer.down = Some(Down { button, reported: true, selecting: false });
+            self.pointer.down = Some(Down {
+                button,
+                reported: true,
+                selecting: false,
+            });
             self.pointer.reported_cell = Some((spot.col, spot.row));
             self.send_report(button, Action::Press, mods, &spot);
-            return;
+            return true;
         }
+
         let session = &self.tabs.current().pane().session;
         match button {
             Button::Left => {
                 if mods.ctrl {
                     if let Some(uri) = self.pointer.link.clone() {
                         crate::clip::open(&uri);
-                        return;
+                        return true;
                     }
                 }
                 let cell = (spot.col, spot.row);
@@ -195,47 +235,124 @@ impl super::TerminalApp {
                         select::start(t, kind, p, spot.side);
                     }
                 });
-                self.pointer.down = Some(Down { button, reported: false, selecting: true });
+                self.pointer.down = Some(Down {
+                    button,
+                    reported: false,
+                    selecting: true,
+                });
+                true
             }
-            // Windows Terminal's right button: copy a selection, else paste.
             Button::Right => {
-                if self.copy_selection(ctx) {
+                if let Some(text) = self.selected_text() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
                     session.with_term_mut(|t| t.selection = None);
-                } else if let Some(text) = crate::clip::text() {
-                    let bracketed = session.mode().contains(TermMode::BRACKETED_PASTE);
-                    session.write(crate::keys::paste_bytes(&text.replace("\r\n", "\n"), bracketed));
+                } else {
+                    let text = cx
+                        .read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .or_else(crate::clip::text);
+                    if let Some(text) = text {
+                        let bracketed = session.mode().contains(TermMode::BRACKETED_PASTE);
+                        session.write(crate::keys::paste_bytes(
+                            &text.replace("\r\n", "\n"),
+                            bracketed,
+                        ));
+                    }
                 }
+                true
             }
-            _ => {}
+            Button::Middle => false,
+            _ => false,
         }
     }
 
-    fn release(&mut self, ctx: &egui::Context, button: Button, mods: Mods, pos: Pos2) {
-        let Some(down) = self.pointer.down else { return };
-        if down.button != button {
-            return;
+    pub(super) fn on_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        ppp: f32,
+        cx: &mut Context<super::TerminalView>,
+    ) -> bool {
+        let pos = to_pos2(event.position);
+        self.pointer.last_pos = Some(pos);
+        if event.button == MouseButton::Left && self.dragging.take().is_some() {
+            return true;
         }
-        let spot = self.spot(ctx, pos);
+        let Some(down) = self.pointer.down else {
+            return false;
+        };
+        let button = match event.button {
+            MouseButton::Left => Button::Left,
+            MouseButton::Right => Button::Right,
+            MouseButton::Middle => Button::Middle,
+            _ => return false,
+        };
+        if down.button != button {
+            return false;
+        }
+        let mods = to_mods(event.modifiers);
+        let spot = self.spot(ppp, pos);
         if down.reported {
             self.send_report(button, Action::Release, mods, &spot);
         } else if down.selecting {
             let s = &self.tabs.current().pane().session;
             if s.with_term(select::has) {
                 if self.config.copy_on_select {
-                    self.copy_selection(ctx);
+                    if let Some(text) = self.selected_text() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
                 }
             } else if s.with_term(|t| t.selection.is_some()) {
-                // A click without a drag selects nothing.
                 s.with_term_mut(|t| t.selection = None);
             }
         }
         self.pointer.down = None;
+        true
     }
 
-    fn moved(&mut self, ctx: &egui::Context, pos: Pos2, mods: Mods, modes: &Modes) {
-        let spot = self.spot(ctx, pos);
+    pub(super) fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        ppp: f32,
+        room: Rect,
+    ) -> bool {
+        let pos = to_pos2(event.position);
+        self.pointer.last_pos = Some(pos);
+        if self.strip.menu_open || self.grid.width() <= 0.0 {
+            return false;
+        }
+
+        if let Some(path) = self.dragging.clone() {
+            if let Some(div) = self
+                .pane_layout
+                .dividers
+                .iter()
+                .find(|d| d.path == path)
+                .cloned()
+            {
+                self.pointer.divider_hover = Some(div.axis);
+                self.tabs.current_mut().panes.drag(&div, pos);
+                self.pane_layout = self.tabs.current().panes.layout(room);
+                return true;
+            }
+        }
+
+        self.pointer.divider_hover = self
+            .pane_layout
+            .dividers
+            .iter()
+            .find(|d| d.gap.expand(2.0).contains(pos))
+            .map(|d| d.axis);
+
+        let mods = to_mods(event.modifiers);
+        let modes = self.modes();
+        let spot = self.spot(ppp, pos);
+
         match self.pointer.down {
-            Some(Down { reported: true, button, .. }) => {
+            Some(Down {
+                reported: true,
+                button,
+                ..
+            }) => {
                 if self.pointer.reported_cell != Some((spot.col, spot.row)) {
                     self.pointer.reported_cell = Some((spot.col, spot.row));
                     self.send_report(button, Action::Motion, mods, &spot);
@@ -250,117 +367,173 @@ impl super::TerminalApp {
                 }
             }
             _ => {
-                // Any-motion tracking hears moves with no button held, over the grid.
-                if modes.motion && !mods.shift && self.grid.contains(pos) && self.pointer.reported_cell != Some((spot.col, spot.row)) {
+                if modes.motion
+                    && !mods.shift
+                    && self.grid.contains(pos)
+                    && self.pointer.reported_cell != Some((spot.col, spot.row))
+                {
                     self.pointer.reported_cell = Some((spot.col, spot.row));
                     self.send_report(Button::None, Action::Motion, mods, &spot);
                 }
             }
         }
+
+        self.update_hover(pos, mods, ppp)
     }
 
-    fn wheel(&mut self, ctx: &egui::Context, unit: egui::MouseWheelUnit, delta: egui::Vec2, m: egui::Modifiers, pos: Pos2, modes: &Modes) {
-        let cell_h = self.metrics().cell_h as f32 / ctx.pixels_per_point();
-        // A notch is three lines, as in Windows.
-        let lines = match unit {
-            egui::MouseWheelUnit::Line => delta.y * 3.0,
-            egui::MouseWheelUnit::Point => delta.y / cell_h,
-            egui::MouseWheelUnit::Page => delta.y * 24.0,
+    pub(super) fn on_scroll_wheel(&mut self, event: &ScrollWheelEvent, ppp: f32) -> bool {
+        if self.strip.menu_open || self.grid.width() <= 0.0 {
+            return false;
+        }
+        let pos = to_pos2(event.position);
+        self.pointer.last_pos = Some(pos);
+        if self.find_rect.is_some_and(|r| r.contains(pos)) {
+            return false;
+        }
+        let focus = self.tabs.current().panes.focus();
+        let Some(placed) = self.placed.get(focus) else {
+            return false;
         };
-        if m.ctrl {
-            // Ctrl and the wheel zoom, a point a notch.
+        if !placed.pane.contains(pos) {
+            return false;
+        }
+
+        let cell_h = (self.metrics().cell_h as f32 / ppp).max(1.0);
+        let lines = match event.delta {
+            ScrollDelta::Lines(delta) => delta.y * 3.0,
+            ScrollDelta::Pixels(delta) => f32::from(delta.y) / cell_h,
+        };
+        if event.modifiers.control {
             self.pointer.wheel += lines / 3.0;
             let steps = self.pointer.wheel.trunc();
             self.pointer.wheel -= steps;
             if steps != 0.0 {
                 self.zoom(Some(steps));
             }
-            return;
+            return true;
         }
+
         self.pointer.wheel += lines;
         let whole = self.pointer.wheel.trunc() as i32;
         self.pointer.wheel -= whole as f32;
         if whole == 0 {
-            return;
+            return false;
         }
+
+        let modes = self.modes();
+        let mods = to_mods(event.modifiers);
         let session = &self.tabs.current().pane().session;
         let mode = session.mode();
-        let mods = Mods { shift: m.shift, ctrl: m.ctrl, alt: m.alt };
-        if modes.tracking() && !m.shift {
-            // One report a notch (three lines), as xterm sends.
-            let spot = self.spot(ctx, pos);
-            let button = if whole > 0 { Button::WheelUp } else { Button::WheelDown };
+        if modes.tracking() && !mods.shift {
+            let spot = self.spot(ppp, pos);
+            let button = if whole > 0 {
+                Button::WheelUp
+            } else {
+                Button::WheelDown
+            };
             let notches = ((whole.unsigned_abs() as usize) + 2) / 3;
-            if let Some(bytes) = mouse::report(button, Action::Press, mods, spot.col, spot.row, modes) {
+            if let Some(bytes) = mouse::report(button, Action::Press, mods, spot.col, spot.row, &modes)
+            {
                 session.report(&bytes.repeat(notches));
             }
-        } else if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) && !m.shift {
-            // `less`, `man`, `vim` without the mouse: arrow keys.
-            let key = if whole > 0 { crate::keys::Key::Up } else { crate::keys::Key::Down };
-            let bytes = crate::keys::key_bytes(key, Mods::NONE, mode.contains(TermMode::APP_CURSOR)).unwrap_or_default();
+        } else if mode.contains(TermMode::ALT_SCREEN)
+            && mode.contains(TermMode::ALTERNATE_SCROLL)
+            && !mods.shift
+        {
+            let key = if whole > 0 {
+                crate::keys::Key::Up
+            } else {
+                crate::keys::Key::Down
+            };
+            let bytes =
+                crate::keys::key_bytes(key, Mods::NONE, mode.contains(TermMode::APP_CURSOR))
+                    .unwrap_or_default();
             session.report(&bytes.repeat(whole.unsigned_abs() as usize));
         } else {
             session.scroll(whole);
         }
+        true
     }
 
-    /// The link under the pointer: an OSC 8 hyperlink underlines on hover; a URL in the text
-    /// only while Ctrl is held. Ctrl over a link shows the hand. Redraws only when it changes.
-    fn hover(&mut self, ctx: &egui::Context, island: Rect, modes: &Modes) {
-        let (pos, ctrl, shift) = ctx.input(|i| (i.pointer.hover_pos(), i.modifiers.ctrl, i.modifiers.shift));
-        let on_grid = pos.filter(|p| self.grid.contains(*p) && self.over_grid_layer(ctx, *p));
+    pub(super) fn tick_autoscroll(&mut self, ppp: f32) -> bool {
+        if !self.pointer.is_selecting() {
+            return false;
+        }
+        let Some(pos) = self.pointer.last_pos else {
+            return false;
+        };
+        let spot = self.spot(ppp, pos);
+        if spot.beyond == 0 {
+            return false;
+        }
+        let lines = -spot.beyond.signum() * (spot.beyond.abs().min(10));
+        let s = &self.tabs.current().pane().session;
+        s.with_term_mut(|t| {
+            t.scroll_display(alacritty_terminal::grid::Scroll::Delta(lines));
+            let p = select::point_at(t, spot.col, spot.row);
+            select::extend(t, p, spot.side);
+        });
+        true
+    }
+
+    fn update_hover(&mut self, pos: Pos2, mods: Mods, ppp: f32) -> bool {
+        let on_grid = self.grid.contains(pos) && !self.find_rect.is_some_and(|r| r.contains(pos));
         let mut hover = Hover::None;
         let mut link = None;
-        let mut label = None;
-        if let (Some(pos), None) = (on_grid, self.pointer.down) {
-            let spot = self.spot(ctx, pos);
+        let mut tip = None;
+        if on_grid && self.pointer.down.is_none() {
+            let spot = self.spot(ppp, pos);
             let session = &self.tabs.current().pane().session;
             let found = session.with_term(|t| {
                 let p = select::point_at(t, spot.col, spot.row);
                 if let Some((id, uri)) = select::hyperlink_at(t, p) {
                     return Some((Hover::Link(id), uri));
                 }
-                if ctrl {
+                if mods.ctrl {
                     let (a, b, url) = select::url_at(t, p)?;
                     return Some((Hover::Span(a, b), url));
                 }
                 None
             });
             if let Some((h, uri)) = found {
-                // An OSC 8 link's text can say anything: a label shows where it really goes.
                 if matches!(h, Hover::Link(_)) {
-                    let ppp = ctx.pixels_per_point();
                     let m = self.metrics();
-                    let min = egui::pos2(self.grid.left() + (spot.col as i32 * m.cell_w) as f32 / ppp, self.grid.top() + (spot.row as i32 * m.cell_h) as f32 / ppp);
-                    let cell = Rect::from_min_size(min, egui::vec2(m.cell_w as f32 / ppp, m.cell_h as f32 / ppp));
-                    let id = egui::Id::new(("terminal-link-label", &uri));
-                    shellman_ui::hover::label_at(ctx, id, cell, true, &crate::clip::describe(&uri));
-                    label = Some(id);
+                    let x = self.grid.left() + (spot.col as i32 * m.cell_w) as f32 / ppp;
+                    let y = self.grid.top() + (spot.row as i32 * m.cell_h) as f32 / ppp;
+                    tip = Some((crate::clip::describe(&uri), pos2(x, y)));
                 }
                 hover = h;
                 link = Some(uri);
             }
         }
-        if let Some(gone) = self.pointer.label.filter(|g| Some(*g) != label) {
-            shellman_ui::hover::label_at(ctx, gone, Rect::NOTHING, false, "");
-        }
-        self.pointer.label = label;
+
+        let mut changed = self.pointer.link_tip != tip;
+        self.pointer.link_tip = tip;
         if hover != self.view.hover {
             self.view.hover = hover;
             self.tabs.current().pane().session.mark_dirty();
+            changed = true;
         }
         self.pointer.link = link;
-        if let Some(pos) = pos.filter(|p| island.contains(*p)) {
-            let icon = if ctrl && self.pointer.link.is_some() {
-                egui::CursorIcon::PointingHand
-            } else if modes.tracking() && !shift {
-                egui::CursorIcon::Default
-            } else if self.grid.contains(pos) {
-                egui::CursorIcon::Text
-            } else {
-                egui::CursorIcon::Default
+        changed
+    }
+
+    pub(super) fn cursor_style(&self, ctrl: bool, shift: bool) -> CursorStyle {
+        if let Some(axis) = self.pointer.divider_hover {
+            return match axis {
+                Axis::Across => CursorStyle::ResizeColumn,
+                Axis::Down => CursorStyle::ResizeRow,
             };
-            ctx.set_cursor_icon(icon);
+        }
+        let pos = self.pointer.last_pos;
+        if ctrl && self.pointer.link.is_some() {
+            CursorStyle::PointingHand
+        } else if self.modes().tracking() && !shift {
+            CursorStyle::Arrow
+        } else if pos.is_some_and(|p| self.grid.contains(p)) {
+            CursorStyle::IBeam
+        } else {
+            CursorStyle::Arrow
         }
     }
 }
@@ -368,5 +541,9 @@ impl super::TerminalApp {
 /// Windows' double-click time.
 fn double_click_time() -> Duration {
     let ms = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
-    Duration::from_millis(if (100..=5000).contains(&ms) { ms as u64 } else { 500 })
+    Duration::from_millis(if (100..=5000).contains(&ms) {
+        ms as u64
+    } else {
+        500
+    })
 }

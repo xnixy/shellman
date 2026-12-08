@@ -99,39 +99,52 @@ impl SoundView {
             .filter(|o| self.expanded || default.as_deref() == Some(o.id.as_str()))
             .collect();
         shown.sort_by_key(|o| default.as_deref() != Some(o.id.as_str()));
-        for (i, o) in shown.iter().enumerate() {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW), Sense::click());
-            let is_default = default.as_deref() == Some(o.id.as_str());
-            let expanded = self.expanded;
-            shellman_ui::theme::speak_selected(&resp, egui::WidgetType::SelectableLabel, is_default, || {
-                output_name(&o.name, i == 0, expanded)
-            });
-            let back = rect.expand2(Vec2::new(4.0, 0.0));
-            shellman_ui::theme::focus_ring(ui, &resp, back, MENU_ROW);
-            if resp.hovered() {
-                ui.painter().rect_filled(back, shape::corner(MENU_ROW), kit::row_hover());
-            }
-            shellman_ui::theme::contrast_outline(ui, back, MENU_ROW, resp.hovered(), false);
-            if is_default && self.expanded {
-                let at = Pos2::new(rect.left() + 8.0, rect.center().y);
-                ui.painter().text(at, Align2::CENTER_CENTER, glyph::CHECK, icon_font(12.0), c.text);
-            }
-            if i == 0 {
-                let g = if self.expanded { glyph::SORT_UP } else { glyph::SORT_DOWN };
-                let at = Pos2::new(rect.right() - 8.0, rect.center().y);
-                ui.painter().text(at, Align2::CENTER_CENTER, g, icon_font(10.0), c.muted);
-            }
-            let color = if is_default { c.text } else { c.muted };
-            let left = rect.left() + if self.expanded { 24.0 } else { 0.0 };
-            clipped_text(ui, Pos2::new(left, rect.center().y), Align2::LEFT_CENTER, &o.name, label_font(), color, rect.right() - 24.0 - left);
-            if resp.clicked() {
-                if is_default {
-                    toggle = true;
-                } else {
-                    chosen = Some(o.id.clone());
+        let frame = if self.expanded && !c.high_contrast {
+            egui::Frame::new()
+                .fill(c.surface0)
+                .stroke(egui::Stroke::new(1.0_f32, c.hairline))
+                .corner_radius(shape::corner(shape::SHELL_CARD))
+                .inner_margin(egui::Margin::symmetric(6, 4))
+        } else {
+            egui::Frame::new()
+        };
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for (i, o) in shown.iter().enumerate() {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW), Sense::click());
+                let is_default = default.as_deref() == Some(o.id.as_str());
+                let expanded = self.expanded;
+                shellman_ui::theme::speak_selected(&resp, egui::WidgetType::SelectableLabel, is_default, || {
+                    output_name(&o.name, i == 0, expanded)
+                });
+                let back = rect.expand2(Vec2::new(4.0, 0.0));
+                let row_r = shape::SHELL_MENU_ROW;
+                shellman_ui::theme::focus_ring(ui, &resp, back, row_r);
+                if resp.hovered() {
+                    ui.painter().rect_filled(back, shape::corner(row_r), kit::row_hover());
+                }
+                shellman_ui::theme::contrast_outline(ui, back, row_r, resp.hovered(), false);
+                if is_default && self.expanded {
+                    let at = Pos2::new(rect.left() + 8.0, rect.center().y);
+                    ui.painter().text(at, Align2::CENTER_CENTER, glyph::CHECK, icon_font(12.0), c.text);
+                }
+                if i == 0 {
+                    let g = if self.expanded { glyph::SORT_UP } else { glyph::SORT_DOWN };
+                    let at = Pos2::new(rect.right() - 8.0, rect.center().y);
+                    ui.painter().text(at, Align2::CENTER_CENTER, g, icon_font(10.0), c.muted);
+                }
+                let color = if is_default { c.text } else { c.muted };
+                let left = rect.left() + if self.expanded { 24.0 } else { 0.0 };
+                clipped_text(ui, Pos2::new(left, rect.center().y), Align2::LEFT_CENTER, &o.name, label_font(), color, rect.right() - 24.0 - left);
+                if resp.clicked() {
+                    if is_default {
+                        toggle = true;
+                    } else {
+                        chosen = Some(o.id.clone());
+                    }
                 }
             }
-        }
+        });
         if toggle {
             self.expanded = !self.expanded;
         }

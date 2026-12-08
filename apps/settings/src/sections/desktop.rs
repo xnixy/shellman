@@ -1,189 +1,316 @@
-//! Desktop: the desktop's style (Shelf + widgets, or Clean) as two preview tiles, and the shelf's
-//! rows: on or off, which displays, which edge, which stacks, and where dropped files go; then the
-//! widgets, their calendar and weather (`desktop_widgets`). The shelf follows the file as it changes.
+//! Desktop: choose between Shelf + widgets and Clean wallpaper mode, configure the shelf,
+//! and configure the Calendar and Weather widgets.
 
+use super::desktop_widgets;
+use crate::app::SettingsView;
 use crate::page;
 use crate::pick::Pick;
 use crate::state::State;
-use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, Sense, Stroke, Ui};
+use gpui::{div, px, AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled, Window};
 use shellman_core::settings::desktop::{DropTo, Edge, ShelfOn, Stack, Style};
-use shellman_ui::chips::{self, Chip};
-use shellman_ui::glass::islands::shows_as;
-use shellman_ui::menu::{self, Icon};
-use shellman_ui::theme::{self, colors, glyph, icon_font, semibold_font};
-use shellman_ui::widgets::toggle;
+use shellman_gpui::theme::Palette;
+use shellman_pick::Mode;
 
-const TILE_H: f32 = 150.0;
+pub fn show(
+    st: &mut State,
+    view: Entity<SettingsView>,
+    _window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let p = st.palette;
 
-pub fn show(ui: &mut Ui, st: &mut State) {
-    page::heading(ui, "Desktop", "What sits on the wallpaper. Right-click the wallpaper for its menu, in either style.");
-    let mut changed = false;
-    // The two styles are preview tiles in a grid, so they keep their own cards inside the box.
-    page::group(ui, "Desktop style", |ui| {
-        page::row_with(ui, |ui| {
-            let gap = 16.0;
-            let w = ((ui.available_width() - gap) / 2.0).max(120.0);
-            let top = ui.cursor().min;
-            for (i, style) in Style::ALL.into_iter().enumerate() {
-                let rect = Rect::from_min_size(pos2(top.x + i as f32 * (w + gap), top.y), vec2(w, TILE_H + 70.0));
-                if tile(ui, rect, style, st.desktop.style == style).clicked() && st.desktop.style != style {
-                    st.desktop.style = style;
-                    changed = true;
-                }
-            }
-            ui.allocate_rect(Rect::from_min_size(top, vec2(2.0 * w + gap, TILE_H + 70.0)), Sense::hover());
-        });
-    });
+    if let Some(choice) = st.desktop_pick.as_mut().and_then(Pick::poll) {
+        st.desktop_pick = None;
+        if let Some(folder) = choice {
+            st.desktop.shelf.drop_to = DropTo::Folder(folder);
+            st.save_desktop();
+        }
+    }
+
     let clean = st.desktop.style == Style::Clean;
-    page::group(ui, "Shelf", |ui| {
-        if clean {
-            page::row_with(ui, |ui| {
-                ui.add(egui::Label::new(theme::muted("Clean shows no shelf. Pick Shelf + widgets to use it.").size(12.5)).wrap());
-            });
-        }
-        ui.add_enabled_ui(!clean, |ui| {
-            changed |= rows(ui, st);
-        });
-    });
-    if changed {
-        st.save_desktop();
-    }
-    super::desktop_widgets::show(ui, st, clean);
-    // A folder chosen for dropped files.
-    if let Some(pick) = &mut st.desktop_pick {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
-        if let Some(chosen) = pick.poll() {
-            st.desktop_pick = None;
-            if let Some(dir) = chosen {
-                st.desktop.shelf.drop_to = DropTo::Folder(dir);
-                st.save_desktop();
-            }
-        }
-    }
-}
 
-fn rows(ui: &mut Ui, st: &mut State) -> bool {
-    let mut changed = false;
-    changed |= page::row(ui, "Show shelf", "", |ui| toggle(ui, &mut st.desktop.shelf.show, "Show shelf")).changed();
-    changed |= page::row(ui, "Show shelf on", "", |ui| {
-        let options = ShelfOn::ALL.map(|o| (o, o.label()));
-        page::segmented(ui, &mut st.desktop.shelf.on, &options)
-    });
-    changed |= page::row(ui, "Edge", "", |ui| {
-        let options = Edge::ALL.map(|e| (e, e.label()));
-        page::segmented(ui, &mut st.desktop.shelf.edge, &options)
-    });
-    changed |= page::row(ui, "Stacks", "", |ui| {
-        let mut toggled = None;
-        ui.spacing_mut().item_spacing.x = 6.0;
-        for stack in Stack::ALL.into_iter().rev() {
-            let on = st.desktop.shelf.stacks.contains(&stack);
-            let (kind, icon) = if on { (Chip::Soft, Some(glyph::CHECK)) } else { (Chip::Plain, None) };
-            let w = chips::chip_width(ui, stack.label(), icon.is_some(), kind);
-            let (rect, _) = ui.allocate_exact_size(vec2(w, chips::CHIP_H), Sense::hover());
-            if chips::chip(ui, rect, ui.id().with(("stack", stack.label())), stack.label(), icon, kind).clicked() && ui.is_enabled() {
-                toggled = Some(stack);
-            }
-        }
-        if let Some(s) = toggled {
-            st.desktop.toggle_stack(s);
-        }
-        toggled.is_some()
-    });
-    changed |= page::row(ui, "Dropped files go to", "", |ui| drop_to(ui, st));
-    changed
-}
+    // Two visual mode cards side by side
+    let mut cards_row = div().w_full().flex().gap(px(12.));
+    for (idx, style) in Style::ALL.iter().copied().enumerate() {
+        let selected = st.desktop.style == style;
+        let v = view.clone();
+        let preview = mode_preview(style, &p);
+        let card = div()
+            .id(("desktop-style-card", idx))
+            .flex_1()
+            .p(px(12.))
+            .rounded(px(12.))
+            .cursor_pointer()
+            .bg(if selected { p.accent_bg } else { p.surface0 })
+            .border_1()
+            .border_color(if selected { p.accent_border } else { p.border })
+            .hover(|s| s.bg(if selected { p.accent_bg } else { p.row_hover }))
+            .on_click(move |_, _, cx| {
+                v.update(cx, |this, cx| {
+                    this.st.desktop.style = style;
+                    this.st.save_desktop();
+                    cx.notify();
+                });
+            })
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(preview)
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(if selected { p.accent_text } else { p.text })
+                    .child(style.label()),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(p.muted)
+                    .child(style.about()),
+            );
+        cards_row = cards_row.child(card);
+    }
 
-/// The chip that says where dropped files go, with its list of places.
-fn drop_to(ui: &mut Ui, st: &mut State) -> bool {
-    let label = format!("{}  \u{25BE}", st.desktop.shelf.drop_to.label());
-    let w = chips::chip_width(ui, &label, false, Chip::Soft);
-    let (rect, _) = ui.allocate_exact_size(vec2(w, chips::CHIP_H), Sense::hover());
-    let resp = chips::chip(ui, rect, ui.id().with("drop-to"), &label, None, Chip::Soft);
-    let mut changed = false;
-    let popup = ui.id().with("drop-to-menu");
-    if resp.clicked() {
-        ui.memory_mut(|m| m.toggle_popup(popup));
-    }
-    egui::popup_below_widget(ui, popup, &resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
-        menu::flat_popup(ui);
-        ui.set_min_width(200.0);
-        for to in DropTo::KNOWN {
-            let on = st.desktop.shelf.drop_to == to;
-            if menu::flat_item(ui, Icon::None, &to.label(), "", on, true) && !on {
-                st.desktop.shelf.drop_to = to;
-                changed = true;
-            }
-        }
-        menu::flat_separator(ui);
-        let custom = matches!(st.desktop.shelf.drop_to, DropTo::Folder(_));
-        if menu::flat_item(ui, Icon::Glyph(glyph::FOLDER), "Choose a folder…", "", custom, st.desktop_pick.is_none()) {
-            match Pick::start(shellman_pick::Mode::Folder, "Where dropped files go", Vec::new()) {
-                Ok(p) => st.desktop_pick = Some(p),
-                Err(e) => eprintln!("{e}"),
-            }
-        }
-    });
-    changed
-}
+    let style_group = page::group(
+        "Desktop",
+        vec![page::row_with(cards_row).into_any_element()],
+        &p,
+    );
 
-/// A preview tile of one style: a small desktop, its name, a line about it, and a round mark.
-fn tile(ui: &mut Ui, rect: Rect, style: Style, on: bool) -> egui::Response {
-    let c = colors();
-    let resp = ui.interact(rect, ui.id().with(("style", style.label())), Sense::click());
-    let p = ui.painter();
-    let r = CornerRadius::same(20);
-    let (soft, soft_hover, line) = chips::soft_colors(c.light);
-    if on {
-        p.rect_filled(rect, r, shows_as(theme::with_alpha(c.text, if c.light { 15 } else { 23 })));
-        p.rect_stroke(rect, r, Stroke::new(2.0_f32, c.text), egui::StrokeKind::Inside);
-    } else {
-        p.rect(rect, r, if resp.hovered() { soft_hover } else { soft }, line, egui::StrokeKind::Inside);
-    }
-    let shot = Rect::from_min_size(rect.min + vec2(10.0, 10.0), vec2(rect.width() - 20.0, TILE_H));
-    mini_desktop(p, shot, style);
-    let name_y = shot.bottom() + 24.0;
-    p.text(pos2(rect.left() + 14.0, name_y), Align2::LEFT_CENTER, style.label(), semibold_font(14.0), c.text);
-    let mark = pos2(rect.right() - 25.0, name_y);
-    if on {
-        p.circle_filled(mark, 11.0, c.text);
-        p.text(mark, Align2::CENTER_CENTER, glyph::CHECK, icon_font(11.0), c.bg);
-    } else {
-        p.circle_stroke(mark, 10.0, Stroke::new(1.5_f32, c.muted));
-    }
-    p.text(pos2(rect.left() + 14.0, name_y + 21.0), Align2::LEFT_CENTER, style.about(), FontId::proportional(12.0), c.muted);
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
-}
-
-/// A little desktop: a dusk wallpaper, the top bar's three islands, the dock, and for Shelf +
-/// widgets the shelf on the left and two widgets top right.
-fn mini_desktop(p: &egui::Painter, r: Rect, style: Style) {
-    let mut mesh = egui::Mesh::default();
-    let (a, b) = (Color32::from_rgb(14, 20, 40), Color32::from_rgb(58, 28, 64));
-    let (tl, tr) = (Color32::from_rgb(10, 13, 24), Color32::from_rgb(30, 60, 140));
-    mesh.colored_vertex(r.left_top(), tl);
-    mesh.colored_vertex(r.right_top(), tr);
-    mesh.colored_vertex(r.right_bottom(), a);
-    mesh.colored_vertex(r.left_bottom(), b);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    p.add(egui::Shape::mesh(mesh));
-    p.rect_stroke(r, CornerRadius::same(12), Stroke::new(1.0_f32, Color32::from_white_alpha(20)), egui::StrokeKind::Inside);
-    let glass = |x: f32, y: f32, w: f32, h: f32, rad: u8| {
-        let g = Rect::from_min_size(pos2(r.left() + x, r.top() + y), vec2(w, h));
-        p.rect(g, CornerRadius::same(rad), Color32::from_white_alpha(38), Stroke::new(1.0_f32, Color32::from_white_alpha(46)), egui::StrokeKind::Inside);
+    // Shelf settings
+    let s = &st.desktop.shelf;
+    let on_opts = ShelfOn::ALL.map(|o| (o, o.label()));
+    let edge_opts = Edge::ALL.map(|e| (e, e.label()));
+    let drop_opts = [
+        (0u8, "Desktop"),
+        (1, "Downloads"),
+        (2, "Documents"),
+        (3, "Folder..."),
+    ];
+    let drop_kind = match &s.drop_to {
+        DropTo::Desktop => 0u8,
+        DropTo::Downloads => 1,
+        DropTo::Documents => 2,
+        DropTo::Folder(_) => 3,
     };
-    let w = r.width();
-    glass(6.0, 5.0, 34.0, 8.0, 4);
-    glass(w / 2.0 - 18.0, 5.0, 36.0, 8.0, 4);
-    glass(w - 46.0, 5.0, 40.0, 8.0, 4);
-    glass(w / 2.0 - 40.0, r.height() - 18.0, 80.0, 12.0, 5);
-    if style == Style::ShelfWidgets {
-        glass(5.0, 42.0, 20.0, 68.0, 7);
-        glass(w - 72.0, 19.0, 66.0, 52.0, 7);
-        glass(w - 72.0, 75.0, 66.0, 15.0, 5);
+
+    let mut shelf_rows: Vec<AnyElement> = Vec::new();
+    if clean {
+        shelf_rows.push(page::muted_row(
+            "Clean shows no shelf. Pick Shelf + widgets above to use it.",
+            &p,
+        ));
     }
+    shelf_rows.push(
+        page::row(
+            "Show shelf",
+            "",
+            page::toggle("desktop-shelf-show", s.show, clean, &p, {
+                let v = view.clone();
+                move |on, _, cx| {
+                    v.update(cx, |this, cx| {
+                        this.st.desktop.shelf.show = on;
+                        this.st.save_desktop();
+                        cx.notify();
+                    });
+                }
+            }),
+            &p,
+        )
+        .into_any_element(),
+    );
+    shelf_rows.push(
+        page::row(
+            "Show shelf on",
+            "",
+            page::segmented("desktop-shelf-on", s.on, &on_opts, &p, {
+                let v = view.clone();
+                move |val, _, cx| {
+                    v.update(cx, |this, cx| {
+                        this.st.desktop.shelf.on = val;
+                        this.st.save_desktop();
+                        cx.notify();
+                    });
+                }
+            }),
+            &p,
+        )
+        .into_any_element(),
+    );
+    shelf_rows.push(
+        page::row(
+            "Edge",
+            "",
+            page::segmented("desktop-shelf-edge", s.edge, &edge_opts, &p, {
+                let v = view.clone();
+                move |val, _, cx| {
+                    v.update(cx, |this, cx| {
+                        this.st.desktop.shelf.edge = val;
+                        this.st.save_desktop();
+                        cx.notify();
+                    });
+                }
+            }),
+            &p,
+        )
+        .into_any_element(),
+    );
+
+    let mut stacks_pills = div().flex().flex_wrap().gap(px(8.));
+    for (idx, stack) in Stack::ALL.iter().copied().enumerate() {
+        let on = s.stacks.contains(&stack);
+        let v = view.clone();
+        stacks_pills = stacks_pills.child(
+            div()
+                .id(("desktop-stack", idx))
+                .px(px(12.))
+                .py(px(6.))
+                .rounded(px(999.))
+                .cursor_pointer()
+                .bg(if on { p.accent_bg } else { p.surface0 })
+                .border_1()
+                .border_color(if on { p.accent_border } else { p.border })
+                .text_size(px(12.5))
+                .text_color(if on { p.accent_text } else { p.subtext })
+                .on_click(move |_, _, cx| {
+                    if clean {
+                        return;
+                    }
+                    v.update(cx, |this, cx| {
+                        let list = &mut this.st.desktop.shelf.stacks;
+                        if let Some(pos) = list.iter().position(|x| *x == stack) {
+                            list.remove(pos);
+                        } else {
+                            list.push(stack);
+                            list.sort_by_key(|x| {
+                                Stack::ALL.iter().position(|a| a == x).unwrap_or(0)
+                            });
+                        }
+                        this.st.save_desktop();
+                        cx.notify();
+                    });
+                })
+                .child(stack.label()),
+        );
+    }
+    shelf_rows.push(page::stacked("Stacks", "Pick which stacks appear on the shelf.", stacks_pills, &p).into_any_element());
+
+    let drop_detail = match &s.drop_to {
+        DropTo::Folder(folder) => format!("Files dropped on the shelf go to {}", folder.display()),
+        _ => "Where files dropped onto the empty shelf go.".to_owned(),
+    };
+    shelf_rows.push(
+        page::row(
+            "Dropped files go to",
+            &drop_detail,
+            page::segmented("desktop-drop-to", drop_kind, &drop_opts, &p, {
+                let v = view.clone();
+                move |kind, _, cx| {
+                    v.update(cx, |this, cx| {
+                        match kind {
+                            0 => {
+                                this.st.desktop.shelf.drop_to = DropTo::Desktop;
+                                this.st.save_desktop();
+                            }
+                            1 => {
+                                this.st.desktop.shelf.drop_to = DropTo::Downloads;
+                                this.st.save_desktop();
+                            }
+                            2 => {
+                                this.st.desktop.shelf.drop_to = DropTo::Documents;
+                                this.st.save_desktop();
+                            }
+                            _ => {
+                                if let Ok(p) = Pick::start(Mode::Folder, "Choose where dropped files go", Vec::new()) {
+                                    this.st.desktop_pick = Some(p);
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            }),
+            &p,
+        )
+        .into_any_element(),
+    );
+
+    let shelf_group = page::group("Shelf", shelf_rows, &p);
+    let widgets_el = desktop_widgets::show(st, view, clean, cx);
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(style_group)
+        .child(shelf_group)
+        .child(widgets_el)
+        .into_any_element()
+}
+
+fn mode_preview(style: Style, p: &Palette) -> gpui::Div {
+    let mut canvas = div()
+        .w_full()
+        .h(px(96.))
+        .rounded(px(8.))
+        .bg(p.crust)
+        .border_1()
+        .border_color(p.border)
+        .relative()
+        .overflow_hidden()
+        .child(
+            // Mini top bar
+            div()
+                .absolute()
+                .top(px(6.))
+                .left(px(8.))
+                .right(px(8.))
+                .h(px(7.))
+                .rounded(px(3.5))
+                .bg(p.surface1),
+        )
+        .child(
+            // Mini dock
+            div()
+                .absolute()
+                .bottom(px(6.))
+                .left(px(56.))
+                .right(px(56.))
+                .h(px(12.))
+                .rounded(px(6.))
+                .bg(p.surface1),
+        );
+
+    if style == Style::ShelfWidgets {
+        canvas = canvas
+            .child(
+                // Left shelf stacks
+                div()
+                    .absolute()
+                    .left(px(8.))
+                    .top(px(19.))
+                    .w(px(22.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(div().h(px(12.)).rounded(px(3.)).bg(p.accent_bg))
+                    .child(div().h(px(12.)).rounded(px(3.)).bg(p.surface1))
+                    .child(div().h(px(12.)).rounded(px(3.)).bg(p.surface1)),
+            )
+            .child(
+                // Right widgets
+                div()
+                    .absolute()
+                    .right(px(8.))
+                    .top(px(19.))
+                    .w(px(48.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(div().h(px(34.)).rounded(px(5.)).bg(p.surface1))
+                    .child(div().h(px(12.)).rounded(px(4.)).bg(p.surface0)),
+            );
+    }
+    canvas
 }

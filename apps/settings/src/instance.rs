@@ -76,7 +76,7 @@ pub fn claim(page: Option<Section>) -> Claim {
 
 impl Instance {
     /// Raise the window `hwnd` whenever another run signals, from a thread of its own.
-    pub fn serve(&self, hwnd: isize, ctx: egui::Context) {
+    pub fn serve(&self, hwnd: isize) {
         if self.event.is_invalid() || hwnd == 0 {
             return;
         }
@@ -106,7 +106,6 @@ impl Instance {
                     }
                     let _ = SetForegroundWindow(hwnd);
                 }
-                ctx.request_repaint();
             }
         });
     }

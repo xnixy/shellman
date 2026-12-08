@@ -1,113 +1,140 @@
-//! Storage: each fixed drive with its space as a bar, and the system drive's biggest user
-//! folders, counted by a worker with progress and a Cancel. Read-only: a row's only action is to
-//! open its place in Files. The page counts when it is shown and stops when another page is.
+//! Storage: fixed drives with free/used space and largest user-data folders.
 
 use super::storage_rows::{row, Usage};
+use crate::app::SettingsView;
 use crate::page;
 use crate::state::State;
+use gpui::{div, AnyElement, Context, Entity, IntoElement, ParentElement, Styled, Window};
 use shellman_core::fsops::format_size;
-use shellman_core::system::storage::{self as sto, Scan, State as Count, Target, Volume};
-use shellman_ui::theme;
-use std::sync::{Arc, Mutex};
+use shellman_core::system::storage::{self as sto, Scan, State as Count, Volume};
+use std::sync::Arc;
 
-type Shared = Arc<Mutex<Option<Vec<Volume>>>>;
-
-/// The page's live state. Dropping the scan cancels it, so leaving the page stops the work.
 #[derive(Default)]
 pub struct StorageView {
-    volumes: Shared,
-    started: bool,
+    volumes: Vec<Volume>,
     scan: Option<Scan>,
 }
 
 impl StorageView {
     pub fn stop(&mut self) {
-        *self = Self::default();
-    }
-
-    fn start(&mut self, ctx: &egui::Context) {
-        if self.started {
-            return;
-        }
-        self.started = true;
-        let (shared, c) = (self.volumes.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let v = sto::fixed_volumes();
-            if let Ok(mut s) = shared.lock() {
-                *s = Some(v);
-            }
-            c.request_repaint();
-        });
-        self.rescan(ctx);
-    }
-
-    fn rescan(&mut self, ctx: &egui::Context) {
-        let c = ctx.clone();
-        // A scan's updates come often; the repaint is cheap and the window needs them to move.
-        self.scan = Some(Scan::start(sto::user_targets(), Arc::new(move || c.request_repaint())));
-    }
-}
-
-pub fn show(ui: &mut egui::Ui, st: &mut State) {
-    page::heading(ui, "Storage", "How full your drives are and what takes the room on the system drive. Nothing is deleted from here.");
-    let v = &mut st.storage;
-    v.start(ui.ctx());
-    let volumes = v.volumes.lock().ok().and_then(|g| g.clone());
-    let Some(volumes) = volumes else {
-        page::group(ui, "", |ui| {
-            page::row_with(ui, |ui| {
-                ui.label(theme::muted("Reading the drives..."));
-            });
-        });
-        return;
-    };
-    page::group(ui, "Drives", |ui| {
-        if volumes.is_empty() {
-            page::row_with(ui, |ui| {
-                ui.label(theme::muted("Windows reports no fixed drive."));
-            });
-        }
-        for d in &volumes {
-            let name = format!("{} ({})", d.label, d.root.to_string_lossy().trim_end_matches('\\'));
-            let detail = format!("{} free of {}", format_size(d.free), format_size(d.total));
-            let usage = Usage { fraction: sto::used_fraction(d.total, d.free), warn: sto::nearly_full(d.total, d.free) };
-            if row(ui, &name, &detail, Some(usage), true) {
-                shellman_core::sibling::start_with("files", &[&d.root.to_string_lossy()]);
-            }
-        }
-    });
-    let system = volumes.iter().find(|d| d.system).cloned();
-    let ctx = ui.ctx().clone();
-    page::group(ui, "On the system drive", |ui| folders(ui, v, &ctx, system.as_ref()));
-}
-
-fn folders(ui: &mut egui::Ui, v: &mut StorageView, ctx: &egui::Context, system: Option<&Volume>) {
-    let Some(scan) = v.scan.as_ref() else { return };
-    let states = scan.states();
-    let running = scan.running();
-    let total = states.len();
-    let done = states.iter().filter(|s| !s.pending()).count();
-    let targets: Vec<Target> = scan.targets.clone();
-    // Bars are drawn against the largest folder, so the rows can be compared with each other.
-    let biggest = states.iter().filter_map(Count::bytes).max().unwrap_or(0);
-    let mut again = false;
-    if running {
-        let detail = format!("{done} of {total} done");
-        if page::row(ui, "Counting", &detail, |ui| ui.button("Cancel").clicked()) {
+        if let Some(scan) = self.scan.take() {
             scan.cancel();
         }
+        self.volumes.clear();
+    }
+
+    fn ensure_started(&mut self) {
+        if self.scan.is_some() {
+            return;
+        }
+        self.volumes = sto::fixed_volumes();
+        let targets = sto::user_targets();
+        self.scan = Some(Scan::start(targets, Arc::new(|| {})));
+    }
+
+    pub fn poll(&mut self) -> bool {
+        self.scan.as_ref().is_some_and(Scan::running)
+    }
+
+    fn rescan(&mut self) {
+        self.stop();
+        self.ensure_started();
+    }
+}
+
+pub fn show(
+    st: &mut State,
+    view: Entity<SettingsView>,
+    _window: &mut Window,
+    _cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let p = st.palette;
+    st.storage.ensure_started();
+
+    let mut rows: Vec<AnyElement> = Vec::new();
+    let v = &st.storage;
+
+    if v.volumes.is_empty() {
+        rows.push(page::muted_row("Reading drives...", &p));
     } else {
-        let line = match system {
+        for (i, vol) in v.volumes.iter().enumerate() {
+            let title = if vol.label.trim().is_empty() {
+                format!("Local Disk ({})", vol.root.to_string_lossy().trim_end_matches('\\'))
+            } else {
+                format!("{} ({})", vol.label, vol.root.to_string_lossy().trim_end_matches('\\'))
+            };
+            let detail = format!("{} free of {}", format_size(vol.free), format_size(vol.total));
+            let usage = Usage {
+                fraction: sto::used_fraction(vol.total, vol.free),
+                warn: sto::nearly_full(vol.total, vol.free),
+            };
+            let open_root = vol.root.to_string_lossy().into_owned();
+            rows.push(row(
+                i,
+                &title,
+                &detail,
+                Some(usage),
+                true,
+                &p,
+                move |_, _| {
+                    shellman_core::sibling::start_with("files", &[&open_root]);
+                },
+            ));
+        }
+    }
+
+    let drive_count = v.volumes.len();
+    let Some(scan) = &v.scan else {
+        return page::group("Drives", rows, &p).into_any_element();
+    };
+
+    let targets = &scan.targets;
+    let states = scan.states();
+    let biggest = states.iter().filter_map(Count::bytes).max().unwrap_or(0);
+    let running = scan.running();
+
+    let mut folder_rows: Vec<AnyElement> = Vec::new();
+    if running {
+        let cancel_v = view.clone();
+        folder_rows.push(
+            page::row(
+                "Scanning folders...",
+                "",
+                page::action_button("storage-stop", "Stop", false, false, true, &p, move |_, cx| {
+                    cancel_v.update(cx, |this, cx| {
+                        if let Some(scan) = &this.st.storage.scan {
+                            scan.cancel();
+                        }
+                        cx.notify();
+                    });
+                }),
+                &p,
+            )
+            .into_any_element(),
+        );
+    } else {
+        let sys_line = match v.volumes.first() {
             Some(d) => format!("{} used on {}", format_size(d.used()), d.root.to_string_lossy().trim_end_matches('\\')),
             None => "Counted.".to_owned(),
         };
-        again = page::row(ui, &line, "", |ui| ui.button("Count again").clicked());
+        let again_v = view.clone();
+        folder_rows.push(
+            page::row(
+                &sys_line,
+                "",
+                page::action_button("storage-again", "Count again", false, false, true, &p, move |_, cx| {
+                    again_v.update(cx, |this, cx| {
+                        this.st.storage.rescan();
+                        cx.notify();
+                    });
+                }),
+                &p,
+            )
+            .into_any_element(),
+        );
     }
-    if again {
-        v.rescan(ctx);
-        return;
-    }
-    for (t, s) in targets.iter().zip(&states) {
+
+    for (idx, (t, s)) in targets.iter().zip(&states).enumerate() {
         let (detail, bytes) = match s {
             Count::Waiting => ("Waiting".to_owned(), None),
             Count::Counting { bytes, files } => (format!("{} so far, {files} files", format_size(*bytes)), Some(*bytes)),
@@ -115,13 +142,35 @@ fn folders(ui: &mut egui::Ui, v: &mut StorageView, ctx: &egui::Context, system: 
             Count::Cancelled(b) => (format!("{} (stopped)", format_size(*b)), Some(*b)),
             Count::Missing => ("Not found".to_owned(), None),
         };
-        let usage = bytes.map(|b| Usage { fraction: sto::share(b, biggest), warn: false });
+        let usage = bytes.map(|b| Usage {
+            fraction: sto::share(b, biggest),
+            warn: false,
+        });
         let can_open = *s != Count::Missing;
-        if row(ui, t.name, &detail, usage, can_open) {
-            shellman_core::sibling::start_with("files", &[&sto::open_arg(t)]);
-        }
+        let arg = sto::open_arg(t);
+        folder_rows.push(row(
+            drive_count + idx,
+            t.name,
+            &detail,
+            usage,
+            can_open,
+            &p,
+            move |_, _| {
+                shellman_core::sibling::start_with("files", &[&arg]);
+            },
+        ));
     }
-    page::row_with(ui, |ui| {
-        ui.add(egui::Label::new(theme::muted("Sizes are the files' own length. Links and cloud placeholders are not counted.").size(12.5)).wrap());
-    });
+
+    folder_rows.push(page::muted_row(
+        "Sizes are the files' own length. Links and cloud placeholders are not counted.",
+        &p,
+    ));
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(page::group("Drives", rows, &p))
+        .child(page::group("Folders", folder_rows, &p))
+        .into_any_element()
 }

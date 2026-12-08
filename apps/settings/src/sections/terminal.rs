@@ -1,297 +1,434 @@
-//! Terminal: shellman Terminal's own settings (`terminal.json`, which running terminals follow as
-//! it changes), which terminal shellman's "Open Terminal here" opens, and whether Windows hands
-//! console programs to shellman Terminal (its default terminal).
-//!
-//! The file is read whole and written whole with only the fields shown here changed, so fields
-//! this page does not know are kept. The console switch shows the registry's current choice and
-//! runs the installed terminal's own `--register-default-terminal` /
-//! `--unregister-default-terminal` (`shellman_core::terminal::handoff`), off the UI thread.
+//! Terminal: default profile, font, 16-colour palette, scrollback, copy-on-select,
+//! new-instance behaviour, Open Terminal here target, and Windows Terminal console handoff.
 
+use crate::app::SettingsView;
 use crate::page;
 use crate::state::State;
-use shellman_core::terminal::file::File;
-use shellman_core::terminal::{handoff, profiles, Choice, Which};
-use shellman_ui::theme;
-use shellman_ui::widgets::toggle;
+use gpui::{div, px, AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, Styled, Window};
+use shellman_core::terminal::file::{File, COLOR_SCHEMES};
+use shellman_core::terminal::{handoff, Choice, Which};
+use shellman_gpui::slider;
+use shellman_gpui::TextField;
 use std::sync::mpsc::{channel, Receiver};
 
-/// History lengths offered; a value set by hand shows beside them.
-const SCROLLBACK: [u64; 4] = [1_000, 10_000, 50_000, 100_000];
+const CONTROL_W: f32 = 260.0;
+const SCROLLBACK: [u64; 4] = [2_000, 10_000, 50_000, 100_000];
 const FONT_MIN: f32 = 8.0;
-const FONT_MAX: f32 = 32.0;
+const FONT_MAX: f32 = 24.0;
 
 #[derive(Default)]
 pub struct TerminalView {
     file: Option<File>,
     profiles: Vec<String>,
-    /// The font family as typed, saved when the field is left.
     family: String,
-    /// The custom command line as typed, saved when the field is left.
     custom: String,
     handoff: Option<handoff::State>,
     wt_installed: bool,
-    /// The console switch's command, running.
     switching: Option<Receiver<Result<String, String>>>,
     note: Option<String>,
+    family_field: Option<Entity<TextField>>,
+    custom_field: Option<Entity<TextField>>,
 }
 
 impl TerminalView {
     pub fn stop(&mut self) {
-        // A switch still running keeps its thread; its answer is simply not shown.
         *self = Self::default();
     }
 
-    fn start(&mut self) {
-        if self.file.is_some() {
-            return;
+    fn ensure_loaded(&mut self, cx: &mut Context<SettingsView>, palette: shellman_gpui::theme::Palette) {
+        if self.file.is_none() {
+            let f = File::load();
+            self.family = f.font_family().to_owned();
+            self.custom = f.choice().custom_terminal;
+            self.profiles = shellman_core::terminal::profiles::detect().names();
+            self.handoff = Some(handoff::current());
+            self.wt_installed = handoff::windows_terminal_installed();
+            self.file = Some(f);
         }
-        let f = File::load();
-        self.family = f.font_family();
-        self.custom = f.choice().custom_terminal;
-        self.file = Some(f);
-        self.profiles = profiles::detect().names();
-        self.handoff = Some(handoff::current());
-        self.wt_installed = handoff::windows_terminal_installed();
+        if self.family_field.is_none() {
+            let init = self.family.clone();
+            self.family_field = Some(cx.new(|cx| TextField::new(init, "Cascadia Mono", palette, cx)));
+        }
+        if self.custom_field.is_none() {
+            let init = self.custom.clone();
+            self.custom_field = Some(cx.new(|cx| {
+                TextField::new(init, "\"C:\\Tools\\wezterm.exe\" start --cwd {dir}", palette, cx)
+            }));
+        }
     }
 
-    fn poll(&mut self) {
-        if let Some(rx) = &self.switching {
-            if let Ok(result) = rx.try_recv() {
-                self.switching = None;
-                self.handoff = Some(handoff::current());
-                self.note = match result {
-                    Ok(_) => None,
-                    Err(e) => Some(format!("It did not change: {e}")),
-                };
+    pub fn poll(&mut self) -> bool {
+        let Some(rx) = &self.switching else { return false };
+        if let Ok(res) = rx.try_recv() {
+            self.switching = None;
+            self.handoff = Some(handoff::current());
+            if let Err(e) = res {
+                self.note = Some(e);
             }
+            return true;
         }
+        false
     }
 }
 
-fn save(st: &State, f: &File) {
-    let f = f.clone();
-    st.saver.run(move || f.save());
-}
-
-pub fn show(ui: &mut egui::Ui, st: &mut State) {
-    page::heading(ui, "Terminal", "shellman Terminal, and the terminal shellman opens.");
-    st.terminal.start();
+pub fn show(
+    st: &mut State,
+    view: Entity<SettingsView>,
+    _window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let p = st.palette;
+    st.terminal.ensure_loaded(cx, p);
     st.terminal.poll();
-    if st.terminal.switching.is_some() {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-    }
 
-    page::group(ui, "Profiles", |ui| {
-        profile(ui, st);
-        colours(ui, st);
-    });
-    page::group(ui, "Font", |ui| font(ui, st));
-    page::group(ui, "History and copying", |ui| history(ui, st));
-    page::group(ui, "Opening", |ui| {
-        new_instance(ui, st);
-        open_with(ui, st);
-    });
-    page::group(ui, "Console programs", |ui| consoles(ui, st));
-}
+    let Some(f) = st.terminal.file.clone() else {
+        return div().into_any_element();
+    };
 
-/// How wide a row's own control (a drop-down, a field, a slider) is, at most.
-const CONTROL_W: f32 = 260.0;
-
-fn profile(ui: &mut egui::Ui, st: &mut State) {
-    let v = &mut st.terminal;
-    let Some(f) = v.file.as_mut() else { return };
-    let current = f.default_profile();
-    let mut picked = None;
-    page::row(ui, "Default profile", "What a new tab runs.", |ui| {
-        let resp = egui::ComboBox::from_id_salt("terminal-profile").width(CONTROL_W.min(ui.available_width() * 0.5)).selected_text(&current).show_ui(ui, |ui| {
-            for name in &v.profiles {
-                if ui.selectable_label(name.eq_ignore_ascii_case(&current), name).clicked() {
-                    picked = Some(name.clone());
+    // Sync edited text fields to settings file on blur/change.
+    if let Some(fam_entity) = &st.terminal.family_field {
+        let fam_text = fam_entity.read(cx).text().to_owned();
+        if fam_text != st.terminal.family {
+            st.terminal.family = fam_text.clone();
+            let trimmed = fam_text.trim().to_owned();
+            if trimmed != f.font_family() {
+                if let Some(file_mut) = st.terminal.file.as_mut() {
+                    file_mut.set("font_family", trimmed.as_str());
+                    let cloned = file_mut.clone();
+                    st.saver.run(move || cloned.save());
                 }
             }
-        });
-        resp.response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, format!("Default profile, {current}")));
-    });
-    if let Some(name) = picked {
-        f.set("default_profile", name);
-        let f = f.clone();
-        st.saver.run(move || f.save());
+        }
     }
-}
+    if let Some(cust_entity) = &st.terminal.custom_field {
+        let cust_text = cust_entity.read(cx).text().to_owned();
+        if cust_text != st.terminal.custom {
+            st.terminal.custom = cust_text.clone();
+            let mut choice: Choice = f.choice();
+            let trimmed = cust_text.trim().to_owned();
+            if choice.default_terminal == Which::Custom && trimmed != choice.custom_terminal {
+                choice.custom_terminal = trimmed;
+                if let Some(file_mut) = st.terminal.file.as_mut() {
+                    file_mut.set_choice(&choice);
+                    let cloned = file_mut.clone();
+                    st.saver.run(move || cloned.save());
+                }
+            }
+        }
+    }
 
-fn font(ui: &mut egui::Ui, st: &mut State) {
-    let v = &mut st.terminal;
-    let Some(f) = v.file.as_mut() else { return };
-    let mut changed = false;
-    let edit = page::row(ui, "Family", "Empty for Cascadia Mono (then Cascadia Code, then Consolas).", |ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut v.family)
-                .hint_text(theme::muted("Cascadia Mono"))
-                .desired_width(CONTROL_W.min(ui.available_width() * 0.5)),
-        )
-    });
-    shellman_ui::widgets::name_field(&edit, "Font family", Some(&v.family));
-    let done = edit.lost_focus() || (edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-    if done && v.family.trim() != f.font_family() {
-        f.set("font_family", v.family.trim());
-        changed = true;
-    }
+    let f = st.terminal.file.clone().unwrap();
+
+    // Profile + Font + Colours group
+    let current_prof = f.default_profile();
+    let prof_items: Vec<(String, bool)> = st
+        .terminal
+        .profiles
+        .iter()
+        .map(|name| (name.clone(), name.eq_ignore_ascii_case(&current_prof)))
+        .collect();
+    let prof_list = st.terminal.profiles.clone();
+    let v_prof = view.clone();
+    let prof_row = page::row(
+        "Default profile",
+        "What a new tab runs.",
+        page::dropdown(
+            "term-profile-dd",
+            "term-profile",
+            st.open_dropdown.as_deref(),
+            CONTROL_W,
+            &current_prof,
+            prof_items,
+            &p,
+            v_prof.clone(),
+            move |idx, _, cx| {
+                if let Some(name) = prof_list.get(idx).cloned() {
+                    v_prof.update(cx, |this, cx| {
+                        if let Some(fm) = this.st.terminal.file.as_mut() {
+                            fm.set("default_profile", name.as_str());
+                            let cloned = fm.clone();
+                            this.st.saver.run(move || cloned.save());
+                        }
+                        cx.notify();
+                    });
+                }
+            },
+        ),
+        &p,
+    )
+    .into_any_element();
+
+    let fam_field = st.terminal.family_field.clone().unwrap();
+    let font_fam_row = page::row(
+        "Family",
+        "Empty for Cascadia Mono (then Cascadia Code, then Consolas).",
+        div().w(px(CONTROL_W)).child(fam_field),
+        &p,
+    )
+    .into_any_element();
+
     let pt = f.font_size().clamp(FONT_MIN, FONT_MAX);
     let at = (pt - FONT_MIN) / (FONT_MAX - FONT_MIN);
-    let moved = page::row(ui, "Size", "", |ui| {
-        // Right to left: the value at the row's end, the slider before it.
-        ui.add_sized(egui::vec2(44.0, 20.0), egui::Label::new(theme::muted(format!("{pt:.0} pt")).size(12.5)));
-        ui.add_space(6.0);
-        shellman_ui::slider::thin(ui, egui::Id::new("terminal-font-size"), at, Some(CONTROL_W.min(ui.available_width() * 0.5)), true).named("Size")
-    });
-    if let Some(a) = moved.value {
-        let new = (FONT_MIN + a * (FONT_MAX - FONT_MIN)).round();
-        if new != pt {
-            f.set("font_size", new);
-            changed = true;
-        }
-    }
-    if changed {
-        let f = f.clone();
-        st.saver.run(move || f.save());
-    }
-}
-
-fn colours(ui: &mut egui::Ui, st: &mut State) {
-    use shellman_core::terminal::file::COLOR_SCHEMES;
-    let v = &mut st.terminal;
-    let Some(f) = v.file.as_mut() else { return };
-    let current = f.color_scheme();
-    let shown = COLOR_SCHEMES.iter().find(|(n, _)| *n == current).map_or(COLOR_SCHEMES[0].1, |(_, label)| label);
-    let mut picked = None;
-    page::row(ui, "Colours", "The 16 colours programs use. Text in them is kept readable on the glass.", |ui| {
-        let resp = egui::ComboBox::from_id_salt("terminal-colours").width(CONTROL_W.min(ui.available_width() * 0.5)).selected_text(shown).show_ui(ui, |ui| {
-            for (name, label) in COLOR_SCHEMES {
-                if ui.selectable_label(name == current, label).clicked() {
-                    picked = Some(name);
-                }
-            }
-        });
-        resp.response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, format!("Colour scheme, {shown}")));
-    });
-    if let Some(name) = picked.filter(|n| *n != current) {
-        f.set("color_scheme", name);
-        let f = f.clone();
-        st.saver.run(move || f.save());
-    }
-}
-
-fn history(ui: &mut egui::Ui, st: &mut State) {
-    let v = &mut st.terminal;
-    let Some(f) = v.file.as_mut() else { return };
-    let mut lines = f.scrollback();
-    let mut options: Vec<(u64, String)> = SCROLLBACK.iter().map(|&n| (n, group_digits(n))).collect();
-    if !SCROLLBACK.contains(&lines) {
-        options.push((lines, group_digits(lines)));
-        options.sort_by_key(|o| o.0);
-    }
-    let shown: Vec<(u64, &str)> = options.iter().map(|(n, s)| (*n, s.as_str())).collect();
-    let mut changed = false;
-    if page::row(ui, "Lines of history kept", "", |ui| page::segmented(ui, &mut lines, &shown)) {
-        f.set("scrollback", lines);
-        changed = true;
-    }
-    let mut copy = f.copy_on_select();
-    let title = "Copy text as soon as it is selected";
-    if page::row(ui, title, "", |ui| toggle(ui, &mut copy, title)).changed() {
-        f.set("copy_on_select", copy);
-        changed = true;
-    }
-    if changed {
-        save(st, st.terminal.file.as_ref().unwrap());
-    }
-}
-
-fn new_instance(ui: &mut egui::Ui, st: &mut State) {
-    let v = &mut st.terminal;
-    let Some(f) = v.file.as_mut() else { return };
-    let mut tab = f.new_instance() == "tab";
-    let picked = page::row(ui, "New terminal opens in", "Starting the terminal while one is open.", |ui| {
-        page::segmented(ui, &mut tab, &[(false, "A new window"), (true, "A new tab")])
-    });
-    if picked {
-        f.set("new_instance", if tab { "tab" } else { "window" });
-        let f = f.clone();
-        st.saver.run(move || f.save());
-    }
-}
-
-fn open_with(ui: &mut egui::Ui, st: &mut State) {
-    let v = &mut st.terminal;
-    let Some(f) = v.file.as_mut() else { return };
-    let mut choice: Choice = f.choice();
-    let mut changed = page::row(ui, "Open Terminal here uses", "What the desktop's and Files' \u{201C}Open Terminal here\u{201D} start.", |ui| {
-        page::segmented(
-            ui,
-            &mut choice.default_terminal,
-            &[(Which::Shellman, "shellman Terminal"), (Which::WindowsTerminal, "Windows Terminal"), (Which::Custom, "A command")],
-        )
-    });
-    if choice.default_terminal == Which::Custom {
-        let edit = page::row(ui, "Command line", "{dir} is the folder.", |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut v.custom)
-                    .hint_text(theme::muted("\"C:\\Tools\\wezterm.exe\" start --cwd {dir}"))
-                    .font(egui::TextStyle::Monospace)
-                    .desired_width((ui.available_width() * 0.6).min(420.0)),
+    let view_sz = view.clone();
+    let size_row = page::row(
+        "Size",
+        "",
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(
+                div().w(px(180.)).child(slider::slider(
+                    "term-font-size",
+                    1,
+                    at,
+                    false,
+                    p.accent,
+                    &p,
+                    move |a, _, cx| {
+                        let new_pt = (FONT_MIN + a * (FONT_MAX - FONT_MIN)).round();
+                        view_sz.update(cx, |this, cx| {
+                            if let Some(fm) = this.st.terminal.file.as_mut() {
+                                if (fm.font_size() - new_pt).abs() >= 0.5 {
+                                    fm.set("font_size", new_pt);
+                                    let cloned = fm.clone();
+                                    this.st.saver.run(move || cloned.save());
+                                }
+                            }
+                            cx.notify();
+                        });
+                    },
+                )),
             )
-        });
-        shellman_ui::widgets::name_field(&edit, "Command line", Some(&v.custom));
-        if (edit.lost_focus() || (edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))) && v.custom.trim() != choice.custom_terminal {
-            choice.custom_terminal = v.custom.trim().to_owned();
-            changed = true;
-        }
-    }
-    if changed {
-        f.set_choice(&choice);
-        let f = f.clone();
-        st.saver.run(move || f.save());
-    }
-}
+            .child(
+                div()
+                    .w(px(46.))
+                    .text_size(px(12.5))
+                    .text_color(p.muted)
+                    .child(format!("{pt:.0} pt")),
+            ),
+        &p,
+    )
+    .into_any_element();
 
-fn consoles(ui: &mut egui::Ui, st: &mut State) {
-    let v = &mut st.terminal;
-    let state = v.handoff.clone().unwrap_or(handoff::State::WindowsDecides);
-    let busy = v.switching.is_some();
+    let cur_scheme = f.color_scheme();
+    let shown_scheme = COLOR_SCHEMES
+        .iter()
+        .find(|(n, _)| *n == cur_scheme)
+        .map_or(COLOR_SCHEMES[0].1, |(_, label)| label);
+    let scheme_items: Vec<(String, bool)> = COLOR_SCHEMES
+        .iter()
+        .map(|(n, label)| ((*label).to_owned(), *n == cur_scheme))
+        .collect();
+    let view_col = view.clone();
+    let colours_row = page::row(
+        "Colours",
+        "The 16 colours programs use. Text in them is kept readable on the glass.",
+        page::dropdown(
+            "term-colours-dd",
+            "term-colours",
+            st.open_dropdown.as_deref(),
+            CONTROL_W,
+            shown_scheme,
+            scheme_items,
+            &p,
+            view_col.clone(),
+            move |idx, _, cx| {
+                let name = COLOR_SCHEMES[idx].0;
+                view_col.update(cx, |this, cx| {
+                    if let Some(fm) = this.st.terminal.file.as_mut() {
+                        fm.set("color_scheme", name);
+                        let cloned = fm.clone();
+                        this.st.saver.run(move || cloned.save());
+                    }
+                    cx.notify();
+                });
+            },
+        ),
+        &p,
+    )
+    .into_any_element();
+
+    // History + behaviour
+    let cur_sb = f.scrollback();
+    let mut sb_opts: Vec<(u64, String)> = SCROLLBACK.iter().map(|&n| (n, group_digits(n))).collect();
+    if !SCROLLBACK.contains(&cur_sb) {
+        sb_opts.push((cur_sb, group_digits(cur_sb)));
+        sb_opts.sort_by_key(|o| o.0);
+    }
+    let sb_refs: Vec<(u64, &str)> = sb_opts.iter().map(|(n, s)| (*n, s.as_str())).collect();
+    let view_sb = view.clone();
+    let history_row = page::row(
+        "Lines of history kept",
+        "",
+        page::segmented("term-scrollback", cur_sb, &sb_refs, &p, move |lines, _, cx| {
+            view_sb.update(cx, |this, cx| {
+                if let Some(fm) = this.st.terminal.file.as_mut() {
+                    fm.set("scrollback", lines);
+                    let cloned = fm.clone();
+                    this.st.saver.run(move || cloned.save());
+                }
+                cx.notify();
+            });
+        }),
+        &p,
+    )
+    .into_any_element();
+
+    let view_copy = view.clone();
+    let copy_row = page::row(
+        "Copy text as soon as it is selected",
+        "",
+        page::toggle(
+            "term-copy-on-select",
+            f.copy_on_select(),
+            false,
+            &p,
+            move |on, _, cx| {
+                view_copy.update(cx, |this, cx| {
+                    if let Some(fm) = this.st.terminal.file.as_mut() {
+                        fm.set("copy_on_select", on);
+                        let cloned = fm.clone();
+                        this.st.saver.run(move || cloned.save());
+                    }
+                    cx.notify();
+                });
+            },
+        ),
+        &p,
+    )
+    .into_any_element();
+
+    let is_tab = f.new_instance() == "tab";
+    let view_inst = view.clone();
+    let new_inst_row = page::row(
+        "New terminal opens in",
+        "Starting the terminal while one is open.",
+        page::segmented(
+            "term-new-instance",
+            is_tab,
+            &[(false, "A new window"), (true, "A new tab")],
+            &p,
+            move |tab, _, cx| {
+                view_inst.update(cx, |this, cx| {
+                    if let Some(fm) = this.st.terminal.file.as_mut() {
+                        fm.set("new_instance", if tab { "tab" } else { "window" });
+                        let cloned = fm.clone();
+                        this.st.saver.run(move || cloned.save());
+                    }
+                    cx.notify();
+                });
+            },
+        ),
+        &p,
+    )
+    .into_any_element();
+
+    // Open Terminal here + Console handoff
+    let choice: Choice = f.choice();
+    let mut open_rows: Vec<AnyElement> = Vec::new();
+    let view_open = view.clone();
+    open_rows.push(
+        page::row(
+            "Open Terminal here uses",
+            "What the desktop's and Files' \u{201C}Open Terminal here\u{201D} start.",
+            page::segmented(
+                "term-open-with",
+                choice.default_terminal,
+                &[
+                    (Which::Shellman, "shellman Terminal"),
+                    (Which::WindowsTerminal, "Windows Terminal"),
+                    (Which::Custom, "A command"),
+                ],
+                &p,
+                move |which, _, cx| {
+                    view_open.update(cx, |this, cx| {
+                        if let Some(fm) = this.st.terminal.file.as_mut() {
+                            let mut c = fm.choice();
+                            c.default_terminal = which;
+                            fm.set_choice(&c);
+                            let cloned = fm.clone();
+                            this.st.saver.run(move || cloned.save());
+                        }
+                        cx.notify();
+                    });
+                },
+            ),
+            &p,
+        )
+        .into_any_element(),
+    );
+
+    if choice.default_terminal == Which::Custom {
+        let cust_field = st.terminal.custom_field.clone().unwrap();
+        open_rows.push(
+            page::row(
+                "Command line",
+                "{dir} is the folder.",
+                div().w(px(340.)).child(cust_field),
+                &p,
+            )
+            .into_any_element(),
+        );
+    }
+
+    let state = st.terminal.handoff.clone().unwrap_or(handoff::State::WindowsDecides);
+    let busy = st.terminal.switching.is_some();
     let exe = shellman_core::terminal::shellman_exe();
-    let mut on = state.is_shellman();
-    let can = !busy && exe.is_some() && (v.wt_installed || on);
-    let title = "Use shellman Terminal for all console programs";
-    let resp = page::row(ui, title, "Needs Windows Terminal installed: its console host hands each console over.", |ui| {
-        ui.add_enabled_ui(can, |ui| toggle(ui, &mut on, title)).inner
-    });
-    let line = if busy {
+    let handoff_on = state.is_shellman();
+    let can = !busy && exe.is_some() && (st.terminal.wt_installed || handoff_on);
+    let handoff_line = if busy {
         "Changing it\u{2026}".to_owned()
     } else if exe.is_none() {
         "shellman-terminal.exe is not beside Settings, so this cannot change here.".to_owned()
-    } else if !v.wt_installed && !on {
+    } else if !st.terminal.wt_installed && !handoff_on {
         format!("{} Windows Terminal is not installed.", state.describe())
     } else {
-        state.describe()
+        state.describe().to_owned()
     };
-    page::row_with(ui, |ui| {
-        ui.add(egui::Label::new(theme::muted(line).size(12.5)).wrap());
-        if let Some(note) = &v.note {
-            ui.add(egui::Label::new(egui::RichText::new(note).size(12.5).color(theme::colors().danger_text)).wrap());
-        }
-    });
-    if resp.changed() {
-        if let Some(exe) = exe {
-            let (tx, rx) = channel();
-            let ctx = ui.ctx().clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(handoff::switch(&exe, on));
-                ctx.request_repaint();
-            });
-            v.switching = Some(rx);
-            v.note = None;
-        }
+
+    let view_ho = view.clone();
+    open_rows.push(
+        page::row(
+            "Use shellman Terminal for all console programs",
+            "Needs Windows Terminal installed: its console host hands each console over.",
+            page::toggle(
+                "term-console-handoff",
+                handoff_on,
+                !can,
+                &p,
+                move |next_on, _, cx| {
+                    let Some(exe) = shellman_core::terminal::shellman_exe() else {
+                        return;
+                    };
+                    let (tx, rx) = channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(handoff::switch(&exe, next_on));
+                    });
+                    view_ho.update(cx, |this, cx| {
+                        this.st.terminal.switching = Some(rx);
+                        this.st.terminal.note = None;
+                        cx.notify();
+                    });
+                },
+            ),
+            &p,
+        )
+        .into_any_element(),
+    );
+    open_rows.push(page::muted_row(&handoff_line, &p));
+    if let Some(note) = &st.terminal.note {
+        open_rows.push(page::note_row(note, Some(false), &p));
     }
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(page::group("Profile and font", vec![prof_row, font_fam_row, size_row, colours_row], &p))
+        .child(page::group("History and behaviour", vec![history_row, copy_row, new_inst_row], &p))
+        .child(page::group("Opening Terminal", open_rows, &p))
+        .into_any_element()
 }
 
 /// 100000 as "100 000".
@@ -306,7 +443,6 @@ fn group_digits(n: u64) -> String {
     }
     out
 }
-
 
 #[cfg(test)]
 mod tests {

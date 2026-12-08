@@ -6,8 +6,8 @@ use super::kit::GAP;
 use egui::{Margin, Ui, Vec2};
 use shellman_ui::glass::Island;
 
-/// Corner radius of an island, in points.
-pub const RADIUS: f32 = shellman_ui::theme::shape::ISLAND;
+/// Corner radius of an island, in points (Glasshouse 28 pt Quick Settings panel).
+pub const RADIUS: f32 = shellman_ui::theme::shape::SHELL_PANEL;
 /// The space between stacked islands, in points.
 pub const SPACING: f32 = 12.0;
 

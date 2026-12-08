@@ -9,14 +9,15 @@
 mod atlas;
 mod boxdraw;
 mod color;
-mod gpu;
+pub mod gpui_paint;
 
 pub use atlas::Metrics;
-use egui_glow::glow;
-use gpu::{Gpu, OVER_PER_COL};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
+
+/// Slots per row in the overlay buffer, per column.
+const OVER_PER_COL: usize = 2;
 
 /// Cell flags.
 pub const BOLD: u8 = 1;
@@ -126,6 +127,7 @@ struct GlyphInst {
 }
 
 /// One changed row's instances, each list exactly as long as the row's slots.
+#[allow(dead_code)]
 struct RowUpdate {
     index: usize,
     bg: Vec<RectInst>,
@@ -148,12 +150,9 @@ struct Update {
     pages: Option<(i32, i32)>,
 }
 
-/// The GPU side, shared with the paint callback (which egui needs to be `Send + Sync`).
 #[derive(Default)]
 struct Shared {
     update: Update,
-    gpu: Option<Gpu>,
-    failed: bool,
     /// The GPU's largest texture side, once known (0 before).
     max_texture: i32,
 }
@@ -232,6 +231,19 @@ impl Renderer {
     /// The font size in pixels it draws at.
     pub fn px(&self) -> f32 {
         self.px
+    }
+
+    pub fn family(&self) -> &str {
+        &self.atlas.resolved_family
+    }
+
+    pub fn row_hash_of(frame: &Frame, r: usize) -> u64 {
+        row_hash(frame, r)
+    }
+
+    /// Drops buffered OpenGL-style row updates when painting directly via GPUI.
+    pub fn clear_pending_gpu(&self) {
+        self.shared.lock().unwrap().update = Update::default();
     }
 
 
@@ -456,42 +468,6 @@ impl Renderer {
         over.truncate(cols * OVER_PER_COL);
         over.resize(cols * OVER_PER_COL, RectInst::default());
         RowUpdate { index: r, bg, glyphs, over, emoji }
-    }
-
-    /// The paint callback that draws the grid into `rect` (which should be whole pixels).
-    pub fn paint(&self, rect: egui::Rect) -> egui::PaintCallback {
-        let shared = self.shared.clone();
-        egui::PaintCallback {
-            rect,
-            callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
-                let gl = painter.gl();
-                let mut shared = shared.lock().unwrap();
-                let shared = &mut *shared;
-                if shared.gpu.is_none() && !shared.failed {
-                    match Gpu::new(gl) {
-                        Ok(gpu) => {
-                            shared.max_texture = gpu.max_texture();
-                            shared.gpu = Some(gpu);
-                        }
-                        Err(e) => {
-                            eprintln!("terminal: the grid renderer could not start: {e}");
-                            shared.failed = true;
-                        }
-                    }
-                }
-                let Some(gpu) = shared.gpu.as_mut() else { return };
-                gpu.apply(gl, &mut shared.update);
-                let view = info.viewport_in_pixels();
-                gpu.draw(gl, [view.width_px as f32, view.height_px as f32]);
-            })),
-        }
-    }
-
-    /// Free the GPU objects (the GL context is going away).
-    pub fn destroy(&self, gl: &glow::Context) {
-        if let Some(gpu) = self.shared.lock().unwrap().gpu.take() {
-            gpu.destroy(gl);
-        }
     }
 }
 

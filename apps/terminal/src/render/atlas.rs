@@ -66,6 +66,7 @@ pub struct Metrics {
 }
 
 /// A rectangle of the atlas to send to the GPU: x, y, w, h and one byte per pixel.
+#[allow(dead_code)]
 pub struct Upload {
     pub x: i32,
     pub y: i32,
@@ -83,6 +84,7 @@ pub struct Atlas {
     raster: Rasterizer,
     fonts: [FontKey; STYLES],
     size: Size,
+    pub resolved_family: String,
     pub metrics: Metrics,
     glyphs: HashMap<(char, u8), Glyph>,
     /// Shelf packing: where the next glyph goes, and the current shelf's height.
@@ -134,6 +136,7 @@ impl Atlas {
             raster,
             fonts: [regular, bold, italic, bold_italic],
             size,
+            resolved_family: family.to_owned(),
             metrics,
             glyphs: HashMap::new(),
             cursor: (PAD, PAD),

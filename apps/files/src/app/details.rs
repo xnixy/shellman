@@ -84,7 +84,7 @@ pub(crate) struct Details {
 impl Details {
     /// Ask about `items` when they are not what was last asked about. Cheap when nothing
     /// changed, so it is called every frame.
-    pub(crate) fn want(&mut self, items: Vec<(PathBuf, bool)>, tx: &Sender<Msg>, ctx: &egui::Context) {
+    pub(crate) fn want(&mut self, items: Vec<(PathBuf, bool)>, tx: &Sender<Msg>) {
         let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
         if self.asked.as_ref().is_some_and(|(p, _)| *p == paths) {
             return;
@@ -103,10 +103,9 @@ impl Details {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(cancel.clone());
-        let (tx, ctx) = (tx.clone(), ctx.clone());
+        let tx = tx.clone();
         std::thread::spawn(move || read(gen, &items, &cancel, &|r| {
             let _ = tx.send(Msg::Details(r));
-            ctx.request_repaint();
         }));
     }
 

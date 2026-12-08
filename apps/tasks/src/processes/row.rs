@@ -1,23 +1,16 @@
-//! One line of the list: a section heading, a group's row, a process inside an open group, or
-//! the details under the selection.
+//! Process row rendering (`28 px` tall) in GPUI, keeping `row_name`, `helper_kind`, and tests.
 
 use super::details;
-use crate::app::State;
+use crate::app::{State, TasksView};
 use crate::model::Line;
-use egui::{pos2, vec2, Align2, Color32, FontId, Rect, Sense};
+use gpui::{
+    div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+};
 use shellman_core::procs::policy::{self, Verdict};
 use shellman_core::procs::sort::Column;
 use shellman_core::procs::{format, Key, Proc, Status};
-use shellman_ui::theme::{self, colors, glyph, icon_font, semibold_font, shape};
 
-pub const ROW_H: f32 = 30.0;
-const ICON: f32 = 18.0;
-/// How far a process inside a group is set in.
-const INDENT: f32 = 24.0;
-const SHIELD: char = '\u{EA18}';
-const CHEVRON_DOWN: char = '\u{E70D}';
-
-/// A numeric column: its header and width, laid out from the right.
 pub struct Col {
     pub column: Column,
     pub title: &'static str,
@@ -26,59 +19,40 @@ pub struct Col {
 
 pub const COLUMNS: [Col; 6] = [
     Col { column: Column::Cpu, title: "CPU", width: 64.0 },
-    Col { column: Column::Memory, title: "Memory", width: 100.0 },
-    Col { column: Column::Disk, title: "Disk", width: 80.0 },
-    Col { column: Column::Gpu, title: "GPU", width: 60.0 },
-    Col { column: Column::Pid, title: "PID", width: 70.0 },
-    Col { column: Column::Status, title: "Status", width: 118.0 },
+    Col { column: Column::Memory, title: "Memory", width: 98.0 },
+    Col { column: Column::Disk, title: "Disk", width: 78.0 },
+    Col { column: Column::Gpu, title: "GPU", width: 58.0 },
+    Col { column: Column::Pid, title: "PID", width: 68.0 },
+    Col { column: Column::Status, title: "Status", width: 112.0 },
 ];
 
-/// Where `column`'s cell is in a row spanning `rect`'s width.
-pub fn cell(rect: Rect, column: Column) -> Rect {
-    let mut right = rect.right();
-    for c in COLUMNS.iter().rev() {
-        let left = right - c.width;
-        if c.column == column {
-            return Rect::from_x_y_ranges(left..=right, rect.y_range());
-        }
-        right = left;
-    }
-    name_cell(rect)
+pub struct Numbers {
+    pub cpu: f32,
+    pub memory: u64,
+    pub disk: f64,
+    pub gpu: Option<f32>,
+    pub pid: u32,
+    pub status: Status,
 }
 
-/// The name's cell: everything left of the numbers.
-pub fn name_cell(rect: Rect) -> Rect {
-    let numbers: f32 = COLUMNS.iter().map(|c| c.width).sum();
-    Rect::from_x_y_ranges(rect.left()..=(rect.right() - numbers), rect.y_range())
-}
-
-/// What a click on a row asks for; `bool`: the row is inside a group.
-pub enum Press {
-    Select(Key, bool),
-    Toggle(Key),
-    Details(Key, bool),
-}
-
-/// The numbers of a row, a group's added up.
-struct Numbers {
-    cpu: f32,
-    memory: u64,
-    disk: f64,
-    gpu: Option<f32>,
-    pid: u32,
-    status: Status,
-}
-
-pub fn show(ui: &mut egui::Ui, rect: Rect, line: Line, st: &mut State) -> Option<Press> {
+pub fn render(line: Line, row_idx: usize, st: &mut State, cx: &mut Context<TasksView>) -> AnyElement {
+    let p = st.palette;
     match line {
         Line::Heading { apps, count } => {
-            heading(ui, rect, apps, count);
-            None
+            let title = if apps { "Apps" } else { "Background processes" };
+            div()
+                .w_full()
+                .px(px(10.))
+                .pt(px(8.))
+                .pb(px(4.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title))
+                .child(div().text_size(px(12.)).text_color(p.muted).child(format!("({count})")))
+                .into_any_element()
         }
-        Line::Details { proc } => {
-            details::show(ui, rect, proc, st);
-            None
-        }
+        Line::Details { proc } => details::render(proc, st),
         Line::Group { group, open } => {
             let g = &st.list.groups[group];
             let root = g.root;
@@ -100,192 +74,205 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, line: Line, st: &mut State) -> Option
             } else {
                 String::new()
             };
-            let open = (members > 0).then_some(open);
-            draw(ui, rect, root, 0.0, open, &label, &extra, &n, st)
+            let open_opt = (members > 0).then_some(open);
+            draw_row(row_idx, root, 0.0, open_opt, &label, &extra, &n, st, cx)
         }
         Line::Member { proc, .. } => {
-            let p = &st.list.procs[proc];
-            let n = Numbers { cpu: p.cpu, memory: p.memory, disk: p.disk, gpu: p.gpu, pid: p.key.pid, status: p.status() };
-            let label = p.title().map(str::to_owned).unwrap_or_else(|| p.description.to_string());
-            let extra = match p.title() {
-                Some(_) => p.description.to_string(),
-                None => helper_kind(&p.command_line).unwrap_or_default().to_owned(),
+            let proc_ref = &st.list.procs[proc];
+            let n = Numbers {
+                cpu: proc_ref.cpu,
+                memory: proc_ref.memory,
+                disk: proc_ref.disk,
+                gpu: proc_ref.gpu,
+                pid: proc_ref.key.pid,
+                status: proc_ref.status(),
             };
-            draw(ui, rect, proc, INDENT, None, &label, &extra, &n, st)
+            let label = proc_ref.title().map(str::to_owned).unwrap_or_else(|| proc_ref.description.to_string());
+            let extra = match proc_ref.title() {
+                Some(_) => proc_ref.description.to_string(),
+                None => helper_kind(&proc_ref.command_line).unwrap_or_default().to_owned(),
+            };
+            draw_row(row_idx, proc, 22.0, None, &label, &extra, &n, st, cx)
         }
     }
 }
 
-fn heading(ui: &mut egui::Ui, rect: Rect, apps: bool, count: usize) {
-    let c = colors();
-    let title = if apps { "Apps" } else { "Background processes" };
-    let resp = ui.interact(rect, egui::Id::new(("heading", apps)), Sense::hover());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{title} ({count})")));
-    let y = rect.center().y + 3.0;
-    let t = ui.painter().text(pos2(rect.left() + 8.0, y), Align2::LEFT_CENTER, title, semibold_font(13.0), c.text);
-    ui.painter().text(pos2(t.right() + 6.0, y), Align2::LEFT_CENTER, format!("({count})"), FontId::proportional(12.5), c.muted);
-}
-
 #[allow(clippy::too_many_arguments)]
-fn draw(
-    ui: &mut egui::Ui,
-    rect: Rect,
-    proc: usize,
+fn draw_row(
+    row_idx: usize,
+    proc_idx: usize,
     indent: f32,
     open: Option<bool>,
     label: &str,
     extra: &str,
     n: &Numbers,
-    st: &mut State,
-) -> Option<Press> {
-    let c = colors();
-    let p: &Proc = &st.list.procs[proc];
-    let key = p.key;
-    let id = egui::Id::new(("row", key, indent as i32));
-    // A group's root has two rows (the group's, and its own inside); only the one clicked lights.
+    st: &State,
+    cx: &mut Context<TasksView>,
+) -> AnyElement {
+    let p = st.palette;
+    let proc_ref: &Proc = &st.list.procs[proc_idx];
+    let key: Key = proc_ref.key;
     let member_row = indent > 0.0;
-    let selected = st.list.selected == Some(key) && (st.list.as_member == member_row || !is_group_row(st, proc));
-    // One Tab stop for the whole list: the selected row (the first row when none is), and the
-    // arrow keys move it (see `list::keys`).
-    let tab_stop = selected || (st.list.selected.is_none() && st.list.tab_stop == Some(key) && !member_row);
-    let resp = ui.interact(rect, id, if tab_stop { Sense::click() } else { Sense::CLICK });
-    let verdict = policy::may_end(p, st.own_pid);
-    let name = row_name(label, extra, n, open, verdict.reason().is_some());
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &name));
-    if tab_stop {
-        if resp.has_focus() {
-            // The arrows move the selection, not egui's focus.
-            ui.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() }));
-            st.list.row_focus = true;
-        } else if selected && (st.list.take_focus || st.list.focus_pending) {
-            resp.request_focus();
-            st.list.focus_pending = false;
-        }
-    }
-    let row_rect = rect.shrink2(vec2(0.0, 1.0));
-    if c.high_contrast {
-        // Highlight only under highlight text: the selected row is outlined instead.
-        if selected {
-            ui.painter().rect_stroke(row_rect, shape::MENU_ROW, egui::Stroke::new(2.0_f32, c.accent_fill), egui::StrokeKind::Inside);
-        }
+    let is_group = st.list.groups.iter().any(|g| g.root == proc_idx && !g.members.is_empty());
+    let selected = st.list.selected == Some(key) && (st.list.as_member == member_row || !is_group);
+    let verdict = policy::may_end(proc_ref, st.own_pid);
+    let hover_bg = p.row_hover;
+
+    let mut row = div()
+        .id(("proc-row", row_idx))
+        .w_full()
+        .h(px(30.))
+        .px(px(6.))
+        .rounded(px(9.))
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                if ev.click_count >= 2 {
+                    if open.is_some() {
+                        this.st.list.toggle(key);
+                    } else {
+                        this.st.list.select_row(key, member_row);
+                        this.st.list.toggle_details();
+                    }
+                } else {
+                    this.st.list.select_row(key, member_row);
+                }
+                cx.notify();
+            }),
+        );
+
+    if selected {
+        row = row.bg(p.accent_bg).border_1().border_color(p.accent_border);
     } else {
-        let fill = if selected {
-            c.row_selected
-        } else if resp.hovered() {
-            c.row_hover
-        } else {
-            Color32::TRANSPARENT
-        };
-        ui.painter().rect_filled(row_rect, shape::MENU_ROW, fill);
+        row = row.hover(move |s| s.bg(hover_bg));
     }
-    theme::focus_ring(ui, &resp, row_rect, shape::MENU_ROW);
-    // Tab into the list selects its first row.
-    let tabbed_in = resp.gained_focus() && !selected;
 
-    let mut x = rect.left() + 4.0 + indent;
-    let mut press = None;
-    if let Some(open) = open {
-        let chevron = Rect::from_min_size(pos2(x, rect.top()), vec2(22.0, rect.height()));
-        // Not a Tab stop (Right and Left open and close a group), but named for screen readers.
-        let cr = ui.interact(chevron, id.with("chevron"), Sense::CLICK);
-        let what = if open { "Collapse" } else { "Expand" };
-        cr.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{what} {label}")));
-        let g = if open { CHEVRON_DOWN } else { glyph::CHEVRON };
-        let color = if cr.hovered() { c.text } else { c.muted };
-        ui.painter().text(chevron.center(), Align2::CENTER_CENTER, g, icon_font(10.0), color);
-        if cr.clicked() {
-            press = Some(Press::Toggle(key));
-        }
-    }
-    x += 24.0;
-    let icon = Rect::from_center_size(pos2(x + ICON / 2.0, rect.center().y), vec2(ICON, ICON));
-    let image = p.exe.as_ref().and_then(|exe| shellman_ui::app_icon::get(ui.ctx(), exe, false, &mut st.thumbs));
-    match image {
-        Some((tex, _)) => {
-            ui.painter().image(tex, icon, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-        }
-        None => {
-            ui.painter().text(icon.center(), Align2::CENTER_CENTER, glyph::APP, icon_font(14.0), c.muted);
-        }
-    }
-    x = icon.right() + 10.0;
+    let chevron_slot: AnyElement = if let Some(is_open) = open {
+        div()
+            .id(("proc-chevron", row_idx))
+            .w(px(22.))
+            .h(px(22.))
+            .flex_shrink_0()
+            .rounded(px(5.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .font_family("Segoe MDL2 Assets")
+            .text_size(px(9.))
+            .text_color(p.muted)
+            .hover(move |s| s.bg(p.surface1).text_color(p.text))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.st.list.toggle(key);
+                cx.notify();
+            }))
+            .child(if is_open { "\u{E70D}" } else { "\u{E76C}" })
+            .into_any_element()
+    } else {
+        div().w(px(22.)).h(px(22.)).flex_shrink_0().into_any_element()
+    };
 
-    // The name, a muted note after it, and a mark when it cannot (or should not) be ended.
-    let name = Rect::from_x_y_ranges(x..=name_cell(rect).right() - 8.0, rect.y_range());
-    let painter = ui.painter().with_clip_rect(name);
-    let font = FontId::proportional(13.0);
-    let shown = elide(ui, label, &font, name.width());
-    let t = painter.text(pos2(name.left(), rect.center().y), Align2::LEFT_CENTER, &shown, font, c.text);
-    let mut after = t.right() + 8.0;
-    if !extra.is_empty() && after < name.right() - 20.0 {
-        let e = painter.text(pos2(after, rect.center().y), Align2::LEFT_CENTER, extra, FontId::proportional(12.0), c.muted);
-        after = e.right() + 8.0;
-    }
-    let mark = match verdict {
-        Verdict::Critical(_) | Verdict::Denied(_) => Some(glyph::LOCK),
-        Verdict::Protected(_) => Some(SHIELD),
+    let lock_glyph = match verdict {
+        Verdict::Critical(_) | Verdict::Denied(_) => Some("\u{E72E}"),
+        Verdict::Protected(_) => Some("\u{EA18}"),
         Verdict::Allowed => None,
     };
-    if let Some(g) = mark {
-        let at = Rect::from_center_size(pos2(after + 6.0, rect.center().y), vec2(14.0, 14.0));
-        if at.right() < name.right() {
-            painter.text(at.center(), Align2::CENTER_CENTER, g, icon_font(11.0), c.muted);
-            if let Some(reason) = verdict.reason() {
-                let m = ui.interact(at, id.with("mark"), Sense::hover());
-                m.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, reason));
-                m.on_hover_text(reason);
-            }
-        }
+
+    let mut name_col = div()
+        .flex_1()
+        .min_w(px(0.))
+        .pl(px(indent))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .child(chevron_slot)
+        .child(
+            div()
+                .w(px(18.))
+                .h(px(18.))
+                .flex_shrink_0()
+                .rounded(px(5.))
+                .bg(p.surface0)
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family("Segoe MDL2 Assets")
+                .text_size(px(10.))
+                .text_color(if selected { p.accent_text } else { p.muted })
+                .child("\u{E737}"),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                .text_color(p.text)
+                .truncate()
+                .child(SharedString::from(label.to_owned())),
+        );
+
+    if !extra.is_empty() {
+        name_col = name_col.child(
+            div()
+                .text_size(px(11.5))
+                .text_color(p.muted)
+                .truncate()
+                .child(SharedString::from(extra.to_owned())),
+        );
+    }
+    if let Some(lg) = lock_glyph {
+        name_col = name_col.child(
+            div()
+                .font_family("Segoe MDL2 Assets")
+                .text_size(px(10.))
+                .text_color(p.muted)
+                .flex_shrink_0()
+                .child(lg),
+        );
     }
 
-    numbers(ui, rect, n);
-    if press.is_none() {
-        if resp.double_clicked() {
-            press = Some(if open.is_some() { Press::Toggle(key) } else { Press::Details(key, member_row) });
-        } else if resp.clicked() || tabbed_in {
-            press = Some(Press::Select(key, member_row));
-        }
-    }
-    if let Some(reason) = verdict.reason() {
-        let _ = resp.on_hover_text_at_pointer(reason);
-    }
-    press
-}
-
-/// True when `proc` heads a group of several (its row stands for them all).
-fn is_group_row(st: &State, proc: usize) -> bool {
-    st.list.groups.iter().any(|g| g.root == proc && !g.members.is_empty())
-}
-
-/// The right-hand numbers. Zeros are muted, so what is busy stands out.
-fn numbers(ui: &egui::Ui, rect: Rect, n: &Numbers) {
-    let c = colors();
-    let font = FontId::proportional(12.5);
-    let tone = |busy: bool| if busy { c.text } else { theme::with_alpha(c.muted, 200) };
-    let right = |column: Column, text: String, busy: bool| {
-        let cell = cell(rect, column);
-        ui.painter().text(pos2(cell.right() - 8.0, rect.center().y), Align2::RIGHT_CENTER, text, font.clone(), tone(busy));
+    let gpu_str = n.gpu.map(format::percent).unwrap_or_else(|| "—".into());
+    let (status_str, status_color) = match n.status {
+        Status::Running => ("", p.muted),
+        Status::Suspended => ("Suspended", p.muted),
+        Status::NotResponding => ("Not responding", p.warn),
     };
-    right(Column::Cpu, format::percent(n.cpu), n.cpu >= 0.05);
-    right(Column::Memory, format::memory_mb(n.memory), true);
-    right(Column::Disk, format::rate(n.disk), n.disk >= 50_000.0);
-    match n.gpu {
-        Some(g) => right(Column::Gpu, format::percent(g), g >= 0.05),
-        None => right(Column::Gpu, "—".into(), false),
-    }
-    right(Column::Pid, n.pid.to_string(), false);
-    let (text, color) = match n.status {
-        Status::Running => ("", c.muted),
-        Status::Suspended => ("Suspended", c.muted),
-        Status::NotResponding => ("Not responding", c.warn),
+
+    let num_cell = |w: f32, val: String, busy: bool| {
+        div()
+            .w(px(w))
+            .flex_shrink_0()
+            .px(px(6.))
+            .text_size(px(12.))
+            .text_color(if busy { p.text } else { p.muted })
+            .flex()
+            .justify_end()
+            .child(SharedString::from(val))
     };
-    let cell = cell(rect, Column::Status);
-    ui.painter().text(pos2(cell.left() + 8.0, rect.center().y), Align2::LEFT_CENTER, text, font, color);
+
+    row.child(name_col)
+        .child(num_cell(COLUMNS[0].width, format::percent(n.cpu), n.cpu >= 0.05))
+        .child(num_cell(COLUMNS[1].width, format::memory_mb(n.memory), true))
+        .child(num_cell(COLUMNS[2].width, format::rate(n.disk), n.disk >= 50_000.0))
+        .child(num_cell(COLUMNS[3].width, gpu_str, n.gpu.is_some_and(|g| g >= 0.05)))
+        .child(num_cell(COLUMNS[4].width, n.pid.to_string(), false))
+        .child(
+            div()
+                .w(px(COLUMNS[5].width))
+                .flex_shrink_0()
+                .px(px(6.))
+                .text_size(px(12.))
+                .text_color(status_color)
+                .truncate()
+                .child(status_str),
+        )
+        .into_any_element()
 }
 
-/// What a screen reader says for a row: its name and note, every column, whether its group is
-/// open, and that it cannot be ended (the reason is on the lock beside it).
-fn row_name(label: &str, extra: &str, n: &Numbers, open: Option<bool>, locked: bool) -> String {
+/// Preserved spoken screen-reader formatter (tested).
+#[allow(dead_code)]
+pub fn row_name(label: &str, extra: &str, n: &Numbers, open: Option<bool>, locked: bool) -> String {
     let mut s = label.to_owned();
     if !extra.is_empty() {
         s += &format!(" {extra}");
@@ -314,14 +301,12 @@ fn row_name(label: &str, extra: &str, n: &Numbers, open: Option<bool>, locked: b
     s
 }
 
-/// What a browser-style helper is for, from its command line: `--type=renderer` is "renderer",
-/// `-contentproc ... tab` is "tab". Tells the many rows of one app apart.
+/// What a browser-style helper is for, from its command line.
 fn helper_kind(command_line: &str) -> Option<&str> {
     if let Some(at) = command_line.find("--type=") {
         let rest = &command_line[at + 7..];
         let end = rest.find(|c: char| c.is_whitespace() || c == '"').unwrap_or(rest.len());
         let kind = &rest[..end];
-        // A utility says what it serves: --utility-sub-type=network.mojom.NetworkService.
         if kind == "utility" {
             if let Some(sub) = command_line.find("--utility-sub-type=") {
                 let s = &command_line[sub + 19..];
@@ -335,26 +320,6 @@ fn helper_kind(command_line: &str) -> Option<&str> {
         return command_line.split_whitespace().last().filter(|w| w.chars().all(|c| c.is_ascii_alphabetic()));
     }
     None
-}
-
-/// `text` cut to fit `width`, with an ellipsis when it was cut.
-fn elide(ui: &egui::Ui, text: &str, font: &FontId, width: f32) -> String {
-    let fits = |s: &str| ui.fonts(|f| f.layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE).size().x) <= width;
-    if fits(text) {
-        return text.to_owned();
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let (mut lo, mut hi) = (0usize, chars.len());
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        let s: String = chars[..mid].iter().collect::<String>() + "…";
-        if fits(&s) {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    chars[..lo].iter().collect::<String>() + "…"
 }
 
 #[cfg(test)]

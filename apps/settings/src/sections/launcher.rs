@@ -1,23 +1,44 @@
-//! Launcher: the "most used" history.
+//! Launcher: clearing the history that decides which apps come up first.
 
+use crate::app::SettingsView;
 use crate::page;
 use crate::state::State;
+use gpui::{AnyElement, Context, Entity, IntoElement, Window};
 
-pub fn show(ui: &mut egui::Ui, st: &mut State) {
-    page::heading(ui, "Launcher", "What the launcher remembers.");
+pub fn show(
+    st: &mut State,
+    view: Entity<SettingsView>,
+    _window: &mut Window,
+    _cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let p = &st.palette;
+    let count = st.launcher.apps_used();
+    let detail = match count {
+        0 => "Nothing kept yet. Every app you open from the launcher counts towards its most used list.".to_owned(),
+        1 => "1 app in the most used list.".to_owned(),
+        n => format!("{n} apps in the most used list."),
+    };
+    let rows = vec![page::row(
+        "Most used history",
+        &detail,
+        page::action_button(
+            "clear-launcher-history",
+            "Clear history",
+            false,
+            false,
+            count > 0,
+            p,
+            move |_, cx| {
+                view.update(cx, |this, cx| {
+                    this.st.launcher.clear_history();
+                    this.st.save_launcher();
+                    cx.notify();
+                });
+            },
+        ),
+        p,
+    )
+    .into_any_element()];
 
-    page::group(ui, "Most used", |ui| {
-        let used = st.launcher.apps_used();
-        let line = match used {
-            0 => "Nothing yet: the launcher counts apps you start from it.".to_owned(),
-            1 => "1 app in the history.".to_owned(),
-            n => format!("{n} apps in the history."),
-        };
-        // The history is only the launcher's own count of its launches; nothing is read from Windows.
-        let cleared = page::row(ui, "Clear history", &line, |ui| ui.add_enabled(used > 0, egui::Button::new("Clear history")).clicked());
-        if cleared {
-            st.launcher.clear_history();
-            st.save_launcher();
-        }
-    });
+    page::group("", rows, p).into_any_element()
 }

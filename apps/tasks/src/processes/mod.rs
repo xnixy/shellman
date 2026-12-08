@@ -1,5 +1,5 @@
-//! The Processes page: the machine's summary on top, the list, and the command bar at the
-//! bottom for the selection, each a box on the sheet.
+//! The Processes page in GPUI: top summary tiles, sortable process table with inline
+//! details, and bottom command bar.
 
 mod details;
 mod list;
@@ -7,24 +7,22 @@ mod pill;
 mod row;
 mod summary;
 
+#[allow(unused_imports)]
 pub use list::header_name;
 
-use crate::app::{card_box, State, MARGIN};
-use egui::{pos2, Rect};
+use crate::app::{State, TasksView};
+use gpui::{div, px, AnyElement, Context, IntoElement, ParentElement, Styled};
 
-const SUMMARY_H: f32 = 100.0;
-const PILL_H: f32 = 52.0;
-
-pub fn show(ui: &mut egui::Ui, area: Rect, st: &mut State) {
-    let summary = Rect::from_min_max(area.min, pos2(area.right(), area.top() + SUMMARY_H));
-    let pill = Rect::from_min_max(pos2(area.left(), area.bottom() - PILL_H), area.max);
-    let list = Rect::from_min_max(pos2(area.left(), summary.bottom() + MARGIN), pos2(area.right(), pill.top() - MARGIN));
-    card_box(ui, summary);
-    summary::show(ui, summary, st);
-    if list.height() > 60.0 {
-        card_box(ui, list);
-        list::show(ui, list, st);
-    }
-    card_box(ui, pill);
-    pill::show(ui, pill, st);
+pub fn render(st: &mut State, cx: &mut Context<TasksView>) -> AnyElement {
+    div()
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .child(summary::render(st, cx))
+        .child(list::render(st, cx))
+        .child(pill::render(st, cx))
+        .into_any_element()
 }

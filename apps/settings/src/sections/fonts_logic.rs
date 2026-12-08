@@ -34,6 +34,7 @@ impl Tab {
     }
 
     /// `SHELLMAN_SYSFONT_TAB`, for opening straight onto a tab.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn from_word(word: &str) -> Option<Tab> {
         Tab::ALL.into_iter().find(|t| t.label().eq_ignore_ascii_case(word))
     }
@@ -58,6 +59,7 @@ pub fn order(families: &[Family], query: &str, in_use: Option<&str>) -> Vec<usiz
 }
 
 /// Which rows of `n` (each `stride` tall, the first at `top`) a clip rect reaches.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn visible_range(clip_top: f32, clip_bottom: f32, top: f32, stride: f32, n: usize) -> std::ops::Range<usize> {
     let first = (((clip_top - top) / stride).floor().max(0.0) as usize).min(n);
     let last = ((((clip_bottom - top) / stride).ceil().max(0.0) as usize) + 1).min(n);

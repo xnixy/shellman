@@ -63,6 +63,11 @@ fn track_color(light: bool) -> Color32 {
 /// A slider filling the width of `rect`, which should be about [`HEIGHT`] tall. `value` is the
 /// level to show; while the pointer is on it the pointer's level is shown and returned.
 pub fn thin_in(ui: &mut Ui, rect: Rect, id: Id, value: f32, enabled: bool) -> Out {
+    thin_in_colored(ui, rect, id, value, enabled, colors().accent_fill)
+}
+
+/// Like [`thin_in`], with an explicit active fill colour (e.g. `colors().text` for `@fg` sliders).
+pub fn thin_in_colored(ui: &mut Ui, rect: Rect, id: Id, value: f32, enabled: bool, active_fill: Color32) -> Out {
     let c = colors();
     let sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
     let response = ui.interact(rect, id, sense);
@@ -112,7 +117,7 @@ pub fn thin_in(ui: &mut Ui, rect: Rect, id: Id, value: f32, enabled: bool) -> Ou
         crate::theme::focus_ring(ui, &response, rect.shrink2(vec2(0.0, 3.0)), (HEIGHT - 6.0) / 2.0);
         return Out { value: picked, response, shown };
     }
-    let (fill_color, knob) = if enabled { (c.accent_fill, Color32::WHITE) } else { (with_alpha(c.muted, 120), Color32::from_gray(200)) };
+    let (fill_color, knob) = if enabled { (active_fill, Color32::WHITE) } else { (with_alpha(c.muted, 120), Color32::from_gray(200)) };
     p.rect_filled(track, round, track_color(c.light));
     p.rect_filled(fill, round, fill_color);
     // A soft shadow under the knob, and a hairline so a white knob still shows on a light page.

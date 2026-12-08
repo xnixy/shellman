@@ -5,7 +5,7 @@
 //! Leaves are numbered in reading order (left before right, top before bottom); that order is
 //! also the order panes are drawn in.
 
-use egui::{pos2, Rect};
+use crate::geom::{pos2, Rangef, Rect};
 
 /// Which way a split lays its two halves out.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -198,7 +198,7 @@ impl<T> Panes<T> {
 
     /// Set the ratio of the split at `path` from a point in its room (a divider dragged),
     /// keeping both halves at least the smallest size.
-    pub fn drag(&mut self, d: &Divider, at: egui::Pos2) {
+    pub fn drag(&mut self, d: &Divider, at: crate::geom::Pos2) {
         let (start, len, min, p) = match d.axis {
             Axis::Across => (d.room.left(), d.room.width(), MIN_W, at.x),
             Axis::Down => (d.room.top(), d.room.height(), MIN_H, at.y),
@@ -264,7 +264,7 @@ pub fn neighbour(panes: &[Rect], from: usize, dir: Dir) -> Option<usize> {
     best.map(|b| b.0)
 }
 
-fn span(a: egui::Rangef, b: egui::Rangef) -> f32 {
+fn span(a: Rangef, b: Rangef) -> f32 {
     a.max.min(b.max) - a.min.max(b.min)
 }
 
@@ -376,9 +376,10 @@ fn node_at<'a, T>(node: &'a mut Node<T>, path: &[bool]) -> Option<&'a mut Node<T
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geom::vec2;
 
     fn room() -> Rect {
-        Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(812.0, 412.0))
+        Rect::from_min_size(pos2(0.0, 0.0), vec2(812.0, 412.0))
     }
 
     fn names(p: &Panes<&'static str>) -> Vec<&'static str> {
@@ -468,7 +469,7 @@ mod tests {
 
     #[test]
     fn small_panes_are_not_split_and_dividers_stop_short() {
-        let narrow = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(200.0, 400.0));
+        let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 400.0));
         assert!(!Panes::<()>::can_split(narrow, Axis::Across));
         assert!(Panes::<()>::can_split(narrow, Axis::Down));
         assert_eq!(Panes::<()>::auto_axis(room()), Axis::Across);

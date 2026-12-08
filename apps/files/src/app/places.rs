@@ -2,24 +2,25 @@
 //! pane (OneDrive, Dropbox, iCloud, ...), with their own names and icons.
 
 use super::actions::Action;
-use super::tab::Loc;
+use super::menu::item;
+use super::popup::Entry;
 use super::rail::{Kind, Spot};
-use egui::{ColorImage, TextureHandle, TextureOptions};
-use shellman_ui::rail::{Icon, Row};
+use super::tab::Loc;
+use gpui::Image;
 use shellman_core::places::Place;
 use shellman_core::places_reg::{self, PlacesWatcher};
+use shellman_gpui::icons::image_from_rgba;
 use shellman_ui::theme::glyph;
-use super::menu::item;
-use shellman_ui::menu::popup::Entry;
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 
 /// The icon's size in points; the pixels asked for follow the screen's scale.
 const ICON_PT: f32 = 16.0;
 
 enum Slot {
     Pending,
-    Ready(TextureHandle),
+    Ready(Arc<Image>),
     /// The entry's own icon could not be loaded; the folder's shell icon stands in.
     Missing,
 }
@@ -32,26 +33,24 @@ pub(super) struct Registered {
     list: Vec<Place>,
     icons: HashMap<(String, i32), Slot>,
     ask: Sender<Request>,
-    done: Receiver<(String, i32, Option<ColorImage>)>,
+    done: Receiver<(String, i32, Option<(usize, usize, Vec<[u8; 4]>)>)>,
 }
 
 impl Registered {
-    pub(super) fn new(ctx: &egui::Context) -> Self {
+    pub(super) fn new() -> Self {
         let (ask, requests) = channel::<Request>();
         let (reply, done) = channel();
         // One worker: cloud folders' icons can be slow, and the UI must never wait for them.
-        let repaint = ctx.clone();
         std::thread::spawn(move || {
             for (id, spec, px) in requests {
-                let image = places_reg::load_icon(&spec, px);
+                let image = places_reg::load_icon_rgba(&spec, px);
                 if reply.send((id, px, image)).is_err() {
                     return;
                 }
-                repaint.request_repaint();
             }
         });
         Self {
-            watcher: PlacesWatcher::new(ctx.clone()),
+            watcher: PlacesWatcher::headless(),
             list: Vec::new(),
             icons: HashMap::new(),
             ask,
@@ -60,30 +59,40 @@ impl Registered {
     }
 
     /// Take what the watcher and the icon worker have for us.
-    pub(super) fn poll(&mut self, ctx: &egui::Context) {
+    pub(super) fn poll(&mut self) -> bool {
+        let mut any = false;
         if let Some(list) = self.watcher.poll() {
             self.list = list;
             self.icons.clear();
+            any = true;
         }
         while let Ok((id, px, image)) = self.done.try_recv() {
+            any = true;
             let slot = match image {
-                Some(mut img) => Slot::Ready(ctx.load_texture(
-                    format!("place:{id}:{px}"),
-                    {
-                        let width = img.size[0];
-                        mono(&mut img.pixels, width);
-                        img
-                    },
-                    TextureOptions::LINEAR,
-                )),
+                Some((width, height, mut pixels)) => {
+                    mono(&mut pixels, width);
+                    let mut straight = Vec::with_capacity(pixels.len() * 4);
+                    for [_, _, _, a] in pixels {
+                        if a == 0 {
+                            straight.extend_from_slice(&[0, 0, 0, 0]);
+                        } else {
+                            straight.extend_from_slice(&[255, 255, 255, a]);
+                        }
+                    }
+                    match image_from_rgba(width as u32, height as u32, &straight) {
+                        Some(img) => Slot::Ready(img),
+                        None => Slot::Missing,
+                    }
+                }
                 None => Slot::Missing,
             };
             self.icons.insert((id, px), slot);
         }
+        any
     }
 
     /// The entry's own icon, once loaded: None while it is loading or when it has none.
-    fn icon(&mut self, place: &Place, px: i32) -> Option<&TextureHandle> {
+    fn icon(&mut self, place: &Place, px: i32) -> Option<Arc<Image>> {
         let key = (place.id.clone(), px);
         if !self.icons.contains_key(&key) {
             match &place.icon {
@@ -97,7 +106,7 @@ impl Registered {
             }
         }
         match self.icons.get(&key) {
-            Some(Slot::Ready(t)) => Some(t),
+            Some(Slot::Ready(t)) => Some(t.clone()),
             _ => None,
         }
     }
@@ -115,13 +124,13 @@ impl Registered {
 /// flower on white (iCloud Photos), a dark logo on a light tile. The tile's own rim (a thin dark
 /// or light edge) is left out, so it never comes through as an empty square. A flat icon keeps
 /// its outline. `width`: pixels per row (the icon is `width` wide).
-fn mono(pixels: &mut [egui::Color32], width: usize) {
+fn mono(pixels: &mut [[u8; 4]], width: usize) {
     let width = width.max(1);
     let height = pixels.len() / width;
     // Colours are stored premultiplied; undo that so a soft edge is not read as dark.
-    let rgb = |c: &egui::Color32| {
-        let a = c.a().max(1) as f32;
-        [c.r() as f32 / a, c.g() as f32 / a, c.b() as f32 / a]
+    let rgb = |c: &[u8; 4]| {
+        let a = c[3].max(1) as f32;
+        [c[0] as f32 / a, c[1] as f32 / a, c[2] as f32 / a]
     };
     // Within `rim` pixels of the outside (a see-through pixel or the image's edge): the tile's rim.
     let rim = (width / 24).max(1) as isize;
@@ -130,11 +139,11 @@ fn mono(pixels: &mut [egui::Color32], width: usize) {
         (-rim..=rim).any(|dy| {
             (-rim..=rim).any(|dx| {
                 let (nx, ny) = (x + dx, y + dy);
-                nx < 0 || ny < 0 || nx >= width as isize || ny >= height as isize || pixels[ny as usize * width + nx as usize].a() < 200
+                nx < 0 || ny < 0 || nx >= width as isize || ny >= height as isize || pixels[ny as usize * width + nx as usize][3] < 200
             })
         })
     };
-    let inner: Vec<usize> = (0..pixels.len()).filter(|&i| pixels[i].a() >= 200 && !near_edge(i)).collect();
+    let inner: Vec<usize> = (0..pixels.len()).filter(|&i| pixels[i][3] >= 200 && !near_edge(i)).collect();
     // The tile's colour: the per-channel median of the inside.
     let median = |k: usize| {
         let mut v: Vec<f32> = inner.iter().map(|&i| rgb(&pixels[i])[k]).collect();
@@ -142,7 +151,7 @@ fn mono(pixels: &mut [egui::Color32], width: usize) {
         v.get(v.len() / 2).copied().unwrap_or(0.0)
     };
     let tile = [median(0), median(1), median(2)];
-    let dist = |c: &egui::Color32| {
+    let dist = |c: &[u8; 4]| {
         let p = rgb(c);
         ((p[0] - tile[0]).powi(2) + (p[1] - tile[1]).powi(2) + (p[2] - tile[2]).powi(2)).sqrt() / 3f32.sqrt()
     };
@@ -156,8 +165,8 @@ fn mono(pixels: &mut [egui::Color32], width: usize) {
         .map(|i| if flat { 1.0 } else if near_edge(i) { 0.0 } else { level(dist(&pixels[i])) })
         .collect();
     for (c, part) in pixels.iter_mut().zip(parts) {
-        let a = (c.a() as f32 * part).round() as u8;
-        *c = egui::Color32::from_rgba_premultiplied(a, a, a, a);
+        let a = (c[3] as f32 * part).round() as u8;
+        *c = [a, a, a, a];
     }
 }
 
@@ -179,6 +188,20 @@ fn is_hidden(hidden: &[String], id: &str) -> bool {
     hidden.iter().any(|h| h.eq_ignore_ascii_case(id))
 }
 
+pub(super) enum AppPlaceIcon {
+    Image(Arc<Image>),
+    Blank,
+    FolderGlyph,
+}
+
+pub(super) struct AppRailItem {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) tip: String,
+    pub(super) icon: AppPlaceIcon,
+    pub(super) spot: Spot,
+}
+
 impl super::FileMan {
     /// The apps' places the user has not hidden.
     pub(super) fn shown_apps(&self) -> Vec<Place> {
@@ -192,37 +215,39 @@ impl super::FileMan {
 
     /// The apps' places' rows on the rail, with their own icons: the app's, else the folder's
     /// shell icon, else a plain folder glyph (nothing while the app's icon is still loading).
-    pub(super) fn rail_apps(&mut self, ctx: &egui::Context) -> Vec<(Row<'static>, Spot)> {
-        let px = (ICON_PT * ctx.pixels_per_point()).round() as i32;
+    pub(super) fn rail_apps(&mut self, scale: f32) -> Vec<AppRailItem> {
+        let px = (ICON_PT * scale).round() as i32;
         let mut rows = Vec::new();
         for place in self.shown_apps() {
-            let own = self.apps.icon(&place, px).map(|t| t.id());
+            let own = self.apps.icon(&place, px);
             let pending = self.apps.icon_pending(&place, px);
-            let shell = if own.is_none() && !pending { self.thumbs.get(&place.target, false).map(|t| t.id()) } else { None };
-            // The textures are white masks (see `mono`): the rail tints them like its glyphs.
+            let shell = if own.is_none() && !pending { self.thumbs.get(&place.target, false) } else { None };
             let icon = match own.or(shell) {
-                Some(id) => Icon::Image(id),
-                None if pending => Icon::Blank,
-                None => Icon::Glyph(glyph::FOLDER_FILL),
+                Some(img) => AppPlaceIcon::Image(img),
+                None if pending => AppPlaceIcon::Blank,
+                None => AppPlaceIcon::FolderGlyph,
             };
             let tip = format!("{}\n{}", place.name, place.target.display());
-            let row = Row::new(format!("app:{}", place.id), icon, place.name.clone()).tip(tip);
-            rows.push((row, Spot { loc: Loc::Dir(place.target.clone()), kind: Kind::App(place.id.clone()) }));
+            rows.push(AppRailItem {
+                id: format!("app:{}", place.id),
+                name: place.name.clone(),
+                tip,
+                icon,
+                spot: Spot { loc: Loc::Dir(place.target.clone()), kind: Kind::App(place.id.clone()) },
+            });
         }
         rows
     }
-    /// The menu of the rail's empty part: it brings hidden places back.
-    pub(super) fn rail_background_menu(
-        &mut self,
-        resp: &egui::Response,
-    ) {
+
+    /// Entries for the rail's empty-area context menu: bring hidden places back.
+    pub(super) fn rail_background_entries(&self) -> Vec<Entry<Action>> {
         let hidden: Vec<&Place> = self
             .apps
             .list
             .iter()
             .filter(|p| is_hidden(&self.settings.hidden_places, &p.id))
             .collect();
-        super::menu::on_right_click(resp, "rail-background", || hidden_entries(&hidden));
+        hidden_entries(&hidden)
     }
 
     pub(super) fn set_place_hidden(&mut self, id: &str, hidden: bool) {
@@ -249,7 +274,7 @@ mod tests {
     use super::*;
 
     /// An 8 x 8 icon: a `tile` square with a 1 px `rim`, and a 2 x 2 `figure` in the middle.
-    fn icon(tile: egui::Color32, rim: egui::Color32, figure: egui::Color32) -> Vec<egui::Color32> {
+    fn icon(tile: [u8; 4], rim: [u8; 4], figure: [u8; 4]) -> Vec<[u8; 4]> {
         (0..64)
             .map(|i| {
                 let (x, y) = (i % 8, i / 8);
@@ -264,36 +289,40 @@ mod tests {
             .collect()
     }
 
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+
+    const fn rgb(r: u8, g: u8, b: u8) -> [u8; 4] {
+        [r, g, b, 255]
+    }
+
     #[test]
     fn a_coloured_icon_becomes_a_white_mark_of_its_figure() {
-        use egui::Color32 as C;
         let (centre, tile) = (3 * 8 + 3, 2 * 8 + 2);
         // A white figure on a blue tile: the figure stays, the tile goes.
-        let mut px = icon(C::from_rgb(20, 90, 230), C::from_rgb(20, 90, 230), C::WHITE);
+        let mut px = icon(rgb(20, 90, 230), rgb(20, 90, 230), WHITE);
         mono(&mut px, 8);
-        assert_eq!(px[tile].a(), 0);
-        assert_eq!(px[centre], C::WHITE);
+        assert_eq!(px[tile][3], 0);
+        assert_eq!(px[centre], WHITE);
         // A dark figure on a light tile.
-        let mut px = icon(C::WHITE, C::WHITE, C::from_rgb(10, 10, 10));
+        let mut px = icon(WHITE, WHITE, rgb(10, 10, 10));
         mono(&mut px, 8);
-        assert_eq!(px[tile].a(), 0);
-        assert_eq!(px[centre], C::WHITE);
+        assert_eq!(px[tile][3], 0);
+        assert_eq!(px[centre], WHITE);
         // One flat colour keeps its shape.
-        let mut px = vec![C::from_rgb(200, 30, 30); 64];
+        let mut px = vec![rgb(200, 30, 30); 64];
         mono(&mut px, 8);
-        assert!(px.iter().all(|c| *c == C::WHITE));
+        assert!(px.iter().all(|c| *c == WHITE));
     }
 
     /// iCloud Drive's icon: a blue cloud on a white tile with a thin near-black rim. The rim was
     /// the darkest thing in it and swallowed the cloud: an empty square came out.
     #[test]
     fn a_dark_rim_is_not_the_figure() {
-        use egui::Color32 as C;
-        let mut px = icon(C::WHITE, C::from_rgb(5, 5, 5), C::from_rgb(70, 150, 235));
+        let mut px = icon(WHITE, rgb(5, 5, 5), rgb(70, 150, 235));
         mono(&mut px, 8);
-        assert_eq!(px[3 * 8 + 3], C::WHITE, "the cloud stays");
-        assert_eq!(px[0].a(), 0, "the rim goes");
-        assert_eq!(px[2 * 8 + 2].a(), 0, "the tile goes");
+        assert_eq!(px[3 * 8 + 3], WHITE, "the cloud stays");
+        assert_eq!(px[0][3], 0, "the rim goes");
+        assert_eq!(px[2 * 8 + 2][3], 0, "the tile goes");
     }
 
     #[test]

@@ -3,7 +3,11 @@
 //! exe, where the terminal looks for it (`src/conpty.rs`).
 fn main() {
     println!("cargo:rerun-if-changed=../../assets/icons/shellman.ico");
-    winresource::WindowsResource::new().set_icon("../../assets/icons/shellman.ico").compile().unwrap();
+    let mut res = winresource::WindowsResource::new();
+    res.set_icon("../../assets/icons/shellman.ico");
+    shellman_buildinfo::apply(&mut res);
+    shellman_buildinfo::apply_gpui_manifest(&mut res);
+    res.compile().unwrap();
     bundle_conpty();
 }
 

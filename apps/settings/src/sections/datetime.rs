@@ -1,20 +1,16 @@
-//! Date, time & region: the time zone and its daylight saving switch, the 12 or 24 hour clock,
-//! the short and long date formats and the first day of the week. Windows is read on a worker
-//! when the page is shown and every change is written by a worker; the page then shows what
-//! Windows reports back. A refused write is said in one line. Setting the clock itself is not
-//! offered.
+//! Date, time & region: time zone and DST switch, 12/24 hour clock, short and long date formats,
+//! and first day of the week.
 
-use shellman_ui::menu::dropdown::dropdown;
+use crate::app::SettingsView;
 use crate::page;
 use crate::state::State;
+use gpui::{div, px, AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, Styled, Window};
 use shellman_core::system::region::{self, Current, Intl, Refused};
 use shellman_core::system::region_logic::{self as logic, Zone};
-use shellman_ui::theme;
-use shellman_ui::widgets::toggle;
+use shellman_gpui::TextField;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// All the page shows, read together.
 struct Data {
     zones: Vec<Zone>,
     current: Option<Current>,
@@ -40,14 +36,13 @@ enum Msg {
 
 type Write = Box<dyn FnOnce() -> Result<(), Refused> + Send>;
 
-/// The page's live state; it reads again each time the page is shown.
 #[derive(Default)]
 pub struct DateTimeView {
     data: Option<Data>,
     chan: Option<(Sender<Msg>, Receiver<Msg>)>,
     notice: Option<String>,
-    /// The zone list's search box.
-    filter: String,
+    filter_field: Option<Entity<TextField>>,
+    last_refresh: Option<Instant>,
 }
 
 impl DateTimeView {
@@ -55,154 +50,278 @@ impl DateTimeView {
         *self = Self::default();
     }
 
-    fn start(&mut self, ctx: &egui::Context) {
+    fn start(&mut self, cx: &mut Context<SettingsView>, palette: shellman_gpui::theme::Palette) {
         if self.chan.is_none() {
             self.chan = Some(channel());
-            self.spawn(ctx, None);
+            self.spawn(None);
+        }
+        if self.filter_field.is_none() {
+            self.filter_field = Some(cx.new(|cx| TextField::new("", "Filter time zones", palette, cx)));
         }
     }
 
-    /// Run `write` (if any) and then read everything again, on a worker.
-    fn spawn(&self, ctx: &egui::Context, write: Option<Write>) {
+    fn spawn(&mut self, write: Option<Write>) {
         let Some((tx, _)) = &self.chan else { return };
-        let (tx, ctx) = (tx.clone(), ctx.clone());
+        let tx = tx.clone();
+        self.last_refresh = Some(Instant::now());
         std::thread::spawn(move || {
             if let Some(Err(e)) = write.map(|w| w()) {
                 let _ = tx.send(Msg::Refused(e));
             }
             let _ = tx.send(Msg::Data(Box::new(read())));
-            ctx.request_repaint();
         });
     }
 
-    fn poll(&mut self) {
-        let Some((_, rx)) = &self.chan else { return };
-        while let Ok(m) = rx.try_recv() {
-            match m {
-                Msg::Data(d) => self.data = Some(*d),
-                Msg::Refused(e) => self.notice = Some(e.line()),
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
+        if let Some((_, rx)) = &self.chan {
+            while let Ok(m) = rx.try_recv() {
+                changed = true;
+                match m {
+                    Msg::Data(d) => self.data = Some(*d),
+                    Msg::Refused(e) => self.notice = Some(e.line()),
+                }
             }
         }
+        if self.last_refresh.is_some_and(|t| t.elapsed() >= Duration::from_secs(10)) {
+            self.spawn(None);
+        }
+        changed
     }
 
-    fn write(&mut self, ctx: &egui::Context, w: Write) {
+    fn write(&mut self, w: Write) {
         self.notice = None;
-        self.spawn(ctx, Some(w));
+        self.spawn(Some(w));
     }
 }
 
-pub fn show(ui: &mut egui::Ui, st: &mut State) {
-    page::heading(ui, "Date, time & region", "Your time zone, and how the time and date are written. Changes apply at once.");
-    let v = &mut st.datetime;
-    v.start(ui.ctx());
-    v.poll();
-    let Some(data) = v.data.take() else {
-        page::group(ui, "", |ui| {
-            page::row_with(ui, |ui| {
-                ui.label(theme::muted("Reading the time settings..."));
-            });
-        });
-        return;
+pub fn show(
+    st: &mut State,
+    view: Entity<SettingsView>,
+    _window: &mut Window,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let p = st.palette;
+    st.datetime.start(cx, p);
+    st.datetime.poll();
+
+    let Some(data) = &st.datetime.data else {
+        return page::group("", vec![page::muted_row("Reading the time settings...", &p)], &p)
+            .into_any_element();
     };
-    let ctx = ui.ctx().clone();
-    page::group(ui, "Time zone", |ui| time_zone(ui, v, &ctx, &data));
-    page::group(ui, "Format", |ui| formats(ui, v, &ctx, &data));
-    // A refused write, said once for both groups.
-    if let Some(n) = &v.notice {
-        page::group(ui, "", |ui| {
-            page::row_with(ui, |ui| {
-                ui.add(egui::Label::new(theme::muted(n).size(12.5)).wrap());
-            });
-        });
-    }
-    v.data = Some(data);
-    ui.ctx().request_repaint_after(Duration::from_secs(10));
-}
 
-/// How wide a row's own control (a drop-down) is, at most.
-const CONTROL_W: f32 = 340.0;
-
-fn time_zone(ui: &mut egui::Ui, v: &mut DateTimeView, ctx: &egui::Context, data: &Data) {
     let now = &data.intl;
     let sample = format!("{}, {}", region::sample_time(&now.short_time), region::sample_date(&now.long_date));
-    page::row(ui, "Now", &sample, |_| {});
+
     let current = data.current.as_ref();
     let shown = current
         .and_then(|c| data.zones.iter().find(|z| z.key == c.key))
         .map(|z| z.display.clone())
         .unwrap_or_else(|| "Unknown time zone".to_owned());
-    let mut pick = None;
-    let label = format!("Time zone: {shown}");
-    page::row(ui, "Time zone", "", |ui| {
-        let out = egui::ComboBox::from_id_salt("tz").width(CONTROL_W.min(ui.available_width() * 0.6)).selected_text(shown).height(360.0).show_ui(ui, |ui| {
-            let filter = ui.add(egui::TextEdit::singleline(&mut v.filter).hint_text("Filter").desired_width(f32::INFINITY));
-            shellman_ui::widgets::name_field(&filter, "Filter time zones", Some(&v.filter));
-            let q = v.filter.trim().to_lowercase();
-            for z in data.zones.iter().filter(|z| q.is_empty() || z.display.to_lowercase().contains(&q)) {
-                let on = current.is_some_and(|c| c.key == z.key);
-                if ui.selectable_label(on, &z.display).clicked() && !on {
-                    pick = Some(z.key.clone());
-                }
-            }
-        });
-        out.response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, label.clone()));
-    });
-    if let Some(key) = pick {
-        v.filter.clear();
-        v.write(ctx, Box::new(move || region::set_zone(&key)));
-    }
+
+    let filter_entity = st.datetime.filter_field.clone().unwrap();
+    let q = filter_entity.read(cx).text().trim().to_lowercase();
+    let matching: Vec<Zone> = data
+        .zones
+        .iter()
+        .filter(|z| q.is_empty() || z.display.to_lowercase().contains(&q))
+        .cloned()
+        .collect();
+    let tz_items: Vec<(String, bool)> = matching
+        .iter()
+        .map(|z| (z.display.clone(), current.is_some_and(|c| c.key == z.key)))
+        .collect();
+    let tz_keys: Vec<String> = matching.into_iter().map(|z| z.key).collect();
+
+    let v_tz = view.clone();
+    let f_tz = filter_entity.clone();
+    let tz_dd = page::dropdown(
+        "dt-tz-dd",
+        "dt-tz",
+        st.open_dropdown.as_deref(),
+        320.0,
+        &shown,
+        tz_items,
+        &p,
+        v_tz.clone(),
+        move |idx, _, cx| {
+            let Some(key) = tz_keys.get(idx).cloned() else {
+                return;
+            };
+            f_tz.update(cx, |f, cx| f.set_text("", cx));
+            v_tz.update(cx, |this, cx| {
+                this.st.datetime.write(Box::new(move || region::set_zone(&key)));
+                cx.notify();
+            });
+        },
+    );
+
+    let mut tz_rows: Vec<AnyElement> = vec![
+        page::row("Now", &sample, div(), &p).into_any_element(),
+        page::row(
+            "Time zone",
+            "",
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(div().w(px(150.)).child(filter_entity))
+                .child(tz_dd),
+            &p,
+        )
+        .into_any_element(),
+    ];
+
     if let Some(c) = current.filter(|c| c.observes_dst) {
-        let mut on = !c.dst_disabled;
-        let title = "Adjust for daylight saving time automatically";
-        if page::row(ui, title, "", |ui| toggle(ui, &mut on, title)).changed() {
-            v.write(ctx, Box::new(move || region::set_dst_adjust(on)));
-        }
+        let on = !c.dst_disabled;
+        let v_dst = view.clone();
+        tz_rows.push(
+            page::row(
+                "Adjust for daylight saving time automatically",
+                "",
+                page::toggle("dt-dst-tog", on, false, &p, move |next_on, _, cx| {
+                    v_dst.update(cx, |this, cx| {
+                        this.st.datetime.write(Box::new(move || region::set_dst_adjust(next_on)));
+                        cx.notify();
+                    });
+                }),
+                &p,
+            )
+            .into_any_element(),
+        );
     }
-}
 
-fn formats(ui: &mut egui::Ui, v: &mut DateTimeView, ctx: &egui::Context, data: &Data) {
+    // Formats
     let intl = &data.intl;
-    let mut h24 = intl.is_24h();
-    let title = "Use a 24-hour clock";
-    let detail = format!("Shown as {}", region::sample_time(&intl.long_time));
-    if page::row(ui, title, &detail, |ui| toggle(ui, &mut h24, title)).changed() {
-        v.write(ctx, Box::new(move || region::set_24h(h24)));
+    let h24 = intl.is_24h();
+    let detail_24h = format!("Shown as {}", region::sample_time(&intl.long_time));
+    let v_24 = view.clone();
+    let mut fmt_rows: Vec<AnyElement> = vec![page::row(
+        "Use a 24-hour clock",
+        &detail_24h,
+        page::toggle("dt-24h-tog", h24, false, &p, move |next_on, _, cx| {
+            v_24.update(cx, |this, cx| {
+                this.st.datetime.write(Box::new(move || region::set_24h(next_on)));
+                cx.notify();
+            });
+        }),
+        &p,
+    )
+    .into_any_element()];
+
+    fmt_rows.push(pattern_picker_row(
+        "dt-short-date",
+        "Short date",
+        &data.short_dates,
+        &intl.short_date,
+        st.open_dropdown.as_deref(),
+        &p,
+        view.clone(),
+        |pat| region::set_short_date(&pat),
+    ));
+    fmt_rows.push(pattern_picker_row(
+        "dt-long-date",
+        "Long date",
+        &data.long_dates,
+        &intl.long_date,
+        st.open_dropdown.as_deref(),
+        &p,
+        view.clone(),
+        |pat| region::set_long_date(&pat),
+    ));
+
+    let cur_day = intl.first_day;
+    let day_items: Vec<(String, bool)> = logic::DAYS
+        .iter()
+        .enumerate()
+        .map(|(n, name)| (name.to_string(), n as u32 == cur_day))
+        .collect();
+    let v_day = view;
+    fmt_rows.push(
+        page::row(
+            "First day of the week",
+            "",
+            page::dropdown(
+                "dt-first-day-dd",
+                "dt-first-day",
+                st.open_dropdown.as_deref(),
+                220.0,
+                logic::day_name(cur_day),
+                day_items,
+                &p,
+                v_day.clone(),
+                move |n, _, cx| {
+                    let day = n as u32;
+                    if day == cur_day {
+                        return;
+                    }
+                    v_day.update(cx, |this, cx| {
+                        this.st.datetime.write(Box::new(move || region::set_first_day(day)));
+                        cx.notify();
+                    });
+                },
+            ),
+            &p,
+        )
+        .into_any_element(),
+    );
+
+    let mut col = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(page::group("Time zone", tz_rows, &p))
+        .child(page::group("Format", fmt_rows, &p));
+
+    if let Some(n) = &st.datetime.notice {
+        col = col.child(page::group("", vec![page::note_row(n, Some(false), &p)], &p));
     }
-    if let Some(p) = pattern_picker(ui, "Short date", "short-date", &data.short_dates, &intl.short_date) {
-        v.write(ctx, Box::new(move || region::set_short_date(&p)));
-    }
-    if let Some(p) = pattern_picker(ui, "Long date", "long-date", &data.long_dates, &intl.long_date) {
-        v.write(ctx, Box::new(move || region::set_long_date(&p)));
-    }
-    let mut pick = None;
-    let rows: Vec<(String, bool)> = logic::DAYS.iter().enumerate().map(|(n, name)| (name.to_string(), n as u32 == intl.first_day)).collect();
-    let picked = page::row(ui, "First day of the week", "", |ui| dropdown(ui, "first-day", 220.0, logic::day_name(intl.first_day), &rows));
-    if let Some(n) = picked {
-        if n as u32 != intl.first_day {
-            pick = Some(n as u32);
-        }
-    }
-    if let Some(day) = pick {
-        v.write(ctx, Box::new(move || region::set_first_day(day)));
-    }
+
+    col.into_any_element()
 }
 
-/// A date pattern picker row; each entry is shown as today's date in that pattern. The current
-/// pattern is listed even when the locale does not offer it. Returns the pattern picked.
-fn pattern_picker(ui: &mut egui::Ui, title: &str, id: &str, offered: &[String], current: &str) -> Option<String> {
-    let mut list: Vec<&str> = offered.iter().map(String::as_str).collect();
-    if !current.is_empty() && !list.contains(&current) {
-        list.insert(0, current);
+fn pattern_picker_row(
+    key: &'static str,
+    title: &str,
+    offered: &[String],
+    current: &str,
+    open_dropdown: Option<&str>,
+    p: &shellman_gpui::theme::Palette,
+    view: Entity<SettingsView>,
+    write_fn: fn(String) -> Result<(), Refused>,
+) -> AnyElement {
+    let mut list: Vec<String> = offered.to_vec();
+    if !current.is_empty() && !list.iter().any(|s| s == current) {
+        list.insert(0, current.to_owned());
     }
-    let text = |p: &str| format!("{}    ({p})", region::sample_date(p));
-    let mut pick = None;
-    let rows: Vec<(String, bool)> = list.iter().map(|p| (text(p), *p == current)).collect();
-    let width = CONTROL_W.min(ui.available_width() * 0.6);
-    let picked = page::row(ui, title, "", |ui| dropdown(ui, id, width, &text(current), &rows));
-    if let Some(i) = picked {
-        if list[i] != current {
-            pick = Some(list[i].to_owned());
-        }
-    }
-    pick
+    let text = |pat: &str| format!("{}    ({pat})", region::sample_date(pat));
+    let shown = text(current);
+    let cur_owned = current.to_owned();
+    let items: Vec<(String, bool)> = list.iter().map(|pat| (text(pat), pat == &cur_owned)).collect();
+    page::row(
+        title,
+        "",
+        page::dropdown(
+            key,
+            key,
+            open_dropdown,
+            300.0,
+            &shown,
+            items,
+            p,
+            view.clone(),
+            move |idx, _, cx| {
+                let picked = list[idx].clone();
+                if picked == cur_owned {
+                    return;
+                }
+                view.update(cx, |this, cx| {
+                    this.st.datetime.write(Box::new(move || write_fn(picked)));
+                    cx.notify();
+                });
+            },
+        ),
+        p,
+    )
+    .into_any_element()
 }

@@ -1,9 +1,10 @@
 //! Tags in the window: the store kept by the app (saved whenever it changes), the small dots on
 //! cards and rows, and the rail's tag places, which list every item with a tag (`Loc::Tag`).
 
+use super::geom::{vec2, Pos2};
 use super::tab::Loc;
 use crate::tags::{Store, COLOURS, COUNT};
-use egui::{Color32, Painter, Pos2};
+use gpui::{div, px, AnyElement, IntoElement, ParentElement, Rgba, Styled};
 use std::path::{Path, PathBuf};
 
 /// The tags' names as last saved, for titles drawn far from the store (a tab's, the window's).
@@ -29,12 +30,18 @@ const DOT: f32 = 8.0;
 const DOT_GAP: f32 = 3.0;
 
 /// A tag's colour.
-pub(super) fn colour(i: usize) -> Color32 {
+pub(super) fn colour(i: usize) -> Rgba {
     let [r, g, b] = COLOURS[i.min(COUNT - 1)];
-    Color32::from_rgb(r, g, b)
+    Rgba {
+        r: r as f32 / 255.0,
+        g: g as f32 / 255.0,
+        b: b as f32 / 255.0,
+        a: 1.0,
+    }
 }
 
 /// How wide the dots for `mask` are, with room before them; 0 for none.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn dots_width(mask: u8) -> f32 {
     let n = mask.count_ones() as f32;
     if n == 0.0 {
@@ -44,21 +51,25 @@ pub(super) fn dots_width(mask: u8) -> f32 {
     }
 }
 
-/// The dots for `mask`, ending at `right` (or starting there, when not `from_right`), centred on
-/// its height.
-pub(super) fn paint_dots(p: &Painter, at: Pos2, mask: u8, from_right: bool) {
-    let n = mask.count_ones() as f32;
-    if n == 0.0 {
-        return;
+/// The dots for `mask`, laid out in a horizontal row.
+pub(super) fn render_dots(mask: u8) -> Option<AnyElement> {
+    if mask == 0 {
+        return None;
     }
-    let width = n * DOT + (n - 1.0) * DOT_GAP;
-    let mut x = if from_right { at.x - width } else { at.x };
+    let mut row = div().flex().items_center().gap(px(DOT_GAP));
     for i in 0..COUNT {
         if mask & (1 << i) != 0 {
-            p.circle_filled(egui::pos2(x + DOT / 2.0, at.y), DOT / 2.0, colour(i));
-            x += DOT + DOT_GAP;
+            row = row.child(
+                div()
+                    .w(px(DOT))
+                    .h(px(DOT))
+                    .rounded(px(DOT / 2.0))
+                    .bg(colour(i)),
+            );
         }
     }
+    let _ = (vec2 as fn(f32, f32) -> _, Pos2::ZERO);
+    Some(row.into_any_element())
 }
 
 /// The store, as the app keeps it: saved at once whenever it changes.
@@ -106,7 +117,7 @@ impl super::FileMan {
     }
 
     /// Start a check that was asked for, when none is running and the last was long enough ago.
-    pub(super) fn run_tag_check(&mut self, ctx: &egui::Context) {
+    pub(super) fn run_tag_check(&mut self, now: f64) {
         let c = &mut self.tag_check;
         if !c.wanted || c.running {
             return;
@@ -115,10 +126,8 @@ impl super::FileMan {
             c.wanted = false;
             return;
         }
-        let now = ctx.input(|i| i.time);
         if let Some(last) = c.last {
             if now - last < CHECK_EVERY {
-                ctx.request_repaint_after(std::time::Duration::from_secs_f64(CHECK_EVERY - (now - last)));
                 return;
             }
         }
@@ -127,12 +136,11 @@ impl super::FileMan {
         c.last = Some(now);
         let items: Vec<(String, crate::tags::Item)> =
             self.tags.store.items.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let tx = self.tx.clone();
         std::thread::spawn(move || {
             use crate::tags::check;
             let results = check::run(items, &check::RealDisk);
             let _ = tx.send(super::Msg::TagCheck(results));
-            ctx.request_repaint();
         });
     }
 
@@ -191,16 +199,15 @@ impl super::FileMan {
         }
     }
 
-    /// Leave the tags' names, and which the selection has, where the right-click menu reads them.
-    pub(super) fn tag_menu_state(&self) {
+    /// The tags' names, and which the selection has, for the right-click menu.
+    pub(super) fn tag_menu_state(&self) -> Vec<(String, bool)> {
         let paths = self.selected_paths();
-        let state: Vec<(String, bool)> = (0..COUNT)
+        (0..COUNT)
             .map(|i| {
                 let on = !paths.is_empty() && paths.iter().all(|p| self.tags.mask(p) & (1 << i) != 0);
                 (self.tags.store.name(i).to_owned(), on)
             })
-            .collect();
-        self.ctx.data_mut(|d| d.insert_temp(egui::Id::new("tag_menu_state"), state));
+            .collect()
     }
 
     pub(super) fn tags_changed(&mut self) {
@@ -219,13 +226,17 @@ impl super::FileMan {
     }
 
     /// The tag places' rows on the rail: one dot per tag that is on anything (and the open one).
-    pub(super) fn rail_tags(&self, current: &Loc) -> Vec<(shellman_ui::rail::Row<'static>, super::rail::Spot)> {
+    pub(super) fn rail_tags(&self, current: &Loc) -> Vec<(String, Rgba, String, super::rail::Spot)> {
         let used = self.tags.store.used();
         (0..COUNT)
             .filter(|&i| used & (1 << i) != 0 || *current == Loc::Tag(i as u8))
             .map(|i| {
-                let row = shellman_ui::rail::Row::new(format!("tag:{i}"), shellman_ui::rail::Icon::Dot(colour(i)), self.tags.store.name(i).to_owned());
-                (row, super::rail::Spot { loc: Loc::Tag(i as u8), kind: super::rail::Kind::Tag })
+                (
+                    format!("tag:{i}"),
+                    colour(i),
+                    self.tags.store.name(i).to_owned(),
+                    super::rail::Spot { loc: Loc::Tag(i as u8), kind: super::rail::Kind::Tag },
+                )
             })
             .collect()
     }

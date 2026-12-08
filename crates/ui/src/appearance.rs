@@ -3,7 +3,7 @@
 
 use crate::fonts::{self, FontChoice};
 use crate::theme::window_style::{self, ThemeChoice, WindowStyle};
-use crate::theme::{self, AccentChoice};
+use crate::theme::{self, AccentChoice, CustomThemeColors};
 use serde::{Deserialize, Serialize};
 
 const NAME: &str = "appearance";
@@ -18,8 +18,11 @@ pub struct Appearance {
     /// How app windows are drawn: Frosted or No transparency (`window_style`; a saved Invisible
     /// reads as Frosted).
     pub window: WindowStyle,
-    /// Light, dark, or Windows' mode.
+    /// Light, dark, Windows' mode, or Custom hex tokens.
     pub theme: ThemeChoice,
+    /// User-defined hex colors used when `theme == ThemeChoice::Custom`.
+    #[serde(default, skip_serializing_if = "is_default_custom_theme")]
+    pub custom_theme: CustomThemeColors,
     /// The text font: the default, or an installed family by name.
     pub font: FontChoice,
     /// The default for every app's sidebar (see `rail`): icons only, or icons and names. Set in
@@ -61,6 +64,10 @@ impl Rails {
     }
 }
 
+fn is_default_custom_theme(c: &CustomThemeColors) -> bool {
+    *c == CustomThemeColors::default()
+}
+
 impl Default for Appearance {
     fn default() -> Self {
         Self {
@@ -68,6 +75,7 @@ impl Default for Appearance {
             glass: theme::DEFAULT_GLASS,
             window: WindowStyle::default(),
             theme: ThemeChoice::default(),
+            custom_theme: CustomThemeColors::default(),
             font: FontChoice::Default,
             rail_collapsed: false,
             rails: Rails::default(),
@@ -121,11 +129,21 @@ impl Appearance {
         shellman_core::config::save(NAME, self);
     }
 
+    /// Applies theme globals without an egui context (used by standalone GPUI windows).
+    pub fn apply_headless(&self) {
+        window_style::set_window_style(self.window);
+        window_style::set_theme_choice(self.theme);
+        theme::set_custom_theme(self.custom_theme);
+        theme::set_accent_color(self.accent.resolve());
+        theme::set_glass_amount(self.glass);
+    }
+
     /// Make the theme use this look.
     pub fn apply(&self, ctx: &egui::Context) {
         let _timing = shellman_core::timing::span("look: apply");
         window_style::set_window_style(self.window);
         window_style::set_theme_choice(self.theme);
+        theme::set_custom_theme(self.custom_theme);
         // The preview overrides (`SHELLMAN_THEME`) still win; see `env::preference`.
         let want = theme::env::preference();
         if ctx.options(|o| o.theme_preference) != want {

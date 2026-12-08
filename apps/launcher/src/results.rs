@@ -114,13 +114,13 @@ fn draw_row(
     // is kept for what is on). High contrast: a highlight outline around ordinary text, and a
     // text outline for hover.
     let ink = c.text;
-    let radius = shape::corner(shape::TILE);
-    let (soft, soft_hover, line) = soft_colors(c.light);
+    let radius = shape::corner(shape::SHELL_MENU_ROW);
+    let (soft, _, _) = soft_colors(c.light);
     if c.high_contrast && (selected || hovered) {
         let stroke = if selected { egui::Stroke::new(2.0_f32, c.row_selected) } else { egui::Stroke::new(1.0_f32, c.text) };
         p.rect_stroke(row, radius, stroke, egui::StrokeKind::Inside);
     } else if selected {
-        p.rect(row, radius, soft_hover, line, egui::StrokeKind::Inside);
+        p.rect(row, radius, c.accent_bg, egui::Stroke::new(1.0_f32, c.accent_border), egui::StrokeKind::Inside);
     } else if hovered {
         p.rect_filled(row, radius, soft);
     }

@@ -1,28 +1,34 @@
 /* shellman-look.css
  *
- * The ONLY file shellman needs to regenerate when the user changes their look.
- * Everything else (shellman-islands.css, shellman-popups.css) derives from these.
- *
- * --shellman-accent         accent fill: selected tab chip, focus ring, selection, primary buttons.
- *                           Default is shellman accent preset 5 (Blue, rgb(0 103 192)).
- * --shellman-on-accent      text/icon colour that sits on the accent.
- * --shellman-island-fill    the tint laid over the backdrop inside every island (base colour).
- * --shellman-island-opacity how much of that tint covers the backdrop, 0..1.
- *                           0.43 is the shellman glass setting 1.0 ("clearest"): the same
- *                           110/255 alpha shellman's own islands use. Raise it for a more solid look.
+ * Unified Glasshouse (43120c2) palette tokens for Firefox (non-island look).
+ * Overridden live at runtime when shellman-live.sys.mjs is installed.
  */
 
 :root {
-  --shellman-accent: #0067c0;
+  --shellman-accent: #1e66f5;
   --shellman-on-accent: #ffffff;
-  --shellman-island-opacity: 0.43;
-  /* dark: Glasshouse's near-black page (#07080a) with 2% of the accent mixed in */
-  --shellman-island-fill: #070a0e;
+  --shellman-island-opacity: 0.72;
+  /* dark: Glasshouse ground #0b0c0f / chrome #101216 */
+  --shellman-island-fill: #101216;
+  --gh-ground: #0b0c0f;
+  --gh-surface: #16191f;
+  --gh-surface-hover: #ffffff14;
+  --gh-border: #ffffff14;
+  --gh-border-soft: #ffffff0d;
+  --gh-text: #eef1f7;
+  --gh-muted: #98a0b2;
 }
 
 @media (prefers-color-scheme: light) {
   :root {
-    /* light: Glasshouse's off-white page (#f4f4f1) with 2% accent */
-    --shellman-island-fill: #f2f3f2;
+    --shellman-island-opacity: 0.80;
+    --shellman-island-fill: #f7f7f4;
+    --gh-ground: #f4f4f1;
+    --gh-surface: #ffffff;
+    --gh-surface-hover: #0000000c;
+    --gh-border: #00000017;
+    --gh-border-soft: #0000000d;
+    --gh-text: #1c1e26;
+    --gh-muted: #5c6070;
   }
 }

@@ -27,7 +27,7 @@ const ISLAND_MARGIN: f32 = 20.0;
 const PILL_H: f32 = 58.0;
 const PILL_PAD: f32 = 24.0;
 const GAP: f32 = 12.0;
-const ISLAND_RADIUS: f32 = shellman_ui::theme::shape::ISLAND;
+const ISLAND_RADIUS: f32 = shellman_ui::theme::shape::SHELL_PANEL;
 const LIST_PAD: f32 = 10.0;
 /// Room above the rows (and the last row's room below), and above the grid's first label.
 const RESULTS_PAD_TOP: f32 = 16.0;
@@ -322,7 +322,7 @@ impl Launcher {
             );
             // A key cap in Glasshouse's field fill (as it shows over the glass); outlined in high
             // contrast, which has no faint fills.
-            let radius = shellman_ui::theme::shape::corner(shellman_ui::theme::shape::FIELD);
+            let radius = shellman_ui::theme::shape::corner(shellman_ui::theme::shape::BADGE);
             if c.high_contrast {
                 ui.painter().rect_stroke(chip, radius, egui::Stroke::new(1.0_f32, c.muted), egui::StrokeKind::Inside);
             } else {

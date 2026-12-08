@@ -1,716 +1,222 @@
-/* shellman-islands.css: the browser window as floating glass islands.
+/* shellman-islands.css — Non-Island Glasshouse (43120c2) Firefox Chrome
  *
- * Layout (top to bottom, wallpaper visible in every gap):
- *   [ tab chips pill .......................... ] [ window buttons pill ]
- *   [ nav pill: back/fwd/reload  (URL pill)  extensions/menu           ]
- *   [ bookmarks pill, when shown ]
- *   [ rail ] [ sidebar island ] [ page island ]
- *
- * Colours come from shellman-look.css. Everything here only derives from those four variables.
+ * Clean unified browser chrome without floating island cutouts:
+ * - Unified Glasshouse dark (#0b0c0f / #101216) & light (#f4f4f1 / #f7f7f4) chrome
+ * - Pill tabs (999px) in both horizontal tab strip and native sidebar.verticalTabs
+ * - Pill URL bar (#urlbar-background) and round toolbar buttons
+ * - Flush content viewport with 1px hairline separation
  */
 
 :root {
-  --sm-gap: 12px;
-  --sm-edge: 12px;
-  --sm-radius: 20px;
-  --sm-pill-h: 46px;
+  --sm-chrome: color-mix(in srgb, var(--shellman-island-fill) calc(var(--shellman-island-opacity) * 100%), var(--gh-ground));
+  --sm-accent-soft: color-mix(in srgb, var(--shellman-accent) 18%, transparent);
+  --sm-accent-ring: color-mix(in srgb, var(--shellman-accent) 45%, transparent);
+  --sm-soft: var(--gh-surface-hover);
+  --sm-soft-hover: color-mix(in srgb, var(--gh-text) 12%, transparent);
+  --sm-hair: var(--gh-border);
+  --sm-hair-soft: var(--gh-border-soft);
+  --sm-text: var(--gh-text);
+  --sm-muted: var(--gh-muted);
+  --sm-radius: 18px;
 
-  --sm-fill: color-mix(in srgb, var(--shellman-island-fill) calc(var(--shellman-island-opacity) * 100%), transparent);
-  --sm-fill-solid: color-mix(in srgb, var(--shellman-island-fill) 94%, transparent);
-  --sm-accent-soft: color-mix(in srgb, var(--shellman-accent) 22%, transparent);
-  --sm-accent-ring: color-mix(in srgb, var(--shellman-accent) 55%, transparent);
-
-  /* Glasshouse: faint fills of the text colour, hairlines, a light top edge (the rim). */
-  --sm-soft: #f4f5f717;
-  --sm-soft-hover: #f4f5f724;
-  --sm-hair: #ffffff17;
-  --sm-hair-soft: #ffffff10;
-  --sm-text: #f4f5f7;
-  --sm-muted: #a4a8b0;
-  --sm-shadow: 0 8px 24px #0000004d, inset 0 1px 0 #ffffff29;
-}
-
-@media (prefers-color-scheme: light) {
-  :root {
-    --sm-soft: #1b1c1f12;
-    --sm-soft-hover: #1b1c1f1e;
-    --sm-hair: #0000001a;
-    --sm-hair-soft: #00000010;
-    --sm-text: #1b1c1f;
-    --sm-muted: #55575c;
-    --sm-shadow: 0 8px 24px #00000022, inset 0 1px 0 #ffffffb3;
-  }
-}
-
-/* ---- Window: let the Windows backdrop show through everywhere there is no island ---- */
-
-:root,
-:root[customtitlebar] {
-  background-color: transparent !important;
-  --toolbox-background-color: transparent;
-  --toolbar-background-color: transparent;
-  --toolbar-bgcolor: transparent;
-  --tabs-navbar-separator-color: transparent;
-  --chrome-content-separator-color: transparent;
-  --content-area-shadow: none;
-  --focus-outline-color: var(--shellman-accent);
-}
-
-body {
-  background: transparent !important;
-}
-
-/* Unfocused: Firefox has its own inactive colours; keep everything as transparent as when focused.
- * (The flat slab Windows paints behind an inactive window is DWM's backdrop, not CSS; the optional
- * script shellman-window.sys.mjs keeps that live. See README.) */
-:root,
-:root:-moz-window-inactive {
-  --toolbox-bgcolor-inactive: transparent;
-  --toolbox-non-lwt-bgcolor-inactive: transparent;
-  --lwt-accent-color-inactive: transparent;
-  --toolbox-textcolor-inactive: var(--sm-text);
-}
-:root:-moz-window-inactive :is(#navigator-toolbox, #titlebar, #TabsToolbar, #nav-bar, #PersonalToolbar, #browser, #sidebar-container, sidebar-main, #vertical-tabs) {
-  background-color: transparent !important;
-  opacity: 1 !important;
-}
-:root:-moz-window-inactive :is(toolbarbutton, .tabbrowser-tab, #urlbar, .titlebar-button) {
-  opacity: 1 !important;
+  --toolbar-bgcolor: var(--sm-chrome) !important;
+  --toolbar-color: var(--sm-text) !important;
+  --toolbox-non-lwt-bgcolor: var(--gh-ground) !important;
+  --toolbox-non-lwt-textcolor: var(--sm-text) !important;
+  --toolbox-non-lwt-bgcolor-inactive: var(--gh-ground) !important;
+  --toolbox-non-lwt-textcolor-inactive: var(--sm-muted) !important;
+  --tabs-navbar-separator-color: transparent !important;
+  --chrome-content-separator-color: var(--sm-hair-soft) !important;
+  --focus-outline-color: var(--shellman-accent) !important;
+  --tab-border-radius: 999px !important;
+  --toolbarbutton-border-radius: 999px !important;
+  --arrowpanel-border-radius: 22px !important;
 }
 
 #navigator-toolbox {
   appearance: none !important;
-  background: transparent !important;
+  background-color: var(--sm-chrome) !important;
   background-image: none !important;
-  border: none !important;
+  border-bottom: 1px solid var(--sm-hair-soft) !important;
   box-shadow: none !important;
-  display: flex;
-  flex-direction: column;
-  gap: var(--sm-gap);
-  padding: var(--sm-edge) var(--sm-edge) 0;
-  box-sizing: border-box;
+  padding: 0 !important;
+  margin: 0 !important;
 }
 
-#titlebar {
+#titlebar,
+#TabsToolbar,
+#nav-bar,
+#PersonalToolbar {
   appearance: none !important;
   background: transparent !important;
-  display: flex;
-  flex-direction: column;
-  gap: var(--sm-gap);
-}
-
-#navigator-toolbox :is(#TabsToolbar, #nav-bar, #PersonalToolbar, #toolbar-menubar) {
-  background: transparent !important;
   background-image: none !important;
   border: none !important;
   box-shadow: none !important;
+  margin: 0 !important;
 }
-
-/* ---- Pill 1: tab chips; window buttons get their own small pill beside it ---- */
 
 #TabsToolbar {
-  gap: var(--sm-gap);
-  padding: 0 !important;
-  margin: 0 !important;
-  min-height: var(--sm-pill-h);
+  padding: 6px 8px 4px !important;
 }
 
-#TabsToolbar .titlebar-spacer {
-  display: none;
+#nav-bar {
+  padding: 4px 10px 6px !important;
 }
 
-#TabsToolbar > .toolbar-items {
-  align-items: center;
-  height: var(--sm-pill-h);
-  box-sizing: border-box;
-  padding: 0 8px;
-  border-radius: 999px;
-  background: var(--sm-fill);
-  border: 1px solid var(--sm-hair);
-  box-shadow: var(--sm-shadow);
+#PersonalToolbar {
+  padding: 2px 10px 6px !important;
 }
 
-#TabsToolbar-customization-target {
-  align-items: center;
+/* ---- Pill tabs (horizontal strip) ---- */
+.tabbrowser-tab {
+  padding-inline: 2px !important;
 }
 
-#tabbrowser-tabs {
-  --tab-min-height: 32px;
-  --tab-block-margin: 0px;
-  --tab-border-radius: 999px;
-  --tab-inner-inline-margin: 3px;
-  --tab-background-color: transparent;
-  --tab-background-color-hover: var(--sm-soft-hover);
-  --tab-background-color-selected: var(--shellman-accent);
-  --tab-selected-color: var(--shellman-on-accent);
-  --tab-selected-textcolor: var(--shellman-on-accent);
-  --tab-selected-bgcolor: var(--shellman-accent);
-  --tab-selected-outline-color: transparent;
-  --tab-hover-outline-color: transparent;
-  --tab-outline: none;
-  --tab-shadow-max-size: 0px;
-  min-height: 0 !important;
-  align-items: center;
-}
-
-#tabbrowser-tabs .tabbrowser-tab {
-  padding-inline: 2px;
-  color: var(--sm-text);
-}
-
-#tabbrowser-tabs .tab-background {
+.tabbrowser-tab .tab-background {
   border-radius: 999px !important;
-  margin-block: 0 !important;
+  margin-block: 3px !important;
+  min-height: 30px !important;
+  border: 1px solid transparent !important;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.tabbrowser-tab:hover .tab-background {
+  background-color: var(--sm-soft) !important;
+}
+
+.tabbrowser-tab[selected] .tab-background {
+  background-color: var(--sm-accent-soft) !important;
+  border-color: var(--sm-accent-ring) !important;
   box-shadow: none !important;
-  outline: none !important;
-  border: none !important;
 }
 
-#tabbrowser-tabs .tab-background[selected],
-#tabbrowser-tabs .tabbrowser-tab[visuallyselected] > .tab-stack > .tab-background {
-  background: var(--shellman-accent) !important;
-  background-image: none !important;
-}
-
-#tabbrowser-tabs .tabbrowser-tab[visuallyselected] {
-  color: var(--shellman-on-accent) !important;
-  --tab-selected-color: var(--shellman-on-accent);
-  --toolbarbutton-icon-fill: currentColor;
-}
-
-#tabbrowser-tabs .tabbrowser-tab[visuallyselected] .tab-label,
-#tabbrowser-tabs .tabbrowser-tab[visuallyselected] .tab-close-button {
-  color: var(--shellman-on-accent) !important;
-  fill: currentColor;
-}
-
-#tabbrowser-tabs .tabbrowser-tab:not([visuallyselected]):hover > .tab-stack > .tab-background {
-  background: var(--sm-soft-hover) !important;
-}
-
-#tabbrowser-tabs .tabbrowser-tab > .tab-stack > .tab-background::before,
-#tabbrowser-tabs .tabbrowser-tab > .tab-stack > .tab-background::after {
-  display: none !important;
-}
-
-#TabsToolbar .titlebar-buttonbox-container {
-  align-self: stretch;
-  align-items: center;
-  height: var(--sm-pill-h);
-  box-sizing: border-box;
-  padding: 0 6px;
-  border-radius: 999px;
-  background: var(--sm-fill);
-  border: 1px solid var(--sm-hair);
-  box-shadow: var(--sm-shadow);
-}
-
-#navigator-toolbox :is(#TabsToolbar, #nav-bar) .titlebar-buttonbox {
-  align-items: center;
-  gap: 2px;
-}
-
-.titlebar-button {
-  padding: 8px 14px !important;
-  border-radius: 999px !important;
+.tabbrowser-tab[selected] .tab-label,
+.tabbrowser-tab[selected] .tab-icon-stack {
   color: var(--sm-text) !important;
-  background: transparent !important;
+  font-weight: 600 !important;
 }
 
-.titlebar-button:hover {
-  background: var(--sm-soft-hover) !important;
+.tab-close-button {
+  border-radius: 999px !important;
 }
 
-.titlebar-button.titlebar-close:hover {
-  background: #c42b1c !important;
-  color: #fff !important;
-}
-
-/* ---- Pill 2: navigation ---- */
-
-/* The nav bar itself is transparent; its pieces are painted as pills.
- * CSS only: [ all toolbar items + menu ] [ window buttons ].
- * With the scripts (:root[shellman-pills], see shellman-scripts/shellman-pills.sys.mjs), every run of
- * navigation buttons, the address bar and the other actions is its own pill:
- * [ back fwd reload ] [ address ........ ] [ actions + menu ] [ window buttons ]. */
-#navigator-toolbox > #nav-bar {
-  height: var(--sm-pill-h);
-  min-height: 0 !important;
-  box-sizing: border-box;
-  padding: 0 !important;
-  margin: 0 !important;
-  background: transparent !important;
-  border: none !important;
-  box-shadow: none !important;
-  align-items: center;
-}
-
-#nav-bar-customization-target {
-  align-items: center;
-}
-
-/* CSS only: the customizable items plus the menu button form one pill. */
-:root:not([shellman-pills]) #nav-bar-customization-target {
-  align-self: stretch;
-  padding-inline: 10px 2px;
-  background: var(--sm-fill);
-  border: 1px solid var(--sm-hair);
-  border-inline-end: none;
-  border-start-start-radius: 999px;
-  border-end-start-radius: 999px;
-  box-shadow: var(--sm-shadow);
-}
-:root:not([shellman-pills]) #nav-bar > :is(toolbarbutton, toolbaritem):not([hidden]) {
-  align-self: stretch;
-  align-items: center;
-  margin: 0 !important;
-  background: var(--sm-fill);
-  border-block: 1px solid var(--sm-hair);
-}
-:root:not([shellman-pills]) #nav-bar > #PanelUI-button {
-  padding-inline-end: 8px;
-  border-inline-end: 1px solid var(--sm-hair);
-  border-start-end-radius: 999px;
-  border-end-end-radius: 999px;
-}
-
-/* Scripts: each labelled run is a pill. */
-:root[shellman-pills] [shellman-pill] {
-  align-self: stretch;
-  align-items: center;
-  margin: 0 !important;
-  background: var(--sm-fill);
-  border-block: 1px solid var(--sm-hair);
-  box-shadow: inset 0 1px 0 #ffffff10;
-}
-:root[shellman-pills] [shellman-first] {
-  margin-inline-start: var(--sm-gap) !important;
-  padding-inline-start: 6px !important;
-  border-inline-start: 1px solid var(--sm-hair);
-  border-start-start-radius: 999px;
-  border-end-start-radius: 999px;
-}
-:root[shellman-pills] #nav-bar-customization-target > [shellman-first]:first-child {
-  margin-inline-start: 0 !important;
-}
-:root[shellman-pills] [shellman-last] {
-  padding-inline-end: 6px !important;
-  border-inline-end: 1px solid var(--sm-hair);
-  border-start-end-radius: 999px;
-  border-end-end-radius: 999px;
-}
-/* The address pill is the URL bar itself: full pill height, no inner second pill. */
-:root[shellman-pills] #urlbar-container[shellman-pill] {
-  background: none;
-  border: none;
-  box-shadow: none;
-  backdrop-filter: none;
-  padding-inline: 0 !important;
-  margin-inline: var(--sm-gap) 0 !important;
-}
-:root[shellman-pills] #urlbar-container[shellman-pill] + [shellman-first] {
-  margin-inline-start: var(--sm-gap) !important;
-}
-:root[shellman-pills] #urlbar {
-  --urlbar-container-height: var(--sm-pill-h);
-  --urlbar-height: var(--sm-pill-h);
-}
-:root[shellman-pills] #urlbar:not([open]) > #urlbar-background {
-  background: var(--sm-fill) !important;
-  border: 1px solid var(--sm-hair) !important;
-  box-shadow: var(--sm-shadow) !important;
-}
-:root[shellman-pills] #urlbar:not([open]):hover > #urlbar-background {
-  background: color-mix(in srgb, var(--sm-fill), var(--sm-soft-hover)) !important;
-}
-/* springs/spaces only separate pills; they do not add width of their own */
-:root[shellman-pills]:not([customizing]) #nav-bar-customization-target > :is(toolbarspring, toolbarspacer) {
-  min-width: 0 !important;
-  max-width: 0 !important;
-}
-
-/* Window buttons: always a pill of their own, like Files and Settings. */
-#nav-bar > .titlebar-buttonbox-container {
-  margin-inline-start: var(--sm-gap);
-  align-self: stretch;
-  align-items: center;
-  padding: 0 6px;
-  border-radius: 999px;
-  background: var(--sm-fill);
-  border: 1px solid var(--sm-hair);
-  box-shadow: var(--sm-shadow);
-}
+/* ---- URL Bar pill ---- */
 #urlbar-container {
+  --urlbar-container-height: 36px !important;
   padding-block: 0 !important;
-  margin-inline: 8px;
 }
 
 #urlbar {
-  --urlbar-container-height: 36px;
-  --urlbar-height: 34px;
-  --urlbar-margin-inline: 0px;
-  --toolbar-field-focus-border-color: var(--shellman-accent);
-  --urlbar-box-background-color: var(--sm-soft);
-  --urlbar-box-background-color-hover: var(--sm-soft-hover);
-  --urlbar-box-background-color-focus: var(--sm-soft);
-  --toolbar-field-background-color: var(--sm-soft);
-  --toolbar-field-focus-background-color: var(--sm-soft);
-}
-
-#urlbar-background {
-  background: var(--sm-soft) !important;
-  border: 1px solid var(--sm-hair-soft) !important;
-  border-radius: 999px !important;
-  box-shadow: none !important;
-  outline: none !important;
-}
-
-#urlbar:hover > #urlbar-background {
-  background: var(--sm-soft-hover) !important;
-}
-
-#urlbar[focused] > #urlbar-background,
-#urlbar[focused]:not([open]) > #urlbar-background {
-  border-color: var(--shellman-accent) !important;
-  box-shadow: 0 0 0 3px var(--sm-accent-ring) !important;
-  outline: none !important;
-}
-
-#urlbar-input,
-#urlbar .urlbar-input {
+  min-height: 34px !important;
   color: var(--sm-text) !important;
 }
 
-.urlbar-page-action,
-.identity-box-button,
-#tracking-protection-icon-container,
-#identity-box {
-  border-radius: 999px !important;
-}
-
-#urlbar-input-container {
-  --urlbar-container-height: 36px;
-}
-
-/* toolbar buttons: round, soft hover */
-.toolbarbutton-1,
-#nav-bar .toolbarbutton-1,
-#nav-bar toolbarbutton {
-  --toolbarbutton-border-radius: 999px;
-  --toolbarbutton-outer-padding: 2px;
-  --toolbarbutton-inner-padding: 7px;
-  --toolbarbutton-hover-background: var(--sm-soft-hover);
-  --toolbarbutton-active-background: var(--sm-accent-soft);
-  --toolbarbutton-hover-bordercolor: transparent;
-  --toolbarbutton-active-bordercolor: transparent;
-  --toolbarbutton-hover-boxshadow: none;
-  color: var(--sm-text);
-}
-
-#nav-bar .toolbarbutton-1 > .toolbarbutton-icon,
-#nav-bar .toolbarbutton-1 > .toolbarbutton-badge-stack {
-  border-radius: 999px !important;
-}
-
-/* ---- Bookmarks toolbar, when shown ---- */
-
-#navigator-toolbox > #PersonalToolbar {
-  height: 40px;
-  min-height: 0 !important;
-  box-sizing: border-box;
-  padding: 0 12px !important;
-  margin: 0 !important;
-  border-radius: 999px !important;
-  background: var(--sm-fill) !important;
+#urlbar-background {
+  background-color: var(--gh-surface) !important;
   border: 1px solid var(--sm-hair) !important;
-  box-shadow: var(--sm-shadow) !important;
-  align-items: center;
+  border-radius: 999px !important;
+  box-shadow: none !important;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 
-#PersonalToolbar .bookmark-item {
+#urlbar:not([focused="true"]):hover > #urlbar-background {
+  border-color: color-mix(in srgb, var(--sm-text) 24%, transparent) !important;
+}
+
+#urlbar[focused="true"]:not([open]) > #urlbar-background {
+  border-color: var(--shellman-accent) !important;
+  box-shadow: 0 0 0 2px var(--sm-accent-ring) !important;
+}
+
+/* ---- Toolbar buttons ---- */
+toolbarbutton.toolbarbutton-1 {
+  border-radius: 999px !important;
+  color: var(--sm-text) !important;
+}
+
+toolbarbutton.toolbarbutton-1 > .toolbarbutton-icon,
+toolbarbutton.toolbarbutton-1 > .toolbarbutton-badge-stack {
   border-radius: 999px !important;
 }
 
-/* ---- The page: its own rounded island, with a gap all round ---- */
-
-#browser {
-  padding: var(--sm-gap) var(--sm-edge) var(--sm-edge);
-  gap: var(--sm-gap);
-  background: transparent !important;
-  box-sizing: border-box;
+toolbarbutton.toolbarbutton-1:not([disabled]):hover > :is(.toolbarbutton-icon, .toolbarbutton-badge-stack) {
+  background-color: var(--sm-soft) !important;
 }
 
-#tabbrowser-tabbox,
-#tabbrowser-tabpanels {
-  background: transparent !important;
+/* ---- Windows caption buttons ---- */
+.titlebar-buttonbox {
+  gap: 0 !important;
 }
 
-#tabbrowser-tabbox {
-  border-radius: var(--sm-radius);
-  overflow: clip;
-  border: 1px solid var(--sm-hair);
-  box-shadow: var(--sm-shadow);
-  background: var(--sm-fill-solid) !important;
+.titlebar-button {
+  min-width: 36px !important;
+  min-height: 36px !important;
+  color: var(--sm-muted) !important;
+  border-radius: 0 !important;
 }
 
-#tabbrowser-tabpanels,
-#tabbrowser-tabpanels .browserStack,
-#tabbrowser-tabpanels browser {
-  border-radius: calc(var(--sm-radius) - 1px);
+.titlebar-button:hover {
+  background-color: var(--sm-soft) !important;
+  color: var(--sm-text) !important;
 }
 
-#tabbrowser-tabpanels {
-  border: none !important;
+.titlebar-close:hover {
+  background-color: #c42b1c !important;
+  color: #ffffff !important;
+}
+
+/* ---- Vertical Tabs (sidebar.verticalTabs = true) ---- */
+#sidebar-main {
+  background-color: var(--sm-chrome) !important;
+  border-inline-end: 1px solid var(--sm-hair-soft) !important;
+  margin: 0 !important;
   box-shadow: none !important;
 }
 
-/* ---- Rail (vertical tabs / sidebar launcher) and sidebar panel (bookmarks, history) ----
- * Position is never hardcoded: Firefox orders #browser's children by sidebar.position_start and all
- * spacing here is symmetric (flex gap, uniform radii), so left and right mirror by themselves. */
-
-#sidebar-container {
-  align-self: stretch;
-  box-sizing: border-box;
-  background: var(--sm-fill) !important;
-  border: 1px solid var(--sm-hair) !important;
-  border-radius: 28px;
-  box-shadow: var(--sm-shadow);
-  overflow: clip;
-  padding: 4px 0;
+:root[sidebar-positionend="true"] #sidebar-main {
+  border-inline-end: none !important;
+  border-inline-start: 1px solid var(--sm-hair-soft) !important;
 }
 
-/* expanded: a wider island, same radius as the other islands */
-#sidebar-container:has(> sidebar-main[expanded]) {
-  border-radius: var(--sm-radius);
-}
-
-#sidebar-container[hidden] {
-  display: none;
-}
-
-sidebar-main {
-  background: transparent !important;
-  color: var(--sm-text);
-  --toolbarbutton-icon-fill: var(--sm-text);
-}
-
-#sidebar-launcher-splitter,
-#sidebar-splitter {
-  background: transparent !important;
-  border: none !important;
-  opacity: 0;
-  width: 6px !important;
-  min-width: 6px !important;
-  margin-inline: -3px;
-}
-
-/* vertical tabs */
 #vertical-tabs {
   background: transparent !important;
 }
 
-#tabbrowser-tabs[orient="vertical"] {
-  --tab-border-radius: 12px;
-  --tab-min-height: 36px;
-  --tab-block-margin: 2px;
-  align-items: stretch;
-  background: transparent !important;
+#tabbrowser-tabs[orient="vertical"] .tabbrowser-tab {
+  margin-inline: 6px !important;
+  padding-inline: 0 !important;
 }
 
-#tabbrowser-tabs[orient="vertical"] .tab-background,
-#tabbrowser-tabs[orient="vertical"] .tabbrowser-tab:not([visuallyselected]):hover > .tab-stack > .tab-background {
-  border-radius: 12px !important;
-}
-
-/* pinned tabs, the new-tab button and the bottom tool buttons use the same soft chips */
-#tabbrowser-tabs[orient="vertical"] #vertical-tabs-newtab-button,
-#vertical-tabs-newtab-button {
-  border-radius: 12px !important;
-  background: var(--sm-soft) !important;
-  border: 1px solid var(--sm-hair-soft) !important;
-  color: var(--sm-text);
-}
-
-#vertical-tabs-newtab-button:hover {
-  background: var(--sm-soft-hover) !important;
-}
-
-/* Scripts: the rail is split into islands of its own, with gaps between them:
- * [ pinned tabs ] [ tab list ] [ New Tab ] [ tools: bookmarks, history, ... (shadow DOM, styled by the script) ] */
-:root[shellman-pills] #sidebar-container {
-  background: transparent !important;
-  border: none !important;
-  border-radius: 0 !important;
-  box-shadow: none;
-  backdrop-filter: none;
-  overflow: visible;
-  padding: 0;
-}
-:root[shellman-pills] #tabbrowser-tabs[orient="vertical"] {
-  gap: var(--sm-gap);
-}
-/* let the islands' shadows out of the tab column */
-:root[shellman-pills] #vertical-tabs {
-  overflow: visible !important;
-}
-:root[shellman-pills] #tabbrowser-tabs[orient="vertical"] > :is(#tabbrowser-arrowscrollbox, #pinned-tabs-container:has(.tabbrowser-tab)) {
-  background: var(--sm-fill);
-  border: 1px solid var(--sm-hair);
-  border-radius: var(--sm-radius);
-  box-shadow: var(--sm-shadow);
-  padding: 6px 0;
-  box-sizing: border-box;
-}
-:root[shellman-pills] sidebar-main:not([expanded]) #tabbrowser-tabs[orient="vertical"] > :is(#tabbrowser-arrowscrollbox, #pinned-tabs-container:has(.tabbrowser-tab)) {
-  border-radius: 28px;
-}
-:root[shellman-pills] #tabbrowser-tabs[orient="vertical"] > #pinned-tabs-container:not(:has(.tabbrowser-tab)) + #vertical-pinned-tabs-splitter {
-  display: none;
-}
-/* "New Tab": the button below the list (Firefox's own one for an overflowing list), as a small pill */
-:root[shellman-pills] #tabbrowser-tabs[orient="vertical"] #tabs-newtab-button {
-  display: none !important;
-}
-:root[shellman-pills] #tabbrowser-tabs[orient="vertical"] > #vertical-tabs-newtab-button {
-  display: flex !important;
-  visibility: visible !important;
-  margin: 0 !important;
-  min-height: 40px;
+#tabbrowser-tabs[orient="vertical"] .tabbrowser-tab .tab-background {
   border-radius: 999px !important;
-  background: var(--sm-fill) !important;
-  border: 1px solid var(--sm-hair) !important;
-  box-shadow: var(--sm-shadow);
-}
-:root[shellman-pills] sidebar-main:not([expanded]) #tabbrowser-tabs[orient="vertical"] > #vertical-tabs-newtab-button {
-  align-self: stretch;
-  width: auto !important;
-  justify-content: center;
+  margin-block: 2px !important;
+  min-height: 34px !important;
 }
 
-/* the panel island (bookmarks / history / synced tabs) */
 #sidebar-box {
-  background: var(--sm-fill-solid) !important;
-  border: 1px solid var(--sm-hair) !important;
-  border-radius: var(--sm-radius) !important;
-  box-shadow: var(--sm-shadow);
-  overflow: clip;
-  color: var(--sm-text);
+  background-color: var(--sm-chrome) !important;
+  border: none !important;
+  border-inline-end: 1px solid var(--sm-hair-soft) !important;
+  margin: 0 !important;
+  box-shadow: none !important;
 }
 
-#sidebar-header {
-  background: transparent !important;
+#sidebar-splitter {
+  width: 1px !important;
+  background-color: var(--sm-hair-soft) !important;
   border: none !important;
-  padding-inline: 8px;
+  opacity: 1 !important;
 }
 
-#sidebar-box .sidebar-browser-stack,
-#sidebar {
-  background: transparent !important;
+/* ---- Unified content surface (no floating island cutouts) ---- */
+#browser,
+#appcontent,
+#tabbrowser-tabbox,
+#tabbrowser-tabpanels {
+  margin: 0 !important;
+  padding: 0 !important;
   border: none !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
   outline: none !important;
-  box-shadow: none !important;
-  border-radius: 0 !important;
-}
-/* ---- Find bar: a floating pill at the bottom of the page island ---- */
-
-findbar {
-  appearance: none !important;
-  background: var(--sm-fill-solid) !important;
-  border: 1px solid var(--sm-hair) !important;
-  border-radius: 999px !important;
-  box-shadow: var(--sm-shadow) !important;
-  color: var(--sm-text) !important;
-  margin: 8px var(--sm-gap) var(--sm-gap) !important;
-  padding: 4px 14px !important;
-}
-.findbar-textbox {
-  background: var(--sm-soft) !important;
-  border: 1px solid var(--sm-hair-soft) !important;
-  border-radius: 999px !important;
-  color: var(--sm-text) !important;
-}
-
-.findbar-textbox:focus {
-  border-color: var(--shellman-accent) !important;
-  box-shadow: 0 0 0 3px var(--sm-accent-ring) !important;
-}
-
-/* ---- Real gaps (scripts + shellman_glass.dll, :root[shellman-glass]) ----
- * shellman-glass.sys.mjs turns Windows' backdrop off and puts shellman's own glass under each island
- * (blur, tint, rim and shadow, drawn by the DLL). The islands' own fill, hairline and shadow would
- * double it, so they step back; hover, selection and focus colours stay. The page keeps its clip. */
-:root[shellman-glass] {
-  --sm-fill: transparent;
-  --sm-hair: transparent;
-  --sm-shadow: none;
-}
-:root[shellman-glass] #tabbrowser-tabbox {
-  background: transparent !important;
-}
-:root[shellman-glass][shellman-pills] [shellman-pill] {
-  box-shadow: none;
-}
-/* Notification bars get an island of their own (see the script); round them to match. */
-:root[shellman-glass] notification-message.infobar {
-  border-radius: var(--sm-radius);
-}
-
-/* ---- Fullscreen (F11 and page fullscreen/video): edge to edge, no gaps, no radius ---- */
-
-:root[inFullscreen] #browser,
-:root[inDOMFullscreen] #browser {
-  padding: 0;
-  gap: 0;
-}
-
-:root[inFullscreen] #tabbrowser-tabbox,
-:root[inDOMFullscreen] #tabbrowser-tabbox,
-:root[inFullscreen] #tabbrowser-tabpanels,
-:root[inDOMFullscreen] #tabbrowser-tabpanels,
-:root[inFullscreen] #tabbrowser-tabpanels browser,
-:root[inDOMFullscreen] #tabbrowser-tabpanels browser {
-  border-radius: 0 !important;
-  border: none !important;
-  box-shadow: none !important;
-}
-
-:root[inFullscreen] #navigator-toolbox,
-:root[inDOMFullscreen] #navigator-toolbox {
-  padding: 0;
-}
-
-#navigator-toolbox::before,
-#navigator-toolbox::after,
-#titlebar::before,
-#titlebar::after,
-#nav-bar::before,
-#nav-bar::after {
-  display: none !important;
-}
-
-/* Keep the window draggable by the gaps around the pills (the pills' own empty space already drags). */
-#navigator-toolbox,
-#titlebar {
-  -moz-window-dragging: drag;
-}
-#navigator-toolbox :is(toolbarbutton, #urlbar, #tabbrowser-tabs, .tabbrowser-tab, sidebar-main) {
-  -moz-window-dragging: no-drag;
-}
-
-/* Focus rings in the accent, wherever Firefox draws them. */
-#urlbar[focused],
-#urlbar[focused] > #urlbar-input-container,
-#urlbar[focused] > #urlbar-background,
-:focus-visible {
-  outline-color: var(--shellman-accent) !important;
-}
-
-#urlbar,
-#urlbar-container {
-  --toolbar-field-border-color-focus: var(--shellman-accent) !important;
-  --urlbar-background-border-focused: 2px solid var(--shellman-accent) !important;
-  --urlbar-input-container-border-color-focus: var(--shellman-accent) !important;
-}
-#urlbar[focused] > #urlbar-input-container {
-  border-color: var(--shellman-accent) !important;
 }

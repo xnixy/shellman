@@ -1,7 +1,6 @@
-//! The details box at the right of the folder (shown with the header's details button): a large preview
-//! of the selection, its name and what it is, its tags, the facts (dates, where it is, its size),
-//! and Open. For several items, how many and how big they are together. What takes reading is
-//! read by `details`' worker; this only draws what has arrived.
+//! The details box at the right of the folder (shown with the header's details button): a large
+//! preview of the selection, its name and subline, its tags (+ tag editor popup), the facts, and
+//! Open / Properties buttons.
 
 use super::actions::Action;
 use super::details::Total;
@@ -9,20 +8,16 @@ use super::rows::file_icon;
 use super::tab::Loc;
 use super::text;
 use crate::tags::COUNT;
-use egui::{Align2, FontId, Id, Rect, Sense, Ui, UiBuilder, Vec2};
+use gpui::{
+    div, img, px, AnyElement, Context, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled,
+};
 use shellman_core::fsops::{self, Entry};
 use shellman_core::thumbs;
-use shellman_ui::chips::{chip, chip_width, Chip, CHIP_H};
-use shellman_ui::glass::islands::shows_as;
-use shellman_ui::theme::{self, colors, glyph, icon_font, semibold_font, shape};
-use shellman_ui::widgets::{self, draw_text};
+use shellman_gpui::components::{primary_button, secondary_button};
+use shellman_gpui::Palette;
+use shellman_ui::theme::{glyph, shape};
 use std::path::PathBuf;
-
-/// Inside the box.
-const PAD: f32 = 18.0;
-/// The facts' label column.
-const LABEL_W: f32 = 84.0;
-const FACT_H: f32 = 24.0;
 
 /// "12 files, 3 folders" and their size, for a count (with "so far" while it runs).
 pub(super) fn total_text(t: &Total) -> (String, String) {
@@ -40,8 +35,7 @@ pub(super) fn total_text(t: &Total) -> (String, String) {
     (parts.join(", "), size)
 }
 
-/// The line under the name: "PNG image · 3840 × 2160 · 4.2 MB", or for a folder its type. A
-/// cloud item whose content is not on this disk says so (its pixels and lines were not read).
+/// The line under the name: "PNG · 3840 × 2160 · 4.2 MB", or for a folder its type.
 pub(super) fn subline(e: &Entry, pixels: Option<(u32, u32)>, online_only: bool) -> String {
     let mut parts = vec![if e.is_dir {
         "Folder".to_owned()
@@ -70,8 +64,6 @@ impl super::FileMan {
     }
 
     pub(super) fn toggle_details(&mut self) {
-        // A narrow window shows one pane at a time: the button goes between the folder and the
-        // details (turning them on if they were off) rather than squeezing both in.
         if self.narrow {
             if self.details_on() && self.details_alone {
                 self.details_alone = false;
@@ -93,122 +85,79 @@ impl super::FileMan {
             self.details.stop();
         }
     }
+}
 
-    /// Draw the box's contents in `rect`; `back`: they show in the folder's place (a narrow
-    /// window), with a back arrow to the folder.
-    pub(super) fn details_pane(&mut self, ui: &mut Ui, rect: Rect, back: bool, actions: &mut Vec<Action>) {
-        let mut rect = rect;
-        if back {
-            let b = Rect::from_min_size(rect.min + Vec2::new(12.0, 10.0), Vec2::splat(30.0));
-            let resp = shellman_ui::chips::round_icon(ui, b, Id::new("details-back"), glyph::BACK, true, false, "Back to the folder");
-            if resp.clicked() {
-                self.details_alone = false;
-            }
-            ui.painter().text(
-                egui::pos2(b.right() + 8.0, b.center().y),
-                Align2::LEFT_CENTER,
-                "Details",
-                semibold_font(14.0),
-                colors().text,
-            );
-            rect.min.y = b.bottom() - 6.0;
-        }
-        // The whole box read as one piece; its buttons are named on their own.
-        let resp = ui.interact(rect, Id::new("details-island"), Sense::hover());
-        let sel = self.details_contents(ui, rect, actions);
-        let spoken = self.details_spoken(&sel);
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &spoken));
-        self.details_sel.1 = sel;
-    }
-
-    /// The details as a screen reader says them: "Details. dock.png, PNG · 4.2 MB".
-    fn details_spoken(&self, sel: &[Entry]) -> String {
-        let reading = &self.details.reading;
-        match sel {
-            [] => format!("Details. {}", self.tabs[self.active].loc.title()),
-            [e] => format!("Details. {}, {}", e.name, subline(e, reading.pixels, reading.online_only)),
-            many => format!("Details. {} selected", many.len()),
-        }
-    }
-
-    /// The box's contents; hands back the selection it was given, to keep for next frame.
-    fn details_contents(&mut self, ui: &mut Ui, rect: Rect, actions: &mut Vec<Action>) -> Vec<Entry> {
-        let c = colors();
-        let tab = &self.tabs[self.active];
-        // The selection, worked out again only when its fingerprint changes: Ctrl+A in a huge
-        // folder must not cost a copy of every entry each frame.
+impl super::FilesView {
+    pub(super) fn render_details_pane(
+        &mut self,
+        width: f32,
+        back: bool,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tab = &self.app.tabs[self.app.active];
         let sig = (tab.id, tab.gen, tab.selected.len(), tab.cursor, tab.anchor);
-        if self.details_sel.0 != Some(sig) {
+        if self.app.details_sel.0 != Some(sig) {
             let mut sel: Vec<Entry> = tab
                 .selected
                 .iter()
-                .filter_map(|p| tab.row_of(p).map(|r| tab.entry(r).clone()))
+                .filter_map(|path| tab.row_of(path).map(|r| tab.entry(r).clone()))
                 .collect();
             sel.sort_by(|a, b| a.path.cmp(&b.path));
-            self.details_sel = (Some(sig), sel);
+            self.app.details_sel = (Some(sig), sel);
         }
-        let tab = &self.tabs[self.active];
-        let sel = std::mem::take(&mut self.details_sel.1);
+        let sel = self.app.details_sel.1.clone();
         let loc = tab.loc.clone();
         let view_len = tab.view.len();
         let items: Vec<(PathBuf, bool)> = sel.iter().map(|e| (e.path.clone(), e.is_dir)).collect();
-        self.details.want(items, &self.tx, &self.ctx);
-        let reading = self.details.reading.clone();
+        self.app.details.want(items, &self.app.tx);
+        let reading = self.app.details.reading.clone();
 
-        let inner = rect.shrink(PAD);
-        let mut ui = ui.new_child(UiBuilder::new().id_salt("details").max_rect(inner));
-        ui.set_clip_rect(rect);
-        let ui = &mut ui;
-        // The preview gives way on a short window, so the facts keep their room.
-        let preview_h = (inner.width() * 0.6).min(inner.height() * 0.34).max(60.0).round();
-        let preview = Rect::from_min_size(inner.min, Vec2::new(inner.width(), preview_h));
-        let mut y = preview.bottom() + 16.0;
-
-        // The preview: a tile in Glasshouse's well fill (the window colour in high contrast).
-        let well = shape::corner(shape::TILE);
-        let soft = c.well;
-
-        match sel.as_slice() {
+        let preview_h = ((width - 36.0) * 0.6).clamp(80.0, 190.0).round();
+        let preview_el = match sel.as_slice() {
             [] => {
-                ui.painter().rect_filled(preview, well, soft);
                 let g = match loc {
                     Loc::Pc => glyph::PC,
                     Loc::Bin => glyph::DELETE,
-                    _ => glyph::FOLDER,
+                    Loc::Dir(_) => glyph::FOLDER_FILL,
+                    Loc::Tag(_) => glyph::FOLDER,
                 };
-                if matches!(loc, Loc::Dir(_)) {
-                    // A third of the well's width, but never taller than the well.
-                    let w = (preview.width() * 0.32).min(preview.height() * 0.7 / 0.74);
-                    widgets::folder_icon(ui.painter(), Rect::from_center_size(preview.center(), Vec2::new(w, w * 0.74)), c.accent_text, |x| x);
-                } else {
-                    ui.painter().text(preview.center(), Align2::CENTER_CENTER, g, icon_font(42.0), c.muted);
-                }
+                let col = if matches!(loc, Loc::Dir(_)) { p.accent_text } else { p.muted };
+                div()
+                    .w_full()
+                    .h(px(preview_h))
+                    .rounded(px(shape::TILE))
+                    .bg(p.surface0)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .font_family("Segoe Fluent Icons")
+                    .text_size(px(42.0))
+                    .text_color(col)
+                    .child(g.to_string())
+                    .into_any_element()
             }
-            [e] => self.details_preview(ui, preview, e, reading.lines.as_deref()),
-            many => {
-                ui.painter().rect_filled(preview, well, soft);
-                ui.painter().text(
-                    preview.center() - Vec2::new(0.0, 10.0),
-                    Align2::CENTER_CENTER,
-                    many.len().to_string(),
-                    semibold_font(40.0),
-                    c.text,
-                );
-                ui.painter().text(
-                    preview.center() + Vec2::new(0.0, 26.0),
-                    Align2::CENTER_CENTER,
-                    "selected",
-                    FontId::proportional(12.5),
-                    c.muted,
-                );
-            }
-        }
+            [e] => self.details_preview(preview_h, e, reading.lines.as_deref(), p),
+            many => div()
+                .w_full()
+                .h(px(preview_h))
+                .rounded(px(shape::TILE))
+                .bg(p.surface0)
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_size(px(36.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .child(many.len().to_string()),
+                )
+                .child(div().text_size(px(12.5)).text_color(p.muted).child("selected"))
+                .into_any_element(),
+        };
 
-        if c.high_contrast {
-            ui.painter().rect_stroke(preview, well, egui::Stroke::new(1.0_f32, c.text), egui::StrokeKind::Inside);
-        }
-
-        // The name and what it is.
         let (name, sub) = match sel.as_slice() {
             [] => (loc.title(), text::count(view_len, "item")),
             [e] => (e.name.clone(), subline(e, reading.pixels, reading.online_only)),
@@ -223,23 +172,89 @@ impl super::FileMan {
                 (quick, sub)
             }
         };
-        let font = semibold_font(16.5);
-        let room = inner.width();
-        let shown = text::middle_ellipsis(&name, |s| {
-            ui.fonts(|f| f.layout_no_wrap(s.to_owned(), font.clone(), c.text)).size().x <= room
-        });
-        draw_text(ui, Rect::from_min_size(egui::pos2(inner.left(), y), Vec2::new(room, 22.0)), &shown, font, c.text, false);
-        y += 24.0;
-        draw_text(ui, Rect::from_min_size(egui::pos2(inner.left(), y), Vec2::new(room, 18.0)), &sub, FontId::proportional(12.5), c.muted, false);
-        y += 30.0;
 
-        // Tags: the item's, as chips, and "+ tag" to change them.
-        if !sel.is_empty() && !matches!(loc, Loc::Bin) {
-            y = self.details_tags(ui, &sel, inner, y);
+        let mut body = div()
+            .id("details-scroll")
+            .flex_1()
+            .w_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(12.0));
+
+        if back {
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("details-back")
+                            .w(px(30.0))
+                            .h(px(30.0))
+                            .rounded(px(15.0))
+                            .bg(p.surface0)
+                            .border_1()
+                            .border_color(p.border)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.surface1))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .font_family("Segoe Fluent Icons")
+                            .text_size(px(13.0))
+                            .text_color(p.text)
+                            .child(glyph::BACK.to_string())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.app.details_alone = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child("Details"),
+                    ),
+            );
         }
 
-        // The facts.
-        let mut facts: Vec<(&str, String, bool)> = Vec::new();
+        body = body
+            .child(preview_el)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(16.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(12.5))
+                            .text_color(p.muted)
+                            .child(sub),
+                    ),
+            );
+
+        if !sel.is_empty() && !matches!(loc, Loc::Bin) {
+            body = body.child(self.details_tags(&sel, p, cx));
+        }
+
+        let mut facts: Vec<(&'static str, String, bool)> = Vec::new();
         let (today, yesterday) = text::today();
         match sel.as_slice() {
             [e] => {
@@ -274,189 +289,352 @@ impl super::FileMan {
                 }
                 let parents: std::collections::HashSet<_> = many.iter().filter_map(|e| e.path.parent()).collect();
                 if parents.len() == 1 {
-                    if let Some(p) = parents.into_iter().next() {
-                        facts.push(("Where", p.display().to_string(), true));
+                    if let Some(pp) = parents.into_iter().next() {
+                        facts.push(("Where", pp.display().to_string(), true));
                     }
                 }
             }
         }
+
+        let mut facts_col = div().flex().flex_col().gap(px(6.0));
         for (label, value, copy) in facts {
-            let row = Rect::from_min_size(egui::pos2(inner.left(), y), Vec2::new(room, FACT_H));
-            draw_text(ui, Rect::from_min_size(row.min, Vec2::new(LABEL_W, FACT_H)), label, FontId::proportional(12.5), c.muted, false);
-            let value_w = room - LABEL_W - if copy { 28.0 } else { 0.0 };
-            let value_rect = Rect::from_min_size(egui::pos2(row.left() + LABEL_W, row.top()), Vec2::new(value_w, FACT_H));
-            draw_text(ui, value_rect, &value, FontId::proportional(12.5), c.text, false);
+            let full = match sel.as_slice() {
+                [e] => e.path.display().to_string(),
+                _ => value.clone(),
+            };
+            let mut frow = div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().w(px(80.0)).text_size(px(12.5)).text_color(p.muted).child(label))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.5))
+                        .text_color(p.text)
+                        .child(value),
+                );
             if copy {
-                let b = Rect::from_center_size(egui::pos2(row.right() - 12.0, row.center().y), Vec2::splat(24.0));
-                let full = match sel.as_slice() {
-                    [e] => e.path.display().to_string(),
-                    _ => value.clone(),
-                };
-                if shellman_ui::chips::round_icon(ui, b, Id::new(("details-copy", label)), glyph::COPY, true, false, "Copy the path")
-                    .on_hover_text("Copy the path")
-                    .clicked()
-                {
-                    ui.ctx().copy_text(full);
-                    actions.push(Action::Toast("Path copied".into()));
-                }
+                frow = frow.child(
+                    div()
+                        .id(SharedString::from(format!("details-copy-{label}")))
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .rounded(px(12.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.row_hover))
+                        .font_family("Segoe Fluent Icons")
+                        .text_size(px(12.0))
+                        .text_color(p.muted)
+                        .child(glyph::COPY.to_string())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.app.pending_clipboard_text = Some(full.clone());
+                            this.app.toast("Path copied");
+                        })),
+                );
             }
-            y += FACT_H + 4.0;
+            facts_col = facts_col.child(frow);
+        }
+        body = body.child(facts_col);
+
+        let mut card = div()
+            .w(px(width))
+            .h_full()
+            .flex_shrink_0()
+            .rounded(px(shape::ISLAND))
+            .bg(if p.high_contrast { p.bg } else { p.card })
+            .border_1()
+            .border_color(if p.high_contrast { p.text } else { p.border })
+            .p(px(18.0))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap(px(12.0))
+            .child(body);
+
+        if !sel.is_empty() && !matches!(loc, Loc::Bin) {
+            let open_btn = primary_button(
+                "details-open",
+                "Open",
+                false,
+                p,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.queue_action(Action::OpenSelected);
+                }),
+            );
+            let props_btn = secondary_button(
+                "details-props",
+                "Properties",
+                false,
+                p,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.queue_action(Action::Properties);
+                }),
+            );
+            card = card.child(div().flex().items_center().gap(px(8.0)).child(open_btn).child(props_btn));
         }
 
-        // Open and Properties at the bottom.
-        // At the bottom, or under the facts when the window is short; left out when even that
-        // has no room (the command bar has both).
-        let bottom = inner.bottom().max(y + 8.0 + 34.0);
-        if !sel.is_empty() && !matches!(loc, Loc::Bin) && bottom <= inner.bottom() + 0.5 {
-            let props_w = chip_width(ui, "Properties", false, Chip::Soft);
-            let open = Rect::from_min_max(egui::pos2(inner.left(), bottom - 34.0), egui::pos2(inner.right() - props_w - 8.0, bottom));
-            let props = Rect::from_min_max(egui::pos2(open.right() + 8.0, bottom - 34.0), egui::pos2(inner.right(), bottom));
-            if chip(ui, open, Id::new("details-open"), "Open", Some(glyph::OPEN_EXTERNAL), Chip::Accent).clicked() {
-                actions.push(Action::OpenSelected);
-            }
-            if chip(ui, props, Id::new("details-props"), "Properties", None, Chip::Soft).clicked() {
-                actions.push(Action::Properties);
-            }
-        }
-        sel
+        card.into_any_element()
     }
 
-    /// One item's preview: its picture, its first lines, a folder, or its type's glyph.
-    fn details_preview(&mut self, ui: &Ui, r: Rect, e: &Entry, lines: Option<&[String]>) {
-        let c = colors();
-        let well = shape::corner(shape::TILE);
-        let p = ui.painter();
+    fn details_preview(
+        &mut self,
+        preview_h: f32,
+        e: &Entry,
+        lines: Option<&[String]>,
+        p: &Palette,
+    ) -> AnyElement {
         if e.is_dir {
-            p.rect_filled(r, well, c.well);
-            let w = r.width() * 0.34;
-            widgets::folder_icon(p, Rect::from_center_size(r.center(), Vec2::new(w, w * 0.74)), c.accent_text, |x| x);
-            return;
+            return div()
+                .w_full()
+                .h(px(preview_h))
+                .rounded(px(shape::TILE))
+                .bg(p.surface0)
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family("Segoe Fluent Icons")
+                .text_size(px(46.0))
+                .text_color(p.accent_text)
+                .child(glyph::FOLDER_FILL.to_string())
+                .into_any_element();
         }
         let thumb = thumbs::wants_thumb(&e.name)
-            .then(|| self.thumbs.get(&e.path, true).map(|t| (t.id(), t.size_vec2())))
+            .then(|| self.app.thumbs.get(&e.path, true))
             .flatten();
-        if let (Some((id, size)), false) = (thumb, thumbs::is_program(&e.name)) {
-            // The whole picture, fitted, on a faint well.
-            p.rect_filled(r, well, c.well);
-            let fit = (r.width() / size.x).min(r.height() / size.y);
-            let at = Rect::from_center_size(r.center(), size * fit);
-            egui::Image::from_texture((id, size)).corner_radius(well).paint_at(ui, at);
-            return;
+        if let (Some(image), false) = (&thumb, thumbs::is_program(&e.name)) {
+            return div()
+                .w_full()
+                .h(px(preview_h))
+                .rounded(px(shape::TILE))
+                .bg(p.surface0)
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(img(image.clone()).size_full())
+                .into_any_element();
         }
         if let Some(lines) = lines {
-            // A page: the popup sheet inside a hairline, with the first lines in small monospace.
-            p.rect(r, well, c.popup, egui::Stroke::new(1.0_f32, c.hairline), egui::StrokeKind::Inside);
-            let font = FontId::monospace(10.5);
-            let mut y = r.top() + 12.0;
-            for line in lines {
-                if y + 13.0 > r.bottom() - 8.0 {
-                    break;
-                }
-                draw_text(ui, Rect::from_min_size(egui::pos2(r.left() + 14.0, y), Vec2::new(r.width() - 28.0, 13.0)), line, font.clone(), c.muted, false);
-                y += 13.5;
+            let mut col = div()
+                .w_full()
+                .h(px(preview_h))
+                .rounded(px(shape::TILE))
+                .bg(p.card)
+                .border_1()
+                .border_color(p.border)
+                .p(px(12.0))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+            for line in lines.iter().take(10) {
+                col = col.child(
+                    div()
+                        .font_family("Cascadia Mono")
+                        .text_size(px(10.5))
+                        .text_color(p.muted)
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(line.clone()),
+                );
             }
-            return;
+            return col.into_any_element();
         }
-        let (g, col) = file_icon(e, &c);
-        p.rect_filled(r, well, shows_as(theme::with_alpha(col, 40)));
-        if let Some((id, size)) = thumb {
-            let max = 64.0_f32.min(r.height() * 0.5);
-            let fitted = size * (max / size.x).min(max / size.y);
-            egui::Image::from_texture((id, fitted)).paint_at(ui, Rect::from_center_size(r.center(), fitted));
+        let (g, col) = file_icon(e, p);
+        let mut well = col;
+        well.a = 40.0 / 255.0;
+        let inner = if let Some(image) = thumb {
+            let max_s = 64.0_f32.min(preview_h * 0.5);
+            img(image).w(px(max_s)).h(px(max_s)).into_any_element()
         } else {
-            p.text(r.center(), Align2::CENTER_CENTER, g, icon_font(44.0), col);
-        }
+            div()
+                .font_family("Segoe Fluent Icons")
+                .text_size(px(44.0))
+                .text_color(col)
+                .child(g.to_string())
+                .into_any_element()
+        };
+        div()
+            .w_full()
+            .h(px(preview_h))
+            .rounded(px(shape::TILE))
+            .bg(well)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(inner)
+            .into_any_element()
     }
 
-    /// The tags of the selection as chips, then "+ tag", which opens the list of tags (to put
-    /// on or take off, and to rename). Returns where the next part starts.
-    fn details_tags(&mut self, ui: &mut Ui, sel: &[Entry], inner: Rect, y: f32) -> f32 {
+    fn details_tags(&mut self, sel: &[Entry], p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let on: Vec<usize> = (0..COUNT)
-            .filter(|&i| sel.iter().all(|e| self.tags.mask(&e.path) & (1 << i) != 0))
+            .filter(|&i| sel.iter().all(|e| self.app.tags.mask(&e.path) & (1 << i) != 0))
             .collect();
-        let mut x = inner.left();
-        let mut y = y;
+        let mut wrap = div().flex().flex_wrap().items_center().gap(px(6.0));
         for &i in &on {
-            let name = self.tags.store.name(i).to_owned();
-            let w = chip_width(ui, &name, true, Chip::Soft);
-            if x + w > inner.right() {
-                x = inner.left();
-                y += CHIP_H + 6.0;
-            }
-            let r = Rect::from_min_size(egui::pos2(x, y), Vec2::new(w, CHIP_H));
-            chip(ui, r, Id::new(("details-tag", i)), &name, Some(' '), Chip::Soft);
-            ui.painter().circle_filled(egui::pos2(r.left() + 19.0, r.center().y), 4.5, super::tag_ui::colour(i));
-            x += w + 6.0;
+            let name = self.app.tags.store.name(i).to_owned();
+            wrap = wrap.child(
+                div()
+                    .h(px(26.0))
+                    .px(px(10.0))
+                    .rounded(px(13.0))
+                    .bg(p.surface0)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(super::tag_ui::colour(i)))
+                    .child(div().text_size(px(12.0)).text_color(p.text).child(name)),
+            );
         }
-        let add = "+ tag";
-        let w = chip_width(ui, add, false, Chip::Soft);
-        if x + w > inner.right() {
-            x = inner.left();
-            y += CHIP_H + 6.0;
+        wrap = wrap.child(
+            div()
+                .id("details-add-tag")
+                .h(px(26.0))
+                .px(px(10.0))
+                .rounded(px(13.0))
+                .bg(p.surface0)
+                .border_1()
+                .border_color(p.border)
+                .hover(|s| s.bg(p.surface1))
+                .cursor_pointer()
+                .opacity(0.8)
+                .flex()
+                .items_center()
+                .text_size(px(12.0))
+                .text_color(p.subtext)
+                .child("+ tag")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.tag_menu_open = !this.tag_menu_open;
+                    if !this.tag_menu_open {
+                        this.app.tag_edit = false;
+                    }
+                    cx.notify();
+                })),
+        );
+
+        let mut container = div().flex().flex_col().gap(px(8.0)).child(wrap);
+        if self.tag_menu_open {
+            let paths: Vec<PathBuf> = sel.iter().map(|e| e.path.clone()).collect();
+            container = container.child(self.render_inline_tag_menu(&paths, p, cx));
         }
-        let r = Rect::from_min_size(egui::pos2(x, y), Vec2::new(w, CHIP_H));
-        let resp = ui.scope(|ui| {
-            ui.multiply_opacity(0.75);
-            chip(ui, r, Id::new("details-add-tag"), add, None, Chip::Soft)
-        }).inner;
-        let popup = Id::new("details-tag-menu");
-        if resp.clicked() {
-            ui.memory_mut(|m| m.toggle_popup(popup));
-        }
-        let paths: Vec<PathBuf> = sel.iter().map(|e| e.path.clone()).collect();
-        egui::popup::popup_below_widget(ui, popup, &resp, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-            self.tag_menu(ui, &paths);
-        });
-        y + CHIP_H + 18.0
+        container.into_any_element()
     }
 
-    /// The list of tags for `paths`: click one to put it on all of them or take it off; "Rename
-    /// tags" turns the names into fields.
-    pub(super) fn tag_menu(&mut self, ui: &mut Ui, paths: &[PathBuf]) {
-        let c = colors();
-        ui.set_min_width(220.0);
-        shellman_ui::menu::flat_popup(ui);
-        let mut changed = false;
+    fn render_inline_tag_menu(
+        &mut self,
+        paths: &[PathBuf],
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut box_ = div()
+            .w_full()
+            .rounded(px(10.0))
+            .bg(p.surface0)
+            .border_1()
+            .border_color(p.border_strong)
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+
         for i in 0..COUNT {
-            let on = paths.iter().all(|p| self.tags.mask(p) & (1 << i) != 0);
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(220.0), 32.0), Sense::click());
-            let tag_name = self.tags.store.name(i).to_owned();
-            resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, &tag_name));
-            theme::focus_ring(ui, &resp, rect, shape::MENU_ROW);
-            if resp.hovered() && !self.tag_edit {
-                // A menu row's hover: the faint wash, an outline in high contrast.
-                ui.painter().rect_filled(rect, shape::MENU_ROW, c.row_hover);
-                theme::contrast_outline(ui, rect, shape::MENU_ROW, true, false);
-            }
-            ui.painter().circle_filled(egui::pos2(rect.left() + 19.0, rect.center().y), 5.5, super::tag_ui::colour(i));
-            let text_rect = Rect::from_min_max(egui::pos2(rect.left() + 38.0, rect.top() + 3.0), egui::pos2(rect.right() - 34.0, rect.bottom() - 3.0));
-            if self.tag_edit {
-                let mut name = self.tags.store.name(i).to_owned();
-                let te = ui.put(text_rect, egui::TextEdit::singleline(&mut name).margin(Vec2::new(6.0, 2.0)));
-                shellman_ui::widgets::name_field(&te, &format!("Name of tag {}", i + 1), Some(&name));
-                if te.changed() && self.tags.store.rename(i, &name) {
-                    changed = true;
-                }
+            let on = paths.iter().all(|pp| self.app.tags.mask(pp) & (1 << i) != 0);
+            let mut row = div()
+                .id(SharedString::from(format!("details-tag-opt-{i}")))
+                .h(px(30.0))
+                .px(px(8.0))
+                .rounded(px(shape::MENU_ROW))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().w(px(10.0)).h(px(10.0)).rounded(px(5.0)).bg(super::tag_ui::colour(i)));
+
+            if self.app.tag_edit {
+                let tf = self.tag_inputs[i].clone();
+                tf.update(cx, |f, _| f.set_palette(*p));
+                row = row.child(div().flex_1().child(tf));
             } else {
-                draw_text(ui, text_rect, self.tags.store.name(i), FontId::proportional(14.0), c.text, false);
-                if resp.clicked() {
-                    for p in paths {
-                        changed |= self.tags.store.set(p, i, !on);
-                    }
-                }
+                let name = self.app.tags.store.name(i).to_owned();
+                let paths_click = paths.to_vec();
+                row = row
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.row_hover))
+                    .child(div().flex_1().text_size(px(13.0)).text_color(p.text).child(name))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        let mut changed = false;
+                        for pp in &paths_click {
+                            changed |= this.app.tags.store.set(pp, i, !on);
+                        }
+                        if changed {
+                            this.app.tags_changed();
+                        }
+                        cx.notify();
+                    }));
             }
             if on {
-                ui.painter().text(egui::pos2(rect.right() - 16.0, rect.center().y), Align2::CENTER_CENTER, glyph::CHECK, icon_font(12.0), c.text);
+                row = row.child(
+                    div()
+                        .font_family("Segoe Fluent Icons")
+                        .text_size(px(11.0))
+                        .text_color(p.accent_text)
+                        .child(glyph::CHECK.to_string()),
+                );
             }
+            box_ = box_.child(row);
         }
-        shellman_ui::menu::flat_separator(ui);
-        let label = if self.tag_edit { "Done renaming" } else { "Rename tags…" };
-        if shellman_ui::menu::flat_item(ui, shellman_ui::menu::Icon::Glyph(glyph::RENAME), label, "", false, true) {
-            self.tag_edit = !self.tag_edit;
-        }
-        if changed {
-            self.tags_changed();
-        }
+
+        let edit_label = if self.app.tag_edit { "Done renaming" } else { "Rename tags…" };
+        box_ = box_
+            .child(div().my(px(4.0)).h(px(1.0)).bg(p.border))
+            .child(
+                div()
+                    .id("details-tag-rename-toggle")
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(shape::MENU_ROW))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.row_hover))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.app.tag_edit = !this.app.tag_edit;
+                        if this.app.tag_edit {
+                            for i in 0..COUNT {
+                                let name = this.app.tags.store.name(i).to_owned();
+                                this.tag_inputs[i].update(cx, |tf, cx| tf.set_text(name, cx));
+                            }
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .font_family("Segoe Fluent Icons")
+                            .text_size(px(12.0))
+                            .text_color(p.muted)
+                            .child(glyph::RENAME.to_string()),
+                    )
+                    .child(div().text_size(px(12.5)).text_color(p.text).child(edit_label)),
+            );
+
+        box_.into_any_element()
     }
 }
 

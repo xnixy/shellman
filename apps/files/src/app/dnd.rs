@@ -10,8 +10,8 @@
 //! drops the target took in (through `shell_op`, so progress, conflicts and undo work).
 
 use super::actions::Action;
+use super::geom::{pos2, Pos2, Rect};
 use super::tab::Loc;
-use egui::{Pos2, Rect};
 use shellman_core::transfer::target::{Answer, Handler};
 use shellman_core::transfer::{self, Offer, Payload, COPY, LINK, MOVE, NONE};
 use std::cell::RefCell;
@@ -44,19 +44,10 @@ thread_local! {
     static ZONES: RefCell<Vec<Zone>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Note that a drop on `rect` (clipped to what `ui` shows) lands in `dest`. Later zones are on
-/// top of earlier ones.
-pub(super) fn zone(ui: &egui::Ui, rect: Rect, dest: Dest, radius: f32) {
-    let rect = rect.intersect(ui.clip_rect());
+/// Note that a drop on `rect` lands in `dest`. Later zones are on top of earlier ones.
+pub(super) fn zone(rect: Rect, dest: Dest, radius: f32) {
     if rect.is_positive() {
         ZONES.with(|z| z.borrow_mut().push(Zone { rect, dest, radius }));
-    }
-}
-
-/// A folder's zone, for an item that is one.
-pub(super) fn item_zone(ui: &egui::Ui, rect: Rect, e: &shellman_core::fsops::Entry, radius: f32) {
-    if e.is_dir {
-        zone(ui, rect, Dest::Dir(e.path.clone()), radius);
     }
 }
 
@@ -143,7 +134,6 @@ fn lowest(effects: u32) -> u32 {
 /// The window's drop target: OLE calls it between frames.
 struct Target {
     shared: Arc<Mutex<Shared>>,
-    ctx: egui::Context,
     hwnd: isize,
 }
 
@@ -157,7 +147,7 @@ impl Target {
             let _ = ClientToScreen(HWND(self.hwnd as *mut _), &mut origin);
         }
         let ppp = if ppp > 0.0 { ppp } else { 1.0 };
-        egui::pos2(
+        pos2(
             (pt.0 - origin.x) as f32 / ppp,
             (pt.1 - origin.y) as f32 / ppp,
         )
@@ -178,8 +168,6 @@ impl Target {
             _ => None,
         };
         s.hover = Some(Hover { pos, offer, tab, keys, allowed });
-        drop(s);
-        self.ctx.request_repaint();
         answer
     }
 }
@@ -195,7 +183,6 @@ impl Handler for Target {
 
     fn leave(&self) {
         self.shared.lock().unwrap().hover = None;
-        self.ctx.request_repaint();
     }
 
     fn dropped(&self, payload: Payload, pt: (i32, i32), keys: u32, allowed: u32) -> u32 {
@@ -217,8 +204,6 @@ impl Handler for Target {
                 effect: answer.effect,
             });
         }
-        drop(s);
-        self.ctx.request_repaint();
         answer.effect
     }
 }
@@ -232,7 +217,7 @@ pub(super) struct Dnd {
 
 impl Dnd {
     /// Make the window a drop target. Nothing happens when there is no window.
-    pub(super) fn new(ctx: &egui::Context, hwnd: isize, picker: bool) -> Self {
+    pub(super) fn new(hwnd: isize, picker: bool) -> Self {
         let shared = Arc::new(Mutex::new(Shared {
             picker,
             ..Default::default()
@@ -240,7 +225,6 @@ impl Dnd {
         if hwnd != 0 {
             let target = Target {
                 shared: shared.clone(),
-                ctx: ctx.clone(),
                 hwnd,
             };
             let _ = transfer::target::register(hwnd, Box::new(target));
@@ -252,11 +236,9 @@ impl Dnd {
     }
 }
 
-/// Whether the pointer has moved past the system's drag threshold since it went down.
-pub(super) fn past_threshold(ctx: &egui::Context) -> bool {
+/// Whether the pointer has moved past the system's drag threshold since `from`.
+pub(super) fn past_threshold(from: Pos2, now: Pos2, ppp: f32) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXDRAG, SM_CYDRAG};
-    let (from, now, ppp) = ctx.input(|i| (i.pointer.press_origin(), i.pointer.latest_pos(), i.pixels_per_point));
-    let (Some(from), Some(now)) = (from, now) else { return false };
     let (cx, cy) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
     let d = (now - from) * ppp;
     d.x.abs() > cx.max(1) as f32 || d.y.abs() > cy.max(1) as f32
@@ -265,14 +247,14 @@ pub(super) fn past_threshold(ctx: &egui::Context) -> bool {
 impl super::FileMan {
     /// Before drawing: start this frame's zones, carry out drops, and switch to a tab a drag
     /// has rested on.
-    pub(super) fn dnd_begin(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    pub(super) fn dnd_begin(&mut self, ppp: f32, pointer_down: bool, actions: &mut Vec<Action>) {
         ZONES.with(|z| z.borrow_mut().clear());
-        if self.dnd.dragging_out && !ctx.input(|i| i.pointer.any_down()) {
+        if self.dnd.dragging_out && !pointer_down {
             self.dnd.dragging_out = false;
         }
         let (dropped, tab) = {
             let mut s = self.dnd.shared.lock().unwrap();
-            s.ppp = ctx.pixels_per_point();
+            s.ppp = ppp;
             s.tabs = self
                 .tabs
                 .iter()
@@ -285,13 +267,8 @@ impl super::FileMan {
             (std::mem::take(&mut s.dropped), s.hover.as_ref().and_then(|h| h.tab))
         };
         if let Some((i, since)) = tab {
-            if i != self.active {
-                let rested = since.elapsed();
-                if rested >= TAB_DWELL {
-                    actions.push(Action::SwitchTab(i));
-                } else {
-                    ctx.request_repaint_after(TAB_DWELL - rested);
-                }
+            if i != self.active && since.elapsed() >= TAB_DWELL {
+                actions.push(Action::SwitchTab(i));
             }
         }
         for d in dropped {
@@ -299,27 +276,19 @@ impl super::FileMan {
         }
     }
 
-    /// After drawing: keep the zones for the drop target, and light up the one under a drag.
-    pub(super) fn dnd_end(&mut self, ctx: &egui::Context) {
+    /// After collecting zones during layout: return the hovered drop-zone rect & corner radius.
+    pub(super) fn dnd_end(&mut self) -> Option<(Rect, f32)> {
         let zones = ZONES.with(|z| std::mem::take(&mut *z.borrow_mut()));
         let mut s = self.dnd.shared.lock().unwrap();
         s.zones = zones;
-        let Some(h) = &s.hover else { return };
-        let Some(z) = s.hit(h.pos) else { return };
+        let h = &s.hover;
+        let h = h.as_ref()?;
+        let z = s.hit(h.pos)?;
         let (dest, answer) = s.answer(&h.offer, h.pos, h.keys, h.allowed);
-        if dest.is_none() || answer.effect == NONE && !matches!(z.dest, Dest::Tab(_)) {
-            return;
+        if dest.is_none() || (answer.effect == NONE && !matches!(z.dest, Dest::Tab(_))) {
+            return None;
         }
-        let c = shellman_ui::theme::colors();
-        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop-zone")));
-        let r = egui::CornerRadius::same(z.radius.clamp(0.0, 255.0) as u8);
-        p.rect(
-            z.rect.shrink(1.0),
-            r,
-            shellman_ui::glass::islands::shows_as(shellman_ui::theme::with_alpha(c.accent_fill, 46)),
-            egui::Stroke::new(2.0_f32, c.accent_fill),
-            egui::StrokeKind::Inside,
-        );
+        Some((z.rect, z.radius))
     }
 
     /// Do what a drop asked.
@@ -397,11 +366,10 @@ impl super::FileMan {
     /// Write a new file in `dir` (a dropped or pasted picture or text) on a worker; it is
     /// selected and put into rename when it shows up.
     pub(super) fn write_new(&self, dir: PathBuf, name: &'static str, bytes: Vec<u8>) {
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let tx = self.tx.clone();
         std::thread::spawn(move || {
             let r = super::clip::write_new(&dir, name, &bytes);
             let _ = tx.send(super::Msg::Created(r));
-            ctx.request_repaint();
         });
     }
 
@@ -414,7 +382,7 @@ impl super::FileMan {
     }
 
     /// Start dragging item `r` out: the selection when it is in it, else just it (selected).
-    pub(super) fn drag_out(&mut self, r: usize) {
+    pub(super) fn drag_out(&mut self, r: usize, scale: f32) {
         if self.dnd.dragging_out || self.pick.is_some() {
             return;
         }
@@ -430,13 +398,11 @@ impl super::FileMan {
             return;
         }
         self.dnd.dragging_out = true;
-        let ppp = self.ctx.pixels_per_point();
-        let image = super::drag_image::render(&self.ctx, &entries, ppp);
+        let image = super::drag_image::render(&entries, scale);
         let paths: Vec<PathBuf> = entries.into_iter().map(|e| e.path).collect();
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let tx = self.tx.clone();
         transfer::drag::start(self.hwnd, paths, image, COPY | MOVE | LINK, move |ended| {
             let _ = tx.send(super::Msg::DragEnded(ended));
-            ctx.request_repaint();
         });
     }
 }
@@ -444,6 +410,7 @@ impl super::FileMan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::geom::vec2;
 
     fn shared() -> Shared {
         let mut s = Shared {
@@ -452,14 +419,14 @@ mod tests {
             ..Default::default()
         };
         let z = |x: f32, dest| Zone {
-            rect: Rect::from_min_size(egui::pos2(x, 0.0), egui::vec2(100.0, 100.0)),
+            rect: Rect::from_min_size(pos2(x, 0.0), vec2(100.0, 100.0)),
             dest,
             radius: 0.0,
         };
         // The folder's space, then a folder card on top of it.
         s.zones = vec![
             Zone {
-                rect: Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 1000.0)),
+                rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 1000.0)),
                 dest: Dest::Dir(PathBuf::from(r"C:\T\here")),
                 radius: 0.0,
             },
@@ -484,15 +451,15 @@ mod tests {
     fn the_zone_on_top_takes_the_drop() {
         let s = shared();
         let o = files(&[r"C:\T\x.txt"]);
-        let (d, a) = s.answer(&o, egui::pos2(50.0, 50.0), 0, ALL);
+        let (d, a) = s.answer(&o, pos2(50.0, 50.0), 0, ALL);
         assert_eq!(d, Some(Dest::Dir(PathBuf::from(r"C:\T\here\sub"))));
         assert_eq!(a.effect, MOVE);
         assert_eq!(a.label.as_deref(), Some("sub"));
         // On empty space: the folder shown.
-        let (d, _) = s.answer(&o, egui::pos2(150.0, 500.0), 0, ALL);
+        let (d, _) = s.answer(&o, pos2(150.0, 500.0), 0, ALL);
         assert_eq!(d, Some(Dest::Dir(PathBuf::from(r"C:\T\here"))));
         // Outside every zone: nothing.
-        let (d, a) = s.answer(&o, egui::pos2(5000.0, 5.0), 0, ALL);
+        let (d, a) = s.answer(&o, pos2(5000.0, 5.0), 0, ALL);
         assert_eq!((d, a.effect), (None, NONE));
     }
 
@@ -500,14 +467,14 @@ mod tests {
     fn tabs_stand_for_what_they_show() {
         let s = shared();
         let o = files(&[r"C:\T\x.txt"]);
-        let (d, a) = s.answer(&o, egui::pos2(250.0, 50.0), MK_CTRL, ALL);
+        let (d, a) = s.answer(&o, pos2(250.0, 50.0), MK_CTRL, ALL);
         assert_eq!(d, Some(Dest::Dir(PathBuf::from(r"C:\T\one"))));
         assert_eq!(a.effect, COPY);
-        let (d, a) = s.answer(&o, egui::pos2(450.0, 50.0), 0, ALL);
+        let (d, a) = s.answer(&o, pos2(450.0, 50.0), 0, ALL);
         assert_eq!((d, a.effect), (Some(Dest::Bin), MOVE));
         assert_eq!(a.label.as_deref(), Some("Recycle Bin"));
         // A tab with nowhere to drop (This PC, a tag place).
-        assert_eq!(s.answer(&o, egui::pos2(650.0, 50.0), 0, ALL).1.effect, NONE);
+        assert_eq!(s.answer(&o, pos2(650.0, 50.0), 0, ALL).1.effect, NONE);
     }
     const MK_CTRL: u32 = transfer::MK_CONTROL;
 
@@ -515,14 +482,14 @@ mod tests {
     fn content_and_refusals() {
         let s = shared();
         let pic = Offer { image: true, ..Default::default() };
-        assert_eq!(s.answer(&pic, egui::pos2(50.0, 50.0), 0, ALL).1.effect, COPY);
-        assert_eq!(s.answer(&pic, egui::pos2(450.0, 50.0), 0, ALL).1.effect, NONE, "no pictures in the bin");
+        assert_eq!(s.answer(&pic, pos2(50.0, 50.0), 0, ALL).1.effect, COPY);
+        assert_eq!(s.answer(&pic, pos2(450.0, 50.0), 0, ALL).1.effect, NONE, "no pictures in the bin");
         // A folder dropped on itself.
         let me = files(&[r"C:\T\here\sub"]);
-        assert_eq!(s.answer(&me, egui::pos2(50.0, 50.0), 0, ALL).1.effect, NONE);
+        assert_eq!(s.answer(&me, pos2(50.0, 50.0), 0, ALL).1.effect, NONE);
         // Moving into the folder it is already in.
         let local = files(&[r"C:\T\here\a.txt"]);
-        assert_eq!(s.answer(&local, egui::pos2(150.0, 500.0), 0, ALL).1.effect, NONE);
+        assert_eq!(s.answer(&local, pos2(150.0, 500.0), 0, ALL).1.effect, NONE);
     }
 
     #[test]
@@ -530,9 +497,9 @@ mod tests {
         let mut s = shared();
         s.picker = true;
         let o = files(&[r"C:\T\x.txt"]);
-        assert_eq!(s.answer(&o, egui::pos2(50.0, 50.0), 0, ALL).1.effect, LINK);
-        assert_eq!(s.answer(&o, egui::pos2(50.0, 50.0), 0, COPY | MOVE).1.effect, COPY);
+        assert_eq!(s.answer(&o, pos2(50.0, 50.0), 0, ALL).1.effect, LINK);
+        assert_eq!(s.answer(&o, pos2(50.0, 50.0), 0, COPY | MOVE).1.effect, COPY);
         let text = Offer { text: true, ..Default::default() };
-        assert_eq!(s.answer(&text, egui::pos2(50.0, 50.0), 0, ALL).1.effect, NONE);
+        assert_eq!(s.answer(&text, pos2(50.0, 50.0), 0, ALL).1.effect, NONE);
     }
 }

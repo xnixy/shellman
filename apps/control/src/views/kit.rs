@@ -8,9 +8,6 @@ use shellman_ui::theme::{self, colors, icon_font, Colors};
 
 /// Spacing, in points.
 pub const GAP: f32 = 10.0;
-/// A quick-setting tile is a card set in an island: a little tighter than the island's own
-/// corner (`shape::ISLAND`), so the two read as nested.
-pub const TILE_RADIUS: u8 = 18;
 pub const TILE_INSET: f32 = 12.0;
 pub const CHIP: f32 = 30.0;
 pub const GLYPH: f32 = 16.0;
@@ -120,7 +117,7 @@ pub fn slider(ui: &mut Ui, id: egui::Id, value: f32, glyph: char, name: &str, gl
     }
     ui.painter().text(icon.center(), Align2::CENTER_CENTER, glyph, icon_font(15.0), fg);
     let track = Rect::from_min_max(Pos2::new(icon.right() + 6.0, rect.top()), rect.max);
-    let out = shellman_ui::slider::thin_in(ui, track, id, value, true).named(name);
+    let out = shellman_ui::slider::thin_in_colored(ui, track, id, value, true, c.text).named(name);
     SliderOut { value: out.value, glyph_clicked, dragging: out.dragging() }
 }
 

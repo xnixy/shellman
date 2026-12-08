@@ -197,41 +197,50 @@ impl Control {
         islands
     }
 
-    /// The islands, top to bottom: the connectivity tiles; sound; brightness; now playing
-    /// (when something plays); the battery and the buttons. Each is recorded in `islands`.
+    /// One unified Glasshouse Quick Settings glass island (`28 pt` radius): top utility bar,
+    /// split connectivity pill toggles, `@fg` sound/display sliders, and an `18 pt` inner media card.
     fn modules(&mut self, ui: &mut egui::Ui, islands: &mut Vec<glass::Island>) -> Asked {
-        let live = self.live.as_ref();
         let mut asked = Asked::None;
-        if connect::has_tiles(&self.net) {
-            let (net, links) = (&self.net, self.links);
-            if let Some(a) = island::show(ui, islands, 14.0, |ui| connect::show(ui, net, links)) {
-                asked = Asked::Connect(a);
+        let battery = self.battery;
+        let has_connect = connect::has_tiles(&self.net);
+        let has_sound = self.sound.sound.volume.is_some();
+        let has_display = !self.display.screens.is_empty();
+        let has_media = self.media.now.is_some();
+        let net = &self.net;
+        let links = self.links;
+        let restart_pending = self.restart_pending.load(Ordering::Relaxed);
+        let live = self.live.as_ref();
+
+        island::show(ui, islands, 16.0, |ui| {
+            if let Some(a) = footer::header_row(ui, battery, &mut self.power, restart_pending) {
+                asked = Asked::Footer(a);
             }
-        }
-        if self.sound.sound.volume.is_some() {
-            island::show(ui, islands, 16.0, |ui| {
+            let sep = |ui: &mut egui::Ui| {
+                let c = theme::colors();
+                let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+                ui.painter().hline(r.x_range(), r.center().y, egui::Stroke::new(1.0_f32, c.separator));
+            };
+            if has_connect {
+                sep(ui);
+                if let Some(a) = connect::show(ui, net, links) {
+                    asked = Asked::Connect(a);
+                }
+            }
+            if has_sound {
+                sep(ui);
                 if self.sound.show(ui, live.map(|l| &l.sound)) {
                     asked = Asked::SoundSettings;
                 }
-            });
-        }
-        if !self.display.screens.is_empty() {
-            island::show(ui, islands, 16.0, |ui| {
+            }
+            if has_display {
+                sep(ui);
                 if self.display.show(ui, live.map(|l| &l.brightness)) {
                     asked = Asked::DisplaySettings;
                 }
-            });
-        }
-        if self.media.now.is_some() {
-            island::show(ui, islands, 12.0, |ui| self.media.show(ui, live.map(|l| &l.media)));
-        }
-        let battery = self.battery;
-        island::show(ui, islands, 12.0, |ui| {
-            if let Some(b) = battery {
-                footer::battery(ui, b);
             }
-            if let Some(a) = footer::show(ui, &mut self.power, self.restart_pending.load(Ordering::Relaxed)) {
-                asked = Asked::Footer(a);
+            if has_media {
+                sep(ui);
+                self.media.show(ui, live.map(|l| &l.media));
             }
         });
         asked

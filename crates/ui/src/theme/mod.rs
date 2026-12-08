@@ -14,13 +14,13 @@ pub use icons::{glyph, icon, icon_font, install_fonts, light_font, semibold_font
 pub(crate) use icons::mark_text_font_installed;
 pub use style::{apply, checkbox, contrast_outline, danger_button, dialog, focus_ring, group_heading, muted, primary_button, secondary_button, setting_row, speak, speak_selected, trailing};
 
-use egui::Color32;
+pub use egui::Color32;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Accent presets, each strong enough to carry its text color on dark and light.
 /// Saved by index, so a new one only ever goes at the end.
-pub const PRESETS: [(&str, [u8; 3]); 10] = [
+pub const PRESETS: [(&str, [u8; 3]); 13] = [
     ("Rose", [196, 54, 78]),
     ("Coral", [214, 82, 52]),
     ("Amber", [204, 132, 0]),
@@ -32,7 +32,113 @@ pub const PRESETS: [(&str, [u8; 3]); 10] = [
     ("Slate", [96, 108, 128]),
     // Glasshouse's own blue (#2b59c3); on dark it shows as its soft #8fb4ff-like tone.
     ("Glasshouse", [43, 89, 195]),
+    // Guesthouse GPUI (573bee7) presets.
+    ("Guesthouse Blue", [30, 102, 245]),
+    ("Guesthouse Mauve", [136, 57, 239]),
+    ("Guesthouse Lavender", [114, 135, 253]),
 ];
+
+/// Parses `#RRGGBB` or `RRGGBB` into `[r, g, b]`.
+pub fn parse_hex_rgb(input: &str) -> Option<[u8; 3]> {
+    let trimmed = input.trim().strip_prefix('#').unwrap_or(input.trim());
+    if trimmed.len() != 6 || !trimmed.is_ascii() {
+        return None;
+    }
+    let v = u32::from_str_radix(trimmed, 16).ok()?;
+    Some([((v >> 16) & 0xff) as u8, ((v >> 8) & 0xff) as u8, (v & 0xff) as u8])
+}
+
+/// Formats `[r, g, b]` as `#rrggbb`.
+pub fn format_hex_rgb(rgb: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+}
+
+/// User-defined custom theme colors persisted in `appearance.json` as `#rrggbb` strings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CustomThemeColors {
+    pub bg: [u8; 3],
+    pub surface: [u8; 3],
+    pub text: [u8; 3],
+    pub accent: [u8; 3],
+}
+
+impl CustomThemeColors {
+    /// Default OLED dark starter palette (Guesthouse `573bee7`).
+    pub const fn dark_preset() -> Self {
+        Self {
+            bg: [0x05, 0x05, 0x07],
+            surface: [0x11, 0x11, 0x16],
+            text: [0xf2, 0xf4, 0xf8],
+            accent: [0x89, 0xb4, 0xfa],
+        }
+    }
+
+    /// Clean light starter palette (Guesthouse `573bee7`).
+    pub const fn light_preset() -> Self {
+        Self {
+            bg: [0xef, 0xf1, 0xf5],
+            surface: [0xff, 0xff, 0xff],
+            text: [0x4c, 0x4f, 0x69],
+            accent: [0x1e, 0x66, 0xf5],
+        }
+    }
+
+    pub fn is_dark(self) -> bool {
+        luminance(rgb(self.bg)) < 0.5
+    }
+}
+
+impl Default for CustomThemeColors {
+    fn default() -> Self {
+        Self::dark_preset()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct CustomThemeHex {
+    bg: String,
+    surface: String,
+    text: String,
+    accent: String,
+}
+
+impl Default for CustomThemeHex {
+    fn default() -> Self {
+        let d = CustomThemeColors::dark_preset();
+        Self {
+            bg: format_hex_rgb(d.bg),
+            surface: format_hex_rgb(d.surface),
+            text: format_hex_rgb(d.text),
+            accent: format_hex_rgb(d.accent),
+        }
+    }
+}
+
+impl Serialize for CustomThemeColors {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        CustomThemeHex {
+            bg: format_hex_rgb(self.bg),
+            surface: format_hex_rgb(self.surface),
+            text: format_hex_rgb(self.text),
+            accent: format_hex_rgb(self.accent),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CustomThemeColors {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let hex = CustomThemeHex::deserialize(deserializer)?;
+        let d = CustomThemeColors::dark_preset();
+        Ok(Self {
+            bg: parse_hex_rgb(&hex.bg).unwrap_or(d.bg),
+            surface: parse_hex_rgb(&hex.surface).unwrap_or(d.surface),
+            text: parse_hex_rgb(&hex.text).unwrap_or(d.text),
+            accent: parse_hex_rgb(&hex.accent).unwrap_or(d.accent),
+        })
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum AccentChoice {
@@ -147,17 +253,28 @@ pub struct Colors {
     pub bg: Color32,
     pub popup: Color32,
     pub text: Color32,
+    pub subtext: Color32,
     pub muted: Color32,
     pub warn: Color32,
+    pub warn_bg: Color32,
+    pub success: Color32,
+    pub success_bg: Color32,
     pub row_hover: Color32,
     pub row_selected: Color32,
     pub hairline: Color32,
+    pub border_strong: Color32,
     pub well: Color32,
     pub track: Color32,
+    pub surface0: Color32,
+    pub surface1: Color32,
+    pub accent_bg: Color32,
+    pub accent_border: Color32,
     pub danger: Color32,
+    pub danger_bg: Color32,
     pub danger_text: Color32,
     pub card: Color32,
     pub shadow: Color32,
+    pub modal_scrim: Color32,
     pub sidebar_glass: Color32,
     pub sidebar_solid: Color32,
     pub page_glass: Color32,
@@ -183,17 +300,30 @@ pub struct Colors {
     pub field: Color32,
     /// The 1 px light along the top edge of a raised surface (a menu, a dialog).
     pub rim: Color32,
-    /// The one main button of a view: near-black on light, near-white on dark (not the accent).
+    /// The one main button of a view / active shell pill: near-black on light, near-white on dark.
     pub primary: Color32,
     /// Text on [`Colors::primary`].
     pub on_primary: Color32,
 }
 
-/// The Glasshouse neutrals, untinted: the page and its text in light and dark.
-pub const LIGHT_PAGE: Color32 = Color32::from_rgb(0xf4, 0xf4, 0xf1);
-pub const LIGHT_TEXT: Color32 = Color32::from_rgb(0x1b, 0x1c, 0x1f);
-pub const DARK_PAGE: Color32 = Color32::from_rgb(0x07, 0x08, 0x0a);
-pub const DARK_TEXT: Color32 = Color32::from_rgb(0xf4, 0xf5, 0xf7);
+/// Guesthouse GPUI (`573bee7`) neutrals: OLED dark & clean light.
+pub const LIGHT_MANTLE: Color32 = Color32::from_rgb(0xe6, 0xe9, 0xef);
+pub const LIGHT_PAGE: Color32 = Color32::from_rgb(0xef, 0xf1, 0xf5);
+pub const LIGHT_CARD: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
+pub const LIGHT_SURFACE0: Color32 = Color32::from_rgb(0xdc, 0xe0, 0xe8);
+pub const LIGHT_SURFACE1: Color32 = Color32::from_rgb(0xcc, 0xd0, 0xda);
+pub const LIGHT_TEXT: Color32 = Color32::from_rgb(0x4c, 0x4f, 0x69);
+pub const LIGHT_SUBTEXT: Color32 = Color32::from_rgb(0x5c, 0x5f, 0x77);
+pub const LIGHT_MUTED: Color32 = Color32::from_rgb(0x63, 0x66, 0x7c);
+
+pub const DARK_MANTLE: Color32 = Color32::from_rgb(0x05, 0x05, 0x07);
+pub const DARK_PAGE: Color32 = Color32::from_rgb(0x09, 0x09, 0x0c);
+pub const DARK_CARD: Color32 = Color32::from_rgb(0x11, 0x11, 0x16);
+pub const DARK_SURFACE0: Color32 = Color32::from_rgb(0x19, 0x19, 0x20);
+pub const DARK_SURFACE1: Color32 = Color32::from_rgb(0x24, 0x24, 0x2e);
+pub const DARK_TEXT: Color32 = Color32::from_rgb(0xf2, 0xf4, 0xf8);
+pub const DARK_SUBTEXT: Color32 = Color32::from_rgb(0xc8, 0xcc, 0xd8);
+pub const DARK_MUTED: Color32 = Color32::from_rgb(0x90, 0x95, 0xa5);
 
 /// The accent a dark page shows: the picked one lifted toward white, the soft blue of
 /// Glasshouse's dark accent (#8fb4ff) for its own blue, carrying dark text.
@@ -203,7 +333,7 @@ pub fn dark_accent(accent: Color32) -> Color32 {
 
 /// White or near-black, whichever stands out more on `fill`.
 fn ink_on(fill: Color32) -> Color32 {
-    let dark = Color32::from_rgb(7, 18, 43);
+    let dark = Color32::from_rgb(5, 5, 7);
     if contrast(Color32::WHITE, fill) >= contrast(dark, fill) {
         Color32::WHITE
     } else {
@@ -212,14 +342,14 @@ fn ink_on(fill: Color32) -> Color32 {
 }
 
 impl Colors {
-    /// Glasshouse: a warm off-white or near-black page, hairlines instead of shadows, faint text
-    /// fills for fields and chosen rows, a neutral main button, and the picked accent for what is
-    /// on or chosen (lifted to a soft tone on dark).
+    /// Guesthouse GPUI (`573bee7`) + Glasshouse Shell (`43120c2`) palette.
     pub fn new(light: bool, accent: Color32) -> Self {
-        // How much of the window's acrylic shows through: 0 solid, 1 nearly clear.
         let g = glass();
-        let see =
-            |solid: u8, clear: u8| (solid as f32 + (clear as f32 - solid as f32) * g).round() as u8;
+        let subtle = window_style::window_style().is_subtle();
+        let see = |solid: u8, clear: u8| {
+            let eff = if subtle { (clear as f32 + (solid as f32 - clear as f32) * 0.45).round() as u8 } else { clear };
+            (solid as f32 + (eff as f32 - solid as f32) * g).round() as u8
+        };
         let (bg, text, text_base) = if light {
             (LIGHT_PAGE, LIGHT_TEXT, mix(accent, Color32::BLACK, 0.25))
         } else {
@@ -227,18 +357,20 @@ impl Colors {
         };
         let shown = if light { accent } else { dark_accent(accent) };
         let accent_fill = legible(shown, bg, text, FILL_CONTRAST);
-        // A selected row is a wash of the accent under ordinary text: of the text colour instead
-        // where the accent fell back, or is so light (a yellow on dark) that light text on its
-        // wash would fade.
         let fell_back = accent_fill != shown || (!light && luminance(accent_fill) > 0.62);
         let accent_text = legible(text_base, bg, text, TEXT_CONTRAST);
         let on_accent = ink_on(accent_fill);
-        // Everything below is painted by egui on a see-through window, where a faint light colour
-        // shows far lighter than its alpha says (`shows_as`); dark ones barely change. So every
-        // translucent fill goes through it: a 5 % white card stays a faint wash, not a grey slab.
         use crate::glass::islands::shows_as;
         let faint = |a: u8| shows_as(with_alpha(text, a));
+        let (surf_a, card_a, side_a, page_a) = if subtle {
+            (222u8, 220u8, 219u8, 227u8)
+        } else {
+            (204u8, 194u8, 199u8, 209u8)
+        };
         if light {
+            let green = Color32::from_rgb(0x40, 0xa0, 0x2b);
+            let amber = Color32::from_rgb(0xdf, 0x8e, 0x1d);
+            let red = Color32::from_rgb(0xd2, 0x0f, 0x39);
             Self {
                 light,
                 high_contrast: false,
@@ -249,38 +381,50 @@ impl Colors {
                 bg,
                 popup: Color32::WHITE,
                 text,
-                // Small grey text over a see-through window renders lighter than its colour.
-                muted: Color32::from_rgb(0x55, 0x57, 0x5c),
-                warn: Color32::from_rgb(0x7a, 0x4f, 0x00),
-                row_hover: faint(16),
-                row_selected: if fell_back { faint(24) } else { shows_as(with_alpha(accent_fill, 46)) },
+                subtext: LIGHT_SUBTEXT,
+                muted: LIGHT_MUTED,
+                warn: amber,
+                warn_bg: with_alpha(amber, 36),
+                success: green,
+                success_bg: with_alpha(green, 36),
+                row_hover: faint(15),
+                row_selected: if fell_back { faint(24) } else { shows_as(with_alpha(accent_fill, 36)) },
                 hairline: Color32::from_black_alpha(26),
-                well: faint(14),
-                track: Color32::from_rgb(0xd9, 0xd9, 0xd4),
-                danger: Color32::from_rgb(0xb3, 0x26, 0x1e),
-                danger_text: Color32::from_rgb(0xb3, 0x26, 0x1e),
-                card: shows_as(Color32::from_white_alpha(160)),
-                shadow: Color32::from_black_alpha(20),
-                sidebar_glass: with_alpha(LIGHT_PAGE, 150),
-                sidebar_solid: LIGHT_PAGE,
-                page_glass: shows_as(Color32::from_white_alpha(90)),
+                border_strong: Color32::from_black_alpha(46),
+                well: with_alpha(LIGHT_SURFACE0, 200),
+                track: LIGHT_SURFACE1,
+                surface0: with_alpha(LIGHT_SURFACE0, surf_a),
+                surface1: LIGHT_SURFACE1,
+                accent_bg: if fell_back { faint(24) } else { with_alpha(accent_fill, 36) },
+                accent_border: accent_fill,
+                danger: red,
+                danger_bg: with_alpha(red, 36),
+                danger_text: red,
+                card: with_alpha(LIGHT_CARD, card_a),
+                shadow: Color32::from_black_alpha(22),
+                modal_scrim: Color32::from_rgba_unmultiplied(0x1e, 0x20, 0x30, 92),
+                sidebar_glass: with_alpha(LIGHT_MANTLE, side_a),
+                sidebar_solid: LIGHT_MANTLE,
+                page_glass: shows_as(with_alpha(LIGHT_PAGE, page_a)),
                 shell: shell(true, accent, g),
-                // Translucent, so the window's acrylic shows through the sheet as well.
-                sheet: with_alpha(Color32::WHITE, see(240, 60)),
-                control: faint(18),
-                control_hover: faint(30),
+                sheet: with_alpha(LIGHT_PAGE, see(245, 96)),
+                control: faint(16),
+                control_hover: faint(28),
                 control_active: shows_as(Color32::from_white_alpha(235)),
-                bar: with_alpha(Color32::from_rgb(250, 250, 248), bar_alpha(0.72, 0.62, g)),
-                bar_edge: Color32::from_black_alpha(22),
-                hover_soft: faint(20),
-                press_soft: faint(32),
+                bar: with_alpha(Color32::from_rgb(247, 247, 244), bar_alpha(0.76, 0.68, g)),
+                bar_edge: Color32::from_black_alpha(23),
+                hover_soft: faint(18),
+                press_soft: faint(30),
                 separator: Color32::from_black_alpha(26),
-                field: faint(18),
-                rim: Color32::from_white_alpha(180),
-                primary: LIGHT_TEXT,
+                field: with_alpha(LIGHT_SURFACE0, surf_a),
+                rim: Color32::from_white_alpha(184),
+                primary: Color32::from_rgb(0x1b, 0x1c, 0x1f),
                 on_primary: Color32::WHITE,
             }
         } else {
+            let green = Color32::from_rgb(0xa6, 0xe3, 0xa1);
+            let amber = Color32::from_rgb(0xf9, 0xe2, 0xaf);
+            let red = Color32::from_rgb(0xf3, 0x8b, 0xa8);
             Self {
                 light,
                 high_contrast: false,
@@ -291,39 +435,83 @@ impl Colors {
                 bg,
                 popup: Color32::from_rgb(0x14, 0x17, 0x1c),
                 text,
-                muted: Color32::from_rgb(0xa4, 0xa8, 0xb0),
-                warn: Color32::from_rgb(0xf5, 0xc2, 0x6b),
-                row_hover: faint(16),
-                row_selected: if fell_back { faint(30) } else { shows_as(with_alpha(accent_fill, 58)) },
-                hairline: shows_as(Color32::from_white_alpha(23)),
-                well: faint(14),
-                track: Color32::from_rgb(0x2a, 0x2e, 0x36),
-                danger: Color32::from_rgb(0xd9, 0x47, 0x3d),
-                // Glasshouse's soft red: it has to read as danger on dark glass.
-                danger_text: Color32::from_rgb(0xff, 0x8f, 0x85),
-                card: faint(13),
-                shadow: Color32::from_black_alpha(60),
-                sidebar_glass: with_alpha(DARK_PAGE, 160),
-                sidebar_solid: DARK_PAGE,
-                page_glass: with_alpha(DARK_PAGE, 90),
+                subtext: DARK_SUBTEXT,
+                muted: DARK_MUTED,
+                warn: amber,
+                warn_bg: shows_as(with_alpha(amber, 41)),
+                success: green,
+                success_bg: shows_as(with_alpha(green, 41)),
+                row_hover: faint(20),
+                row_selected: if fell_back { faint(30) } else { shows_as(with_alpha(accent_fill, 46)) },
+                hairline: shows_as(Color32::from_white_alpha(26)),
+                border_strong: shows_as(Color32::from_white_alpha(46)),
+                well: with_alpha(DARK_MANTLE, 204),
+                track: DARK_SURFACE1,
+                surface0: with_alpha(DARK_SURFACE0, surf_a),
+                surface1: DARK_SURFACE1,
+                accent_bg: if fell_back { faint(30) } else { shows_as(with_alpha(accent_fill, 46)) },
+                accent_border: accent_fill,
+                danger: red,
+                danger_bg: shows_as(with_alpha(red, 46)),
+                danger_text: red,
+                card: with_alpha(DARK_CARD, card_a),
+                shadow: Color32::from_black_alpha(72),
+                modal_scrim: Color32::from_rgba_unmultiplied(0x04, 0x04, 0x06, 148),
+                sidebar_glass: with_alpha(DARK_MANTLE, side_a),
+                sidebar_solid: DARK_MANTLE,
+                page_glass: with_alpha(DARK_PAGE, page_a),
                 shell: shell(false, accent, g),
-                // Translucent, so the window's acrylic shows through the sheet as well.
-                sheet: with_alpha(Color32::from_rgb(0x10, 0x12, 0x16), see(240, 40)),
-                // Faint text fills read as one material over glass at every glass amount.
+                sheet: with_alpha(DARK_PAGE, see(245, 76)),
                 control: faint(23),
                 control_hover: faint(36),
                 control_active: faint(44),
-                bar: with_alpha(Color32::from_rgb(0x14, 0x17, 0x1c), bar_alpha(0.66, 0.54, g)),
-                bar_edge: shows_as(Color32::from_white_alpha(18)),
-                hover_soft: faint(20),
-                press_soft: faint(34),
+                bar: with_alpha(Color32::from_rgb(0x10, 0x12, 0x16), bar_alpha(0.68, 0.54, g)),
+                bar_edge: shows_as(Color32::from_white_alpha(23)),
+                hover_soft: faint(23),
+                press_soft: faint(38),
                 separator: shows_as(Color32::from_white_alpha(26)),
-                field: faint(23),
-                rim: Color32::from_white_alpha(41),
-                primary: DARK_TEXT,
-                on_primary: DARK_PAGE,
+                field: with_alpha(DARK_SURFACE0, surf_a),
+                rim: shows_as(Color32::from_white_alpha(46)),
+                primary: Color32::from_rgb(0xf4, 0xf5, 0xf7),
+                on_primary: Color32::from_rgb(0x07, 0x08, 0x0a),
             }
         }
+    }
+
+    /// Builds a palette from user-defined custom hex colors (matching `guesthouse` `ThemePalette`).
+    pub fn from_custom(custom: CustomThemeColors) -> Self {
+        let base = rgb(custom.bg);
+        let light = luminance(base) >= 0.5;
+        let card_rgb = rgb(custom.surface);
+        let text = rgb(custom.text);
+        let accent = rgb(custom.accent);
+        let mantle = mix(base, if light { Color32::from_rgb(0xd0, 0xd4, 0xde) } else { Color32::BLACK }, 0.25);
+        let surf0 = mix(card_rgb, text, 0.08);
+        let surf1 = mix(card_rgb, text, 0.16);
+        let subtext = mix(text, base, 0.28);
+        let muted = mix(text, base, 0.50);
+        let mut c = Self::new(light, accent);
+        c.bg = base;
+        c.text = text;
+        c.subtext = subtext;
+        c.muted = muted;
+        c.sidebar_solid = mantle;
+        c.sidebar_glass = with_alpha(mantle, 200);
+        c.page_glass = with_alpha(base, 210);
+        c.card = with_alpha(card_rgb, 205);
+        c.popup = card_rgb;
+        c.surface0 = with_alpha(surf0, 210);
+        c.surface1 = surf1;
+        c.field = with_alpha(surf0, 210);
+        c.well = with_alpha(mantle, 204);
+        c.track = surf1;
+        c.accent_fill = legible(accent, base, text, FILL_CONTRAST);
+        c.on_accent = ink_on(c.accent_fill);
+        c.accent_text = legible(accent, base, text, TEXT_CONTRAST);
+        c.accent_bg = with_alpha(c.accent_fill, if light { 36 } else { 46 });
+        c.accent_border = c.accent_fill;
+        c.row_selected = c.accent_bg;
+        c
     }
 }
 
@@ -350,19 +538,30 @@ impl Colors {
             bg: window,
             popup: window,
             text,
+            subtext: text,
             muted: grey,
             warn: text,
+            warn_bg: window,
+            success: text,
+            success_bg: window,
             // No hover wash: ordinary text on a highlight wash is not a pair Windows allows.
             row_hover: none,
             // Painted as an outline by the rows that know (`row_selected` is the outline colour).
             row_selected: highlight,
             hairline: text,
+            border_strong: text,
             well: window,
             track: grey,
+            surface0: window,
+            surface1: window,
+            accent_bg: window,
+            accent_border: highlight,
             danger: highlight,
+            danger_bg: window,
             danger_text: text,
             card: window,
             shadow: none,
+            modal_scrim: none,
             sidebar_glass: window,
             sidebar_solid: window,
             page_glass: window,
@@ -391,7 +590,8 @@ impl Colors {
 /// materials hide the same amount at every glass setting.
 pub fn shell(light: bool, accent: Color32, glass: f32) -> Color32 {
     let page = if light { LIGHT_PAGE } else { DARK_PAGE };
-    let alpha = (225.0 + (110.0 - 225.0) * glass.clamp(0.0, 1.0)).round() as u8;
+    let clear_alpha = if window_style::window_style().is_subtle() { 165.0 } else { 110.0 };
+    let alpha = (225.0 + (clear_alpha - 225.0) * glass.clamp(0.0, 1.0)).round() as u8;
     with_alpha(mix(page, accent, NEUTRAL_TINT), alpha)
 }
 
@@ -407,6 +607,34 @@ static LIGHT: AtomicBool = AtomicBool::new(false);
 static ACCENT: AtomicU32 = AtomicU32::new(0xC4364E);
 /// The glass amount, as `f32` bits.
 static GLASS: AtomicU32 = AtomicU32::new(DEFAULT_GLASS.to_bits());
+static CUSTOM_BG: AtomicU32 = AtomicU32::new(0x050507);
+static CUSTOM_SURFACE: AtomicU32 = AtomicU32::new(0x111116);
+static CUSTOM_TEXT: AtomicU32 = AtomicU32::new(0xf2f4f8);
+static CUSTOM_ACCENT: AtomicU32 = AtomicU32::new(0x89b4fa);
+
+fn pack_rgb(c: [u8; 3]) -> u32 {
+    (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32
+}
+
+fn unpack_rgb(v: u32) -> [u8; 3] {
+    [(v >> 16) as u8, (v >> 8) as u8, v as u8]
+}
+
+pub fn set_custom_theme(c: CustomThemeColors) {
+    CUSTOM_BG.store(pack_rgb(c.bg), Ordering::Relaxed);
+    CUSTOM_SURFACE.store(pack_rgb(c.surface), Ordering::Relaxed);
+    CUSTOM_TEXT.store(pack_rgb(c.text), Ordering::Relaxed);
+    CUSTOM_ACCENT.store(pack_rgb(c.accent), Ordering::Relaxed);
+}
+
+pub fn custom_theme() -> CustomThemeColors {
+    CustomThemeColors {
+        bg: unpack_rgb(CUSTOM_BG.load(Ordering::Relaxed)),
+        surface: unpack_rgb(CUSTOM_SURFACE.load(Ordering::Relaxed)),
+        text: unpack_rgb(CUSTOM_TEXT.load(Ordering::Relaxed)),
+        accent: unpack_rgb(CUSTOM_ACCENT.load(Ordering::Relaxed)),
+    }
+}
 
 /// The glass amount a fresh install starts with.
 pub const DEFAULT_GLASS: f32 = 0.72;
@@ -416,9 +644,14 @@ pub fn glass() -> f32 {
     f32::from_bits(GLASS.load(Ordering::Relaxed))
 }
 
+/// Sets the glass amount without requiring an egui context.
+pub fn set_glass_amount(amount: f32) {
+    GLASS.store(amount.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+}
+
 /// Set how much of the acrylic shows through the window, from 0 (solid) to 1 (nearly clear).
 pub fn set_glass(ctx: &egui::Context, amount: f32) {
-    GLASS.store(amount.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    set_glass_amount(amount);
     ctx.request_repaint();
 }
 
@@ -432,6 +665,9 @@ pub fn colors() -> Colors {
     if env::high_contrast() {
         return Colors::high_contrast();
     }
+    if window_style::theme_choice() == window_style::ThemeChoice::Custom {
+        return Colors::from_custom(custom_theme());
+    }
     Colors::new(LIGHT.load(Ordering::Relaxed), accent())
 }
 
@@ -440,10 +676,15 @@ pub fn set_light(light: bool) -> bool {
     LIGHT.swap(light, Ordering::Relaxed) != light
 }
 
+/// Switches the accent color without an egui context. Returns true when it changed.
+pub fn set_accent_color(c: Color32) -> bool {
+    let v = (c.r() as u32) << 16 | (c.g() as u32) << 8 | c.b() as u32;
+    ACCENT.swap(v, Ordering::Relaxed) != v
+}
+
 /// Switch the accent and restyle egui. True when it changed.
 pub fn set_accent(ctx: &egui::Context, c: Color32) -> bool {
-    let v = (c.r() as u32) << 16 | (c.g() as u32) << 8 | c.b() as u32;
-    let changed = ACCENT.swap(v, Ordering::Relaxed) != v;
+    let changed = set_accent_color(c);
     if changed {
         style::apply(ctx);
     }
@@ -544,5 +785,21 @@ mod tests {
         let g = Color32::from_gray(128);
         assert_eq!(Colors::new(true, g).accent_fill, g);
         assert_eq!(Colors::new(false, g).accent_fill, dark_accent(g));
+    }
+
+    #[test]
+    fn custom_theme_round_trips_hex_and_infers_dark_or_light() {
+        let json = serde_json::to_string(&CustomThemeColors::dark_preset()).unwrap();
+        assert!(json.contains("#050507") && json.contains("#89b4fa"), "{json}");
+        let parsed: CustomThemeColors = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, CustomThemeColors::dark_preset());
+        assert!(parsed.is_dark());
+
+        let light = CustomThemeColors::light_preset();
+        assert!(!light.is_dark());
+        let c = Colors::from_custom(light);
+        assert!(c.light);
+        assert_eq!(c.bg, Color32::from_rgb(0xef, 0xf1, 0xf5));
+        assert_eq!(c.accent, Color32::from_rgb(0x1e, 0x66, 0xf5));
     }
 }

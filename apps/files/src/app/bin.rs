@@ -1,27 +1,23 @@
 //! The Recycle Bin as a place: loading it, restoring and deleting its items, emptying it, and the
 //! buttons and menus for that.
-//!
-//! The bin rides on the ordinary tab. Each item becomes an `Entry` keyed by the path the bin
-//! stores it at, so selection, sorting, filtering and thumbnails need nothing new; the original
-//! location and the handle that restore and delete need sit beside it in `Tab::bin`. Opening an
-//! item does nothing, so a file is never launched from the bin.
 
 use super::actions::{Action, Dialog};
-use super::tab::{Loc, SortKey};
-use super::{FileMan, Msg};
-use egui::{Align2, Id, Rect, Sense, Ui};
-use shellman_core::recycle_bin::{self, BinItem, BinState, Handle};
 use super::menu::item;
-use shellman_ui::menu::popup::Entry;
-use shellman_ui::chips::soft_colors;
-use shellman_ui::glass::islands::shows_as;
-use shellman_ui::theme::{self, colors, glyph, icon_font, shape};
+use super::popup::Entry;
+use super::tab::{Loc, SortKey};
+use super::{FileMan, FilesView, Msg};
+use gpui::{
+    div, px, AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled,
+};
+use shellman_core::recycle_bin::{self, BinItem, BinState, Handle};
+use shellman_gpui::Palette;
+use shellman_ui::theme::glyph;
 
 /// Width of the header's slot the two buttons take, in place of the view switch; and the least
 /// it makes do with in a narrow header, the buttons showing only their glyphs.
 pub(super) const BUTTONS_W: f32 = 268.0;
 pub(super) const BUTTONS_LEAST_W: f32 = 76.0;
-const RESTORE_W: f32 = 96.0;
 
 /// Which bin actions make sense now.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -72,12 +68,11 @@ impl FileMan {
     /// List the bin on a worker thread, and tell the folder watcher which folders to follow.
     pub(super) fn load_bin(&mut self, i: usize) {
         let tab = &mut self.tabs[i];
-        let (tx, ctx, id, gen) = (self.tx.clone(), self.ctx.clone(), tab.id, tab.gen);
+        let (tx, id, gen) = (self.tx.clone(), tab.id, tab.gen);
         std::thread::spawn(move || {
             let result = recycle_bin::list();
             let dirs = recycle_bin::watch_dirs();
             let _ = tx.send(Msg::Bin { tab: id, gen, dirs, result });
-            ctx.request_repaint();
         });
     }
 
@@ -163,10 +158,9 @@ impl FileMan {
 
     /// Ask how much is in the bin, then confirm. The count comes back as `Msg::BinState`.
     pub(super) fn bin_ask_empty(&self) {
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let tx = self.tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(Msg::BinState(recycle_bin::state()));
-            ctx.request_repaint();
         });
     }
 
@@ -177,11 +171,10 @@ impl FileMan {
 
     /// Run a bin operation on a worker thread; its result arrives as `Msg::BinDone`.
     fn run_bin(&self, done: String, work: impl FnOnce() -> Result<(), String> + Send + 'static) {
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let tx = self.tx.clone();
         std::thread::spawn(move || {
             let result = work().map(|()| done);
             let _ = tx.send(Msg::BinDone(result));
-            ctx.request_repaint();
         });
     }
 
@@ -195,7 +188,6 @@ impl FileMan {
     }
 
     /// Go to the folder the first selected item was deleted from and select the item's name there.
-    /// The item itself is in the bin, so that folder may not have it; the folder must exist.
     pub(super) fn bin_show_original(&mut self) {
         let tab = &self.tabs[self.active];
         let original = tab
@@ -207,7 +199,6 @@ impl FileMan {
         if original.parent().is_none() {
             return self.toast("That folder no longer exists");
         }
-        // Whether the folder is still there is looked at on a worker (see `probed`).
         self.probe(super::Probed::BinOriginal(original));
     }
 
@@ -221,68 +212,100 @@ impl FileMan {
             .map(|i| format!("\"{}\"", i.original.display()))
             .collect();
         if !text.is_empty() {
-            self.ctx.copy_text(text.join(" "));
+            self.pending_clipboard_text = Some(text.join(" "));
             self.toast("Original path copied");
-        }
-    }
-
-    /// Restore and Empty, as two pills in the header where the view switch sits elsewhere; only
-    /// their glyphs when the header gave `rect` less than `BUTTONS_W`.
-    pub(super) fn bin_buttons(&self, ui: &mut Ui, rect: Rect, actions: &mut Vec<Action>) {
-        let tab = &self.tabs[self.active];
-        let on = enabled(tab.selected.len(), tab.entries.len());
-        let split = if rect.width() > (BUTTONS_W + BUTTONS_LEAST_W) / 2.0 { RESTORE_W } else { (rect.width() - 8.0) / 2.0 };
-        let (restore, empty) = rect.split_left_right_at_x(rect.left() + split);
-        let empty = Rect::from_min_max(egui::pos2(empty.left() + 8.0, empty.top()), empty.max);
-        if pill(ui, restore, glyph::UNDO, "Restore", on.restore, "Restore the selected items", false) {
-            actions.push(Action::BinRestore);
-        }
-        if pill(ui, empty, glyph::DELETE, "Empty Recycle Bin", on.empty, "Delete everything in the bin for good", true) {
-            actions.push(Action::BinEmpty);
         }
     }
 }
 
-/// A pill button with a glyph and a label (only the glyph when the pill is too narrow for it).
-/// True when clicked. `danger` (emptying the bin) gives it Glasshouse's destructive look while it
-/// can be used: red text on a faint red wash inside a hairline.
-fn pill(ui: &mut Ui, rect: Rect, g: char, label: &str, enabled: bool, tip: &str, danger: bool) -> bool {
-    let c = colors();
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let resp = ui.interact(rect, Id::new(("bin-pill", label)), sense).on_hover_text(tip);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    theme::focus_ring(ui, &resp, rect, rect.height() / 2.0);
-    let hovered = enabled && resp.hovered();
-    let (_, _, line) = soft_colors(c.light);
-    let (fill, edge, ink, icon) = if c.high_contrast {
-        // The window colour inside a text-coloured outline (drawn over the fill), no red.
-        (c.control, egui::Stroke::new(1.0_f32, c.text), c.text, c.accent_text)
-    } else if danger && enabled {
-        let wash = shows_as(theme::with_alpha(c.danger_text, if hovered { 46 } else { 22 }));
-        (wash, line, c.danger_text, c.danger_text)
-    } else {
-        (if hovered { c.control_hover } else { c.control }, egui::Stroke::NONE, c.text, c.accent_text)
-    };
-    ui.painter().rect(rect, shape::pill(rect), fill, edge, egui::StrokeKind::Inside);
-    let color = if enabled { ink } else { theme::with_alpha(c.muted, 90) };
-    let glyph_only = rect.width() < 60.0;
-    let (at, align) = if glyph_only {
-        (rect.center(), Align2::CENTER_CENTER)
-    } else {
-        (egui::pos2(rect.left() + 14.0, rect.center().y), Align2::LEFT_CENTER)
-    };
-    ui.painter().text(at, align, g, icon_font(13.0), if enabled { icon } else { color });
-    if glyph_only {
-        return enabled && resp.clicked();
+impl FilesView {
+    /// Restore and Empty Recycle Bin pills for the header.
+    pub(super) fn render_bin_buttons(
+        &self,
+        avail_w: f32,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tab = &self.app.tabs[self.app.active];
+        let on = enabled(tab.selected.len(), tab.entries.len());
+        let compact = avail_w <= (BUTTONS_W + BUTTONS_LEAST_W) / 2.0;
+
+        let pill_btn = |id: &'static str, g: char, label: &'static str, is_on: bool, danger: bool, action: Action| {
+            let bg = if danger && is_on {
+                p.danger_bg
+            } else {
+                p.surface0
+            };
+            let border = if p.high_contrast {
+                p.text
+            } else if danger && is_on {
+                p.danger
+            } else {
+                p.border
+            };
+            let fg = if !is_on {
+                p.muted
+            } else if danger {
+                p.danger_text
+            } else {
+                p.text
+            };
+            let mut el = div()
+                .id(id)
+                .h(px(30.0))
+                .px(px(if compact { 10.0 } else { 12.0 }))
+                .rounded(px(15.0))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .opacity(if is_on { 1.0 } else { 0.45 })
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .font_family("Segoe Fluent Icons")
+                        .text_size(px(12.5))
+                        .text_color(if is_on && !danger { p.accent_text } else { fg })
+                        .child(g.to_string()),
+                );
+            if !compact {
+                el = el.child(div().text_size(px(12.5)).text_color(fg).child(label));
+            }
+            if is_on {
+                el = el
+                    .cursor_pointer()
+                    .hover(|s| s.bg(if danger { p.danger_bg } else { p.surface1 }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.queue_action(action.clone());
+                    }));
+            }
+            el
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(pill_btn(
+                "bin-restore",
+                glyph::UNDO,
+                "Restore",
+                on.restore,
+                false,
+                Action::BinRestore,
+            ))
+            .child(pill_btn(
+                "bin-empty",
+                glyph::DELETE,
+                "Empty Recycle Bin",
+                on.empty,
+                true,
+                Action::BinEmpty,
+            ))
+            .into_any_element()
     }
-    ui.painter().text(
-        egui::pos2(rect.left() + 36.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        egui::FontId::proportional(13.0),
-        color,
-    );
-    enabled && resp.clicked()
 }
 
 /// The right-click menu of an item in the bin.
@@ -305,6 +328,7 @@ pub(super) fn backdrop_entries(no_items: bool) -> Vec<Entry<Action>> {
     e.push(item(Action::Refresh, glyph::REFRESH, "Refresh").hint("F5"));
     e
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,6 +380,6 @@ mod tests {
             ]
         );
         assert_eq!(labels(backdrop_entries(false)), [("Empty Recycle Bin".into(), true), ("Refresh".into(), false)]);
-        // An empty bin has nothing to empty.
         assert_eq!(labels(backdrop_entries(true)), [("Refresh".to_string(), false)]);
-    }}
+    }
+}

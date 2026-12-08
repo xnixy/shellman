@@ -63,7 +63,25 @@ impl Watcher {
         Self::with_quiet(ctx, Duration::from_millis(40))
     }
 
+    /// Headless folder watcher for GPUI windows that poll periodically.
+    pub fn headless() -> Self {
+        Self::with_notify(QUIET, || {})
+    }
+
+    /// Headless quick folder watcher for GPUI windows that poll from their own timer loop.
+    pub fn headless_quick() -> Self {
+        Self::with_notify(Duration::from_millis(40), || {})
+    }
+
     fn with_quiet(ctx: egui::Context, quiet: Duration) -> Self {
+        Self::with_notify(quiet, move || {
+            // The root by name: from this thread a plain `request_repaint` reaches whichever
+            // viewport was last current, and an app with several (the bars) polls in its root.
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        })
+    }
+
+    fn with_notify(quiet: Duration, on_change: impl Fn() + Send + 'static) -> Self {
         let shared = Arc::new(Shared {
             dirs: Mutex::new(Vec::new()),
             ready: Mutex::new(Vec::new()),
@@ -76,7 +94,7 @@ impl Watcher {
             Wake(unsafe { CreateEventW(None, true, false, None) }.map_or(0, |h| h.0 as isize));
         let thread = (wake.0 != 0).then(|| {
             let shared = shared.clone();
-            std::thread::spawn(move || run(&shared, wake, &ctx))
+            std::thread::spawn(move || run(&shared, wake, &on_change))
         });
         Self {
             shared,
@@ -158,7 +176,7 @@ impl EncodeWideNul for std::ffi::OsStr {
     }
 }
 
-fn run(shared: &Shared, wake: Wake, ctx: &egui::Context) {
+fn run(shared: &Shared, wake: Wake, on_change: &dyn Fn()) {
     let mut watches: Vec<(PathBuf, HANDLE)> = Vec::new();
     // Folder -> when it last changed.
     let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
@@ -215,9 +233,7 @@ fn run(shared: &Shared, wake: Wake, ctx: &egui::Context) {
                 pending.remove(d);
             }
             shared.ready.lock().unwrap().extend(due);
-            // The root by name: from this thread a plain `request_repaint` reaches whichever
-            // viewport was last current, and an app with several (the bars) polls in its root.
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            on_change();
         }
     }
     close_all(&mut watches);

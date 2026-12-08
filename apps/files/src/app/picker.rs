@@ -246,7 +246,7 @@ impl super::FileMan {
     /// Hand `paths` to the app. When it wants to check them first, wait for its verdict.
     pub(super) fn pick_finish(&mut self, paths: Vec<PathBuf>) {
         let folder = self.tabs[self.active].loc.dir().map(Path::to_path_buf);
-        let now = self.ctx.input(|i| i.time);
+        let now = self.now_secs();
         let Some(p) = &mut self.pick else { return };
         p.replace = None;
         let response = Response {
@@ -263,7 +263,6 @@ impl super::FileMan {
         if p.session.req.confirm {
             let _ = std::fs::remove_file(shellman_pick::verdict_path(&p.session.path));
             p.waiting = Some(now);
-            self.ctx.request_repaint();
         } else {
             self.pick_end(exit::OK);
         }
@@ -309,20 +308,17 @@ impl super::FileMan {
             }
         }
         host::let_host_take_focus(p.session.req.host_pid);
-        self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        self.close_requested = true;
     }
 
-    /// Each frame: look for the app's verdict while waiting for one, and close if the app has
+    /// Each tick: look for the app's verdict while waiting for one, and close if the app has
     /// gone away.
-    pub(super) fn pick_poll(&mut self) {
-        let now = self.ctx.input(|i| i.time);
+    pub(super) fn pick_poll(&mut self, now: f64) {
         let Some(p) = &mut self.pick else { return };
         if p.done {
             return;
         }
         let every = if p.waiting.is_some() { POLL_WAITING } else { POLL_IDLE };
-        self.ctx
-            .request_repaint_after(std::time::Duration::from_secs_f64(every));
         if now - p.last_poll < every {
             return;
         }

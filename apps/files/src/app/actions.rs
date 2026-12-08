@@ -35,7 +35,7 @@ pub(super) enum Action {
     MenuPress(Option<usize>),
     /// A right click on a row (or the background, None) at this point: open its menu. With
     /// Shift held, the extra entries Explorer shows then are asked for too.
-    MenuOpen(Option<usize>, egui::Pos2),
+    MenuOpen(Option<usize>, super::geom::Pos2, bool),
     /// Shift+F10: the menu for the selection, or the folder.
     MenuKey,
     /// Go to the folder `path` is in and select it there ("Open file location").
@@ -55,8 +55,6 @@ pub(super) enum Action {
     ShowPlace(String),
     /// Picker mode's Esc: put away the replace question, or cancel.
     PickEscape,
-    /// Show a message.
-    Toast(String),
     /// Put this tag (from 0) on the selection, or take it off.
     ToggleTag(usize),
     /// Take every tag off the selection.
@@ -248,7 +246,7 @@ impl super::FileMan {
                         .join(" ")
                 };
                 if !text.is_empty() {
-                    self.ctx.copy_text(text);
+                    self.pending_clipboard_text = Some(text);
                     self.toast("Path copied");
                 }
             }
@@ -268,17 +266,19 @@ impl super::FileMan {
                     .collect();
             }
             Action::MenuPress(row) => {
-                if let Some(t) = self.menu_target(row) {
+                if let Some(t) = self.menu_target(row, false) {
                     self.menu.warm(&t);
                 }
             }
-            Action::MenuOpen(row, pos) => self.open_menu(row, pos),
+            Action::MenuOpen(row, pos, extended) => self.open_menu(row, pos, extended),
             Action::MenuKey => {
                 let tab = &self.tabs[self.active];
                 let row = tab.cursor.filter(|&c| tab.selected.contains(&tab.entry(c).path));
-                let at = row.and_then(|r| super::interact::row_rect(&self.ctx, r)).filter(|r| r.intersects(tab.view_rect));
-                let pos = super::menu::key_point(at, self.ctx.input(|i| i.pointer.latest_pos()), self.ctx.screen_rect());
-                self.open_menu(row, pos);
+                let at = row
+                    .and_then(|r| self.row_rects.get(&r).copied())
+                    .filter(|r| r.intersects(tab.view_rect));
+                let pos = super::menu::key_point(at, self.last_pointer, self.viewport_rect);
+                self.open_menu(row, pos, false);
             }
             Action::OpenTerminal(dir) => {
                 std::thread::spawn(move || {
@@ -313,7 +313,6 @@ impl super::FileMan {
             }
             // Only picker mode has it, and `pick_action` took it.
             Action::PickEscape => {}
-            Action::Toast(t) => self.toast(t),
             Action::ToggleTag(i) => self.toggle_tag(i),
             Action::ClearTags => self.clear_tags(),
             Action::ToggleDetails => self.toggle_details(),
@@ -391,8 +390,8 @@ impl super::FileMan {
     }
 
     /// What the menu for `row` (or the background) acts on: the selection when the row is in it,
-    /// else just the row. Shift held asks for the extra entries.
-    pub(super) fn menu_target(&self, row: Option<usize>) -> Option<shellman_core::shell_menu::Target> {
+    /// else just the row. `extended` asks for the extra shell entries.
+    pub(super) fn menu_target(&self, row: Option<usize>, extended: bool) -> Option<shellman_core::shell_menu::Target> {
         let tab = &self.tabs[self.active];
         // A tag place has no folder: the item's own stands in, for an item's menu only.
         let folder = match (&tab.loc, row) {
@@ -407,14 +406,13 @@ impl super::FileMan {
             }
             Some(r) => vec![tab.entry(r).path.clone()],
         };
-        let extended = self.ctx.input(|i| i.modifiers.shift);
         Some(shellman_core::shell_menu::Target { folder, items, extended })
     }
 
     /// Open the menu for `row` (or the background) at `pos`. Files' own entries show this frame;
     /// the shell's join them as they arrive.
-    fn open_menu(&mut self, row: Option<usize>, pos: egui::Pos2) {
-        let Some(target) = self.menu_target(row) else { return };
+    fn open_menu(&mut self, row: Option<usize>, pos: super::geom::Pos2, extended: bool) {
+        let Some(target) = self.menu_target(row, extended) else { return };
         let background = row.is_none();
         if background {
             self.tabs[self.active].selected.clear();
@@ -426,7 +424,9 @@ impl super::FileMan {
             [one] => tab.row_of(one).is_some_and(|r| tab.entry(r).is_dir),
             _ => false,
         };
-        self.menu.open(&self.ctx, pos, target, is_dir, background, has_clip);
+        let pinned = self.settings.pins.clone();
+        let tags = self.tag_menu_state();
+        self.menu.open(pos, target, is_dir, background, has_clip, &pinned, &tags, self.scale);
     }
 
     fn open_entry(&mut self, e: &Entry, many: bool) {
