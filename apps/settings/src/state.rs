@@ -2,7 +2,7 @@
 //! Edits apply by saving the same files the other apps watch.
 
 use crate::saver::Saver;
-use crate::sections::{AboutView, AccessView, AppsView, DateTimeView, DefaultAppsView, DisplayView, FirefoxView, FontsView, IconsView, MouseView, PowerView, PrivacyView, Section, SoundView, StartupView, StorageView, TerminalView, UpdatesView, WidgetsView};
+use crate::sections::{AboutView, AccessView, AppsView, DateTimeView, DefaultAppsView, DisplayView, FontsView, IconsView, MouseView, PowerView, PrivacyView, Section, SoundView, StartupView, StorageView, TerminalView, UpdatesView, WidgetsView};
 use gpui::{Entity};
 use shellman_core::frames::FramesSettings;
 use shellman_core::settings::bar::BarSettings;
@@ -15,8 +15,6 @@ use shellman_gpui::icons::GpuiIcons;
 use shellman_gpui::theme::Palette;
 use shellman_gpui::TextField;
 use shellman_ui::appearance::Appearance;
-use shellman_ui::theme::window_style::ThemeChoice;
-use shellman_ui::theme;
 
 pub struct State {
     pub look: Appearance,
@@ -70,8 +68,6 @@ pub struct State {
     pub goto: Option<Section>,
     /// The icon pack group's live state (Appearance).
     pub icons: IconsView,
-    /// The Firefox group's live state (Appearance).
-    pub firefox: FirefoxView,
     /// The Terminal page's state; read when the page is shown.
     pub terminal: TerminalView,
     /// About page's live check state.
@@ -111,7 +107,6 @@ impl State {
             fonts: FontsView::default(),
             goto: None,
             icons: IconsView::default(),
-            firefox: FirefoxView::default(),
             terminal: TerminalView::default(),
             about: AboutView::default(),
         };
@@ -142,20 +137,7 @@ impl State {
 
     /// Recomputes headless `shellman-ui` tokens and `Palette` from `self.look`.
     pub fn apply_look(&mut self) {
-        let light = match self.look.theme {
-            ThemeChoice::Windows => {
-                if std::env::var("SHELLMAN_FORCE_LIGHT").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
-                    true
-                } else {
-                    shellman_gpui::detect_windows_light_mode()
-                }
-            }
-            ThemeChoice::Light => true,
-            ThemeChoice::Dark => false,
-            ThemeChoice::Custom => !self.look.custom_theme.is_dark(),
-        };
-        theme::set_light(light);
-        self.look.apply_headless();
+        shellman_gpui::apply_look(&self.look);
         self.palette = Palette::current();
     }
 

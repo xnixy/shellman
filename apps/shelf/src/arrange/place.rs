@@ -11,7 +11,7 @@
 
 use crate::geometry::{self, EDGE_GAP, SHADOW, SHELF_W};
 use crate::widgets::place::{RIGHT, TOP, WIDTH};
-use egui::{pos2, vec2, Pos2, Rect};
+use crate::geom::{pos2, vec2, Pos2, Rect, Vec2};
 use shellman_core::monitors::Monitor;
 use shellman_core::settings::desktop::{Anchor, Arrangement, Edge, Pin, Spot};
 use shellman_ui::glass::guard;
@@ -99,7 +99,7 @@ pub fn spot_for(r: Rect, work: Rect) -> Spot {
 }
 
 /// The rectangle of a widget `size` big at `spot`, inside the work area.
-pub fn at_spot(spot: Spot, work: Rect, size: egui::Vec2) -> Rect {
+pub fn at_spot(spot: Spot, work: Rect, size: Vec2) -> Rect {
     let x = start(spot.x, work.left(), work.right(), size.x);
     let y = start(spot.y, work.top(), work.bottom(), size.y);
     Rect::from_min_size(pos2(x, y), size)
@@ -161,7 +161,7 @@ pub fn widgets(work: Rect, shelf: Option<Rect>, a: &Arrangement, today_h: Option
 }
 
 /// A widget `size` big right under `t` (above it when it does not fit below).
-pub fn under(t: Rect, size: egui::Vec2, work: Rect) -> Rect {
+pub fn under(t: Rect, size: Vec2, work: Rect) -> Rect {
     let below = Rect::from_min_size(pos2(t.left(), t.bottom() + GAP), size);
     if below.bottom() <= work.bottom() + 0.01 {
         return below;

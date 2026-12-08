@@ -6,7 +6,7 @@
 //! so its items lie on a gentle curve bulging away from the edge, and the last pill opens the
 //! folder in Files.
 
-use egui::{pos2, vec2, Pos2, Rect};
+use crate::geom::{pos2, vec2, Pos2, Rect};
 use shellman_core::settings::desktop::Edge;
 
 /// From the screen's edge to the shelf.

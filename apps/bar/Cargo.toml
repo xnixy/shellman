@@ -7,10 +7,10 @@ license.workspace = true
 publish = false
 
 [dependencies]
-eframe.workspace = true
-egui.workspace = true
-raw-window-handle.workspace = true
+gpui.workspace = true
 shellman-core.workspace = true
+shellman-gpui.workspace = true
+shellman-icons.workspace = true
 shellman-ui.workspace = true
 windows.workspace = true
 serde.workspace = true

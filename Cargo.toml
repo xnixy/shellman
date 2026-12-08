@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/*", "apps/*", "integrations/firefox/glass", "xtask"]
+members = ["crates/*", "apps/*", "xtask"]
 resolver = "2"
 
 [workspace.package]
@@ -8,12 +8,12 @@ license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 dirs = "6"
-eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence"] }
-egui = "0.31"
 gpui = { version = "0.2.2", default-features = false, features = ["font-kit"] }
-# Pasted pictures are written as PNG (already built for eframe's icons).
+# Pasted pictures are written as PNG, and icons are handed to GPUI as PNG.
 png = "0.18"
 raw-window-handle = "0.6"
+# Rasterises the app icons' SVG templates (crates/icons); gpui already builds it. No text, no fonts.
+resvg = { version = "0.45", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 shellman-buildinfo = { path = "crates/buildinfo" }
@@ -101,7 +101,7 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
-# Dependencies (egui, image decoding) are far too slow unoptimized; our own code stays quick to build.
+# Dependencies (GPUI, image decoding) are far too slow unoptimized; our own code stays quick to build.
 [profile.dev.package."*"]
 opt-level = 2
 

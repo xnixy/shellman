@@ -424,7 +424,7 @@ mod tests {
             icon: Some(PathBuf::from(STEAM)),
             ..Pin::new("Valve.Steam.Client", Some(PathBuf::from(HELPER)))
         };
-        let items = build(&[saved.clone()], &pin("f"), &[], &[]);
+        let items = build(std::slice::from_ref(&saved), &pin("f"), &[], &[]);
         let item = &items[2];
         assert_eq!(item.icon_source(), Some(PathBuf::from(STEAM)));
         assert_eq!(item.launch(), Some(Launch::Exe { path: PathBuf::from(STEAM), args: String::new() }));

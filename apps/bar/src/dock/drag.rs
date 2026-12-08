@@ -3,13 +3,14 @@
 //! `Dock` decides where a drop lands (see `items::drop_slot`).
 //!
 //! Press on an icon, move past `START` and the icon is picked up. Letting go drops it; Esc cancels.
-//! Letting go before the threshold is an ordinary click, which egui reports itself.
+//! Letting go before the threshold is an ordinary click, which the window's input reports itself.
 
-use egui::Pos2;
+use crate::geom::Pos2;
 
 /// How far, in points, the pointer must travel from where it was pressed before an icon is
 /// picked up. Points scale with the monitor's DPI (6 pt is 9 px at 150%), so the feel is the same
-/// everywhere; it equals egui's own limit for a click, so a press is either a click or a drag.
+/// everywhere; it equals the bars' own limit for a click (`ui::CLICK_SLOP`), so a press is either a
+/// click or a drag.
 pub const START: f32 = 6.0;
 
 #[derive(Default, Debug, PartialEq)]
@@ -121,12 +122,12 @@ mod tests {
     use super::*;
 
     fn p(x: f32, y: f32) -> Option<Pos2> {
-        Some(egui::pos2(x, y))
+        Some(crate::geom::pos2(x, y))
     }
 
     fn pressed() -> Machine {
         let mut m = Machine::default();
-        m.press("a", "app", egui::pos2(100.0, 20.0), 10.0);
+        m.press("a", "app", crate::geom::pos2(100.0, 20.0), 10.0);
         m
     }
 
@@ -155,7 +156,7 @@ mod tests {
         // A press that was released before the machine looked, then a second press.
         let mut m = pressed();
         m.cancel();
-        m.press("a", "app", egui::pos2(100.0, 20.0), 10.0);
+        m.press("a", "app", crate::geom::pos2(100.0, 20.0), 10.0);
         assert!(m.is_for("a"));
         assert_eq!(m.update(None, true, false), Step::Pending);
     }
@@ -199,7 +200,7 @@ mod tests {
     #[test]
     fn one_press_at_a_time_and_per_window() {
         let mut m = pressed();
-        m.press("b", "other", egui::pos2(0.0, 0.0), 0.0);
+        m.press("b", "other", crate::geom::pos2(0.0, 0.0), 0.0);
         assert!(m.is_for("a") && !m.is_for("b"));
         m.update(p(150.0, 20.0), true, false);
         assert_eq!(m.held(), Some(("app", 10.0)));

@@ -47,7 +47,6 @@ use shellman_core::recycle_bin::{BinItem, BinState};
 use shellman_core::wsl::Distro;
 use shellman_gpui::icons::GpuiIcons;
 use shellman_gpui::{Palette, TextField};
-use shellman_ui::theme::AccentChoice;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -216,7 +215,6 @@ pub(crate) struct FileMan {
     narrow: bool,
     look: shellman_ui::appearance::Appearance,
     look_watch: shellman_core::watch::Watcher,
-    last_accent_check: f64,
     toast: Option<(String, f64)>,
     save_pending: bool,
     title: String,
@@ -316,7 +314,6 @@ impl FileMan {
             narrow: false,
             look,
             look_watch,
-            last_accent_check: 0.0,
             toast: None,
             save_pending: false,
             title: String::new(),
@@ -694,7 +691,7 @@ impl FileMan {
         true
     }
 
-    fn track_system(&mut self, now: f64) -> bool {
+    fn track_system(&mut self) -> bool {
         let mut changed = false;
         if !self.look_watch.poll().is_empty() {
             let look = shellman_ui::appearance::Appearance::load_or(self.look);
@@ -704,9 +701,7 @@ impl FileMan {
                 changed = true;
             }
         }
-        if self.look.accent == AccentChoice::System && now - self.last_accent_check > 2.0 {
-            self.last_accent_check = now;
-            shellman_gpui::init_theme();
+        if shellman_gpui::follow_system(&self.look) {
             changed = true;
         }
         changed
@@ -765,8 +760,17 @@ impl FilesView {
         let p = Palette::current();
         let focus_handle = cx.focus_handle();
 
-        let search_input = cx.new(|cx| TextField::new("", "Search", p, cx));
-        let path_input = cx.new(|cx| TextField::new("", "Path", p, cx));
+        // The toolbar's pill draws their box.
+        let search_input = cx.new(|cx| {
+            let mut f = TextField::new("", "Search", p, cx);
+            f.set_bare(true);
+            f
+        });
+        let path_input = cx.new(|cx| {
+            let mut f = TextField::new("", "Path", p, cx);
+            f.set_bare(true);
+            f
+        });
         let rename_input = cx.new(|cx| TextField::new("", "New name", p, cx));
         let pick_name_input = cx.new(|cx| TextField::new("", "File name", p, cx));
         let tag_inputs = std::array::from_fn(|i| {
@@ -923,7 +927,7 @@ impl FilesView {
         dirty |= self.app.watch_tabs();
         self.app.clip.poll();
         self.app.run_tag_check(now);
-        dirty |= self.app.track_system(now);
+        dirty |= self.app.track_system();
 
         let show_hidden = self.app.settings.show_hidden;
         for t in &mut self.app.tabs {
@@ -1159,7 +1163,6 @@ impl Render for FilesView {
             .track_focus(&self.focus_handle)
             .key_context("Files")
             .size_full()
-            .bg(p.bg)
             .text_color(p.text)
             .font_family("Segoe UI")
             .relative()

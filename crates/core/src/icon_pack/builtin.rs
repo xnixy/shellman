@@ -1,6 +1,7 @@
-//! Islands, the icon pack built into shellman and its default: the dock tiles of the design
-//! mockups. Its SVGs are compiled into every app (`build.rs` reads them from
-//! `assets/icon-packs/islands`), so it needs no files beside the exes and nothing written anywhere.
+//! Neon, the icon pack built into shellman and its default: other apps' tiles in the look of
+//! shellman's own icons (`crates/icons`). Its SVGs are compiled into every app (`build.rs` reads
+//! them from `assets/icon-packs/neon`), so it needs no files beside the exes and nothing written
+//! anywhere.
 //!
 //! Its icons are known by paths that exist nowhere on disk (`PREFIX` + name + `.svg`). They go
 //! through the same index, lookups and thumbnail workers as a pack on disk; only the drawing
@@ -9,22 +10,26 @@
 use super::index::PackIndex;
 use std::path::{Path, PathBuf};
 
-include!(concat!(env!("OUT_DIR"), "/islands.rs"));
+include!(concat!(env!("OUT_DIR"), "/builtin_pack.rs"));
 
 /// The built-in pack's name, as `icons.json` stores it. No folder under `icon-packs` can take it
 /// (see `import`).
-pub const NAME: &str = "Islands";
+pub const NAME: &str = "Neon";
+
+/// The names the built-in pack had before, which a saved `icons.json` may still hold: they mean
+/// the built-in pack too (`settings` reads them as `NAME`), and no folder can take them either.
+pub const FORMER_NAMES: &[&str] = &["Islands"];
 
 /// What its icons' paths start with: not a path any file can have.
-const PREFIX: &str = "shellman-builtin:/islands/";
+const PREFIX: &str = "shellman-builtin:/neon/";
 
 /// At or under this many pixels the small variant is drawn: a heavier, larger glyph that holds
 /// at 16 to 24 px (a list row's icon is asked for at 64 px and shown at 24 points).
 pub const SMALL_MAX_PX: u32 = 64;
 
-/// Is this the built-in pack's name?
+/// Is this the built-in pack's name, now or before?
 pub fn is_builtin(pack: &str) -> bool {
-    pack.eq_ignore_ascii_case(NAME)
+    pack.eq_ignore_ascii_case(NAME) || FORMER_NAMES.iter().any(|n| pack.eq_ignore_ascii_case(n))
 }
 
 /// The path an icon of the pack is known by.
@@ -57,19 +62,32 @@ mod tests {
         for (name, big, small) in FILES {
             for (data, px) in [(big, 256), (small, 32)] {
                 let img = raster::svg_data(data, px).unwrap_or_else(|| panic!("{name} does not parse"));
-                // A full tile: the centre and the middle of each edge are opaque.
-                let at = |x: usize, y: usize| img.pixels[y * px as usize + x].a();
-                let (mid, last) = (px as usize / 2, px as usize - 1);
+                // A whole Neon plate (4..96 of 100, as shellman's own icons): the centre and the
+                // middle of each edge, just inside the plate, are opaque.
+                let at = |x: usize, y: usize| img.pixels[y * px as usize + x][3];
+                let (mid, inset) = (px as usize / 2, px as usize * 8 / 100);
+                let last = px as usize - 1 - inset;
                 assert_eq!(at(mid, mid), 255, "{name}");
-                assert!(at(mid, 0) > 200 && at(0, mid) > 200 && at(mid, last) > 200, "{name} is not a full tile");
-                // And a white (or, on a light tile, dark) glyph is on it: not one colour all over.
+                for (x, y) in [(mid, inset), (inset, mid), (last, mid), (mid, last)] {
+                    assert_eq!(at(x, y), 255, "{name} is not a whole plate at {x},{y}");
+                }
+                // And a bright glyph is on it: not one colour all over.
                 let first = img.pixels[mid * px as usize + mid / 4];
-                let far = |p: &egui::Color32| {
-                    (p.r() as i32 - first.r() as i32).abs() + (p.g() as i32 - first.g() as i32).abs() + (p.b() as i32 - first.b() as i32).abs()
-                };
-                assert!(img.pixels.iter().any(|p| p.a() == 255 && far(p) > 150), "{name} has no glyph");
+                let far = |p: &[u8; 4]| (0..3).map(|i| (p[i] as i32 - first[i] as i32).abs()).sum::<i32>();
+                assert!(img.pixels.iter().any(|p| p[3] == 255 && far(p) > 150), "{name} has no glyph");
             }
         }
+    }
+
+    #[test]
+    fn its_names_now_and_before_are_the_built_in() {
+        assert_eq!(NAME, "Neon");
+        for n in ["Neon", "neon", "Islands", "ISLANDS"] {
+            assert!(is_builtin(n), "{n}");
+        }
+        assert!(!is_builtin("Papirus") && !is_builtin("Neon (folder)"));
+        // shellman's own apps take their accent-aware icons from `crates/icons`, never the pack.
+        assert!(FILES.iter().all(|(n, _, _)| !n.starts_with("shellman-")));
     }
 
     #[test]
@@ -110,7 +128,21 @@ mod tests {
         assert_eq!(exe(r"C:\x\7zFM.exe").as_deref(), Some("archive-manager"));
         assert_eq!(exe(r"C:\x\zed.exe").as_deref(), Some("zed"));
         assert_eq!(exe(r"C:\x\git-bash.exe").as_deref(), Some("git"));
-        let id = |i: &str, n: &str| find(None, i, Some(n));
+        assert_eq!(exe(r"C:\Users\u\AppData\Local\Google\Gemini\app-1.26.0\Gemini.exe").as_deref(), Some("gemini"));
+        assert_eq!(exe(r"C:\Users\u\AppData\Local\Superlogical\Rex\rex.exe").as_deref(), Some("rex"));
+        assert_eq!(find(None, "AnthropicPBC.Claude_fnn82j28hfe8t!Claude", Some("Claude")).as_deref(), Some("claude"));
+        assert_eq!(find(None, "Superlogical.Rex", Some("Rex")).as_deref(), Some("rex"));
+        // A Chrome Canary profile's pin: its own id and name, Chrome's program.
+        assert_eq!(
+            find(
+                Some(r"C:\Users\u\AppData\Local\Google\Chrome SxS\Application\chrome.exe"),
+                "ChromeCanary.SYWZVI2WIQCH2ZZAV4.UserData.Profile1",
+                Some("Nick (ruxn) - Chrome")
+            )
+            .as_deref(),
+            Some("google-chrome")
+        );
+        let id =|i: &str, n: &str| find(None, i, Some(n));
         assert_eq!(id("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", "Terminal").as_deref(), Some("utilities-terminal"));
         assert_eq!(id("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", "Calculator").as_deref(), Some("accessories-calculator"));
         assert_eq!(id("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", "Notepad").as_deref(), Some("accessories-text-editor"));

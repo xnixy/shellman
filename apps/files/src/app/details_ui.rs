@@ -193,7 +193,7 @@ impl super::FilesView {
                             .id("details-back")
                             .w(px(30.0))
                             .h(px(30.0))
-                            .rounded(px(15.0))
+                            .rounded(px(8.0))
                             .bg(p.surface0)
                             .border_1()
                             .border_color(p.border)

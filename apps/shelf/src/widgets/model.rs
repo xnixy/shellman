@@ -4,7 +4,7 @@
 
 use super::feeds::{CalStatus, State};
 use super::place::TodayShape;
-use egui::Color32;
+use shellman_ui::theme::Color32;
 use shellman_core::calendar::select::{self, Group};
 use shellman_core::calendar::time::{civil_from_days, weekday, DAY};
 use shellman_core::system::media::NowPlaying;

@@ -1,120 +1,125 @@
-//! One widget's window on one monitor: an egui viewport of its own (deferred: drawn when it asks,
-//! not with every frame of the shelves), with the shelf windows' manners (desktop level, never
-//! activated, not in Alt+Tab, steps aside for a fullscreen app). Each widget has its own window,
-//! so each can be put anywhere on its monitor (arrange mode) without a window growing towards
-//! the monitor's size. Made once for its monitor, its glass attached once when first found,
-//! moved only when where it should be changes; dropped (glass first) when its monitor goes.
+//! One widget's window on one monitor: a transparent surface of its own with the shelf windows'
+//! manners (desktop level, never activated, not in Alt+Tab, steps aside for a fullscreen app).
+//! Each widget has its own window, so each can be put anywhere on its monitor (arrange mode)
+//! without a window growing towards the monitor's size. Its glass is attached once, when it is
+//! made; it goes (glass first) when its monitor or its widget does.
+//!
+//! It draws when the widgets wake it (new data, the settings, the look, a fullscreen app), when
+//! the pointer moves over it, and by its own timer: once a minute, or once a second while
+//! something plays.
 
-use super::place;
-use crate::arrange::place::WidgetPlacement;
-use crate::arrange::Item;
-use crate::geometry::SHADOW;
-use crate::{log, window};
-use shellman_core::monitors::Monitor;
-use shellman_ui::glass::{GlassPanel, Style};
-use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
+use super::paint::{self, Paint};
+use super::{place, Widgets};
+use crate::arrange::{self, Item};
+use shellman_gpui::surface::solid_islands;
+use gpui::{div, Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription, Task, Window};
+use shellman_gpui::access::Access;
+use shellman_gpui::surface::{glass_style, GlassPanel};
+use shellman_gpui::wake;
+use shellman_ui::glass::Island;
+use std::time::{Duration, Instant};
 
 pub struct WidgetView {
-    pub id: egui::ViewportId,
-    pub device: String,
-    /// Today or Now playing.
-    pub kind: Item,
-    title: String,
-    pub hwnd: Option<isize>,
-    pub panel: Option<GlassPanel>,
-    pub monitor: Monitor,
-    pub placed: Option<WidgetPlacement>,
-    shown: bool,
-}
-
-/// The tallest a widget of `kind` grows.
-pub fn max_height(kind: Item) -> f32 {
-    match kind {
-        Item::Playing => place::playing_height(),
-        _ => place::today_max(),
-    }
+    widgets: Entity<Widgets>,
+    hwnd: isize,
+    panel: Option<GlassPanel>,
+    access: Access,
+    /// The next frame the widget asked for by itself, and when it is due.
+    tick: Option<(Instant, Task<()>)>,
+    _subs: Vec<Subscription>,
 }
 
 impl WidgetView {
-    pub fn new(monitor: Monitor, kind: Item) -> Self {
-        let device = monitor.device.clone();
-        let name = if kind == Item::Playing { "playing" } else { "today" };
-        Self {
-            id: egui::ViewportId::from_hash_of(("shellman widgets", &device, name)),
-            // Never the shelf's own title, which is how the desktop finds the shelf.
-            title: format!("{} {name} {device}", shellman_core::desktop_menu::shelf_title()),
-            device,
-            kind,
-            hwnd: None,
-            panel: None,
-            monitor,
-            placed: None,
-            shown: false,
-        }
+    pub fn new(widgets: Entity<Widgets>, hwnd: isize, kind: Item, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let panel = (hwnd != 0).then(|| {
+            let panel = GlassPanel::attach(hwnd, glass_style(place::RADIUS));
+            panel.set_islands_only(&[], 1.0, None);
+            panel
+        });
+        let waker = wake::waker(cx, |_: &mut Self, cx| cx.notify());
+        let access = Access::attach(hwnd, kind.label(), waker);
+        let subs = vec![cx.observe(&widgets, |_, _, cx| cx.notify())];
+        Self { widgets, hwnd, panel, access, tick: None, _subs: subs }
     }
 
-    /// Hidden until placed; sized for its widget, never the monitor.
-    pub fn builder(&self) -> egui::ViewportBuilder {
-        let mut b = egui::ViewportBuilder::default()
-            .with_title(self.title.clone())
-            .with_inner_size([place::WIDTH + 2.0 * SHADOW, max_height(self.kind) + 2.0 * SHADOW])
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_resizable(false)
-            .with_taskbar(false)
-            .with_visible(false);
-        // Made on its own monitor, so it never appears elsewhere first.
-        let r = self.monitor.work;
-        if self.monitor.scale.is_finite() && self.monitor.scale > 0.0 {
-            b = b.with_position([r.left as f32 / self.monitor.scale, r.top as f32 / self.monitor.scale]);
-        }
-        b
+    pub fn hwnd(&self) -> isize {
+        self.hwnd
     }
 
-    /// Find the window once made; give it its manners and its glass, once.
-    pub fn adopt(&mut self) -> bool {
-        if self.hwnd.is_some() {
-            return true;
-        }
-        let Some(hwnd) = crate::own_window(&self.title) else { return false };
-        window::prepare_other(hwnd);
-        let panel = GlassPanel::attach(hwnd, Style::from_theme(place::RADIUS));
-        panel.set_islands_only(&[], 1.0, None);
-        self.panel = Some(panel);
-        self.hwnd = Some(hwnd);
-        log::line(format!("window for {}", self.title));
-        true
+    /// The window is about to close: its glass goes first.
+    pub fn close(&mut self) {
+        self.panel = None;
+        self.tick = None;
     }
 
-    /// Put the window where its widget is to be (`want`); shown the first time.
-    pub fn place(&mut self, want: Option<WidgetPlacement>) {
-        let Some(hwnd) = self.hwnd else { return };
-        let Some(p) = want else {
-            self.placed = None;
-            return;
-        };
-        if self.placed == Some(p) {
+    /// Draw again after `after`, unless a frame is already due sooner.
+    fn tick_in(&mut self, after: Duration, cx: &mut Context<Self>) {
+        let due = Instant::now() + after;
+        if self.tick.as_ref().is_some_and(|(at, _)| *at <= due + Duration::from_millis(50) && *at > Instant::now()) {
             return;
         }
-        window::place(hwnd, p.rect);
-        self.placed = Some(p);
-        if !self.shown {
-            self.shown = true;
-            unsafe {
-                let _ = ShowWindow(HWND(hwnd as *mut _), SW_SHOWNOACTIVATE);
-            }
-        }
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(after).await;
+            let _ = this.update(cx, |v, cx| {
+                v.tick = None;
+                cx.notify();
+            });
+        });
+        self.tick = Some((due, task));
     }
 }
 
-impl Drop for WidgetView {
-    fn drop(&mut self) {
-        // The glass first, then the window's manners; the window closes when no longer declared.
-        self.panel = None;
-        if let Some(hwnd) = self.hwnd {
-            window::forget(hwnd);
+impl Render for WidgetView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scale = window.scale_factor();
+        let vs = window.viewport_size();
+        let size = (f32::from(vs.width), f32::from(vs.height));
+        let hwnd = self.hwnd;
+        let out = self.widgets.update(cx, |w, _| w.frame_of(hwnd, scale));
+        if out.again {
+            window.request_animation_frame();
         }
-        log::line(format!("closed {}", self.title));
+        if let Some(t) = out.tick {
+            self.tick_in(t, cx);
+        }
+        let style = glass_style(place::RADIUS);
+        let islands: Vec<Island> = out.frame.iter().map(|f| Island::at(f.island.ltwh(), place::RADIUS)).collect();
+        let composed = match &self.panel {
+            Some(panel) => {
+                panel.set_style(style);
+                // Only the island shows and takes clicks; the rest lets the desktop through.
+                panel.set_islands_only(&islands, scale, None);
+                panel.composed()
+            }
+            None => false,
+        };
+        let mut root = div().size_full().relative().font_family(crate::ui::FONT);
+        if !composed {
+            root = root.children(solid_islands(&islands, &style));
+        }
+        let Some(f) = out.frame else {
+            self.access.publish(size, scale);
+            return root;
+        };
+        let mut d = Paint { window, access: &mut self.access, widgets: self.widgets.clone(), arranging: f.arranging, out: Vec::new() };
+        match (f.kind, &f.today, &f.playing) {
+            (Item::Today, Some(m), _) => paint::today(&mut d, f.island, m),
+            (Item::Playing, _, Some(m)) => paint::playing(&mut d, f.island, m, f.art.clone()),
+            (Item::Playing, _, None) => paint::playing_stand_in(&mut d, f.island),
+            _ => {}
+        }
+        let mut children = d.out;
+        if f.arranging {
+            // A piece to drag, on top of its buttons (which do nothing now).
+            let (key, kind, on_monitor, mon_scale) = (f.key.clone(), f.kind, f.on_monitor, f.scale);
+            let widgets = self.widgets.clone();
+            children.push(paint::arrange_cover(f.island, place::RADIUS, f.selected, move |_, window, cx| {
+                arrange::start_drag(&key, kind, on_monitor, mon_scale);
+                window.request_animation_frame();
+                widgets.read(cx).shelf.wake();
+            }));
+        }
+        self.access.publish(size, scale);
+        root.children(children)
     }
 }

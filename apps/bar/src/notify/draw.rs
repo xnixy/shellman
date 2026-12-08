@@ -4,14 +4,21 @@
 //! the islands, for the window's glass, and what was clicked.
 
 use super::layout::{self, Parts, BUTTON_H, PAD_X, RADIUS};
-use egui::{pos2, vec2, Align2, Color32, FontId, Rect, Sense, TextureId, Ui, Vec2};
+use crate::geom::{pos2, vec2, Rect, Vec2};
+use crate::ui::islands::{self, Isle};
+use crate::ui::paint::{faded, mix, theme, with_alpha};
+use crate::ui::widgets::{chip, chip_width, round_icon, soft_colors, switch, Chip, SWITCH};
+use crate::ui::{Font, Sense, Ui};
+use gpui::{div, App, AppContext, Entity, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Rgba, Styled};
 use shellman_core::notify::Toast;
-use shellman_ui::chips::{chip, chip_width, round_icon, soft_colors, Chip};
-use shellman_ui::glass::{islands, Island};
-use shellman_ui::theme::{self, colors, glyph, icon_font, mix, semibold_font, with_alpha};
-use shellman_ui::widgets::{draw_text, paint_switch, SWITCH};
+use shellman_gpui::access::{Item, Role};
+use shellman_gpui::{Palette, TextField};
+use shellman_ui::theme::glyph;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 const ICON: f32 = 16.0;
@@ -19,7 +26,7 @@ const CLOSE: f32 = 24.0;
 const BUTTON_GAP: f32 = 8.0;
 
 /// Loads an app's icon: None until it has arrived.
-pub type Icons<'a> = &'a mut dyn FnMut(&egui::Context, &Path) -> Option<(TextureId, Vec2)>;
+pub type Icons<'a> = &'a mut dyn FnMut(&Path) -> Option<Arc<gpui::Image>>;
 
 /// One toast as placed this frame.
 pub struct Card<'a> {
@@ -74,89 +81,91 @@ pub enum Event {
 }
 
 pub struct Drawn {
-    pub islands: Vec<Island>,
+    pub islands: Vec<Isle>,
     pub events: Vec<Event>,
     /// A reply box has the keyboard.
     pub typing: bool,
 }
 
-/// The body font, for measuring as well as drawing.
-pub fn body_font() -> FontId {
-    FontId::proportional(13.5)
+/// The reply boxes: one text field per toast with a reply, and the toast whose box had Enter
+/// pressed in it since the last frame.
+#[derive(Default)]
+pub struct Replies {
+    pub fields: HashMap<u32, Entity<TextField>>,
+    pub entered: Rc<Cell<Option<u32>>>,
 }
 
-/// Wrapped text heights from egui's fonts, for `layout`.
-pub struct Fonts<'a>(pub &'a egui::Context);
-
-impl layout::Measure for Fonts<'_> {
-    fn height(&self, text: &str, width: f32) -> f32 {
-        self.0.fonts(|f| f.layout(text.to_owned(), body_font(), Color32::WHITE, width)).size().y
+impl Replies {
+    /// The text typed for `id`, if a box was made for it.
+    pub fn text(&self, id: u32, cx: &App) -> String {
+        self.fields.get(&id).map(|f| f.read(cx).text().to_owned()).unwrap_or_default()
     }
 }
 
-pub fn draw(ctx: &egui::Context, view: &View, replies: &mut HashMap<u32, String>, icons: Icons) -> Drawn {
+/// The body font, for measuring as well as drawing.
+pub fn body_font() -> Font {
+    Font::new(13.5)
+}
+
+/// Wrapped text heights from the window's text system, for `layout`.
+pub struct Fonts<'a, 'b>(pub std::cell::RefCell<&'a mut Ui<'b>>);
+
+impl layout::Measure for Fonts<'_, '_> {
+    fn height(&self, text: &str, width: f32) -> f32 {
+        self.0.borrow_mut().wrapped_height(text, body_font(), width)
+    }
+}
+
+pub fn draw(ui: &mut Ui, cx: &mut App, view: &View, replies: &mut Replies, icons: Icons) -> Drawn {
     let mut out = Drawn { islands: Vec::new(), events: Vec::new(), typing: false };
-    egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| {
-        let under = ui.painter().add(egui::Shape::Noop);
-        if let Some(rect) = view.controls {
-            out.islands.push(Island::pill(rect));
-            controls(ui, rect, view, &mut out.events);
+    let under = ui.placeholder();
+    if let Some(rect) = view.controls {
+        out.islands.push(Isle::pill(rect));
+        controls(ui, rect, view, &mut out.events);
+    }
+    for card in &view.cards {
+        out.islands.push(Isle { opacity: card.opacity, ..Isle::new(card.rect, RADIUS) });
+        if let Some(n) = card.group.filter(|&n| n >= 2 && !theme().high_contrast) {
+            draw_stack_depth(ui, card, n);
         }
-        for card in &view.cards {
-            out.islands.push(Island { opacity: card.opacity, ..Island::new(card.rect, RADIUS) });
-            if let Some(n) = card.group.filter(|&n| n >= 2 && !colors().high_contrast) {
-                draw_stack_depth(ui, card, n);
-            }
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(card.rect));
-            child.multiply_opacity(card.opacity);
-            draw_card(&mut child, card, replies, icons, &mut out);
-        }
-        let style = super::style();
-        if !view.composed {
-            ui.painter().set(under, egui::Shape::Vec(islands::solid_shapes(&out.islands, &style)));
-        } else if !colors().light {
-            // As the top bar does: enough tint under small text over the clearest glass.
-            let fill = crate::topbar::scrim(style.tint);
-            let shapes = out
-                .islands
-                .iter()
-                .map(|i| egui::Shape::rect_filled(i.rect, i.radius.round() as u8, with_alpha(fill, (fill.a() as f32 * i.opacity) as u8)))
-                .collect();
-            ui.painter().set(under, egui::Shape::Vec(shapes));
-        }
-    });
+        ui.with_opacity(card.opacity, |ui| draw_card(ui, cx, card, replies, icons, &mut out));
+    }
+    let style = super::style();
+    // As the top bar does: solid islands without glass, and enough tint under small text over
+    // the clearest glass.
+    ui.paint_at(under, |ui| islands::paint_under(ui, &out.islands, &style, view.composed));
     out
 }
 
 /// Stepped card lips tucked below a grouped notification (`:second-in-stack`, `:lower-in-stack`).
-fn draw_stack_depth(ui: &Ui, card: &Card, count: usize) {
-    let c = colors();
+fn draw_stack_depth(ui: &mut Ui, card: &Card, count: usize) {
+    let t = theme();
     let clip = Rect::from_min_max(pos2(card.rect.left(), card.rect.bottom()), pos2(card.rect.right(), card.rect.bottom() + 9.0));
-    let p = ui.painter().with_clip_rect(clip);
     let layers: &[(f32, f32, u8)] = if count >= 3 {
         &[(20.0, 8.0, 120), (10.0, 4.0, 175)]
     } else {
         &[(10.0, 4.0, 175)]
     };
-    for &(inset, drop, alpha) in layers {
-        let r = card.rect.shrink2(vec2(inset, 0.0)).translate(vec2(0.0, drop));
-        let fill = with_alpha(c.popup, ((alpha as f32) * card.opacity).round() as u8);
-        let stroke = egui::Stroke::new(1.0_f32, c.hairline.gamma_multiply(card.opacity * 0.7));
-        p.rect(r, (RADIUS - 2.0).max(8.0) as u8, fill, stroke, egui::StrokeKind::Inside);
-    }
+    ui.with_clip(clip, |ui| {
+        for &(inset, drop, alpha) in layers {
+            let r = card.rect.shrink2(vec2(inset, 0.0)).translate(vec2(0.0, drop));
+            let fill = with_alpha(t.popup, ((alpha as f32) * card.opacity).round() as u8);
+            let line = faded(t.border, card.opacity * 0.7);
+            ui.fill_stroke(r, (RADIUS - 2.0).max(8.0), fill, 1.0, line);
+        }
+    });
 }
 
-fn draw_card(ui: &mut Ui, card: &Card, replies: &mut HashMap<u32, String>, icons: Icons, out: &mut Drawn) {
-    let c = colors();
+fn draw_card(ui: &mut Ui, cx: &mut App, card: &Card, replies: &mut Replies, icons: Icons, out: &mut Drawn) {
+    let c = theme();
     let t = card.toast;
     let at = |r: Rect| r.translate(card.rect.min.to_vec2());
     // The whole island opens the toast; the controls on it are added later, so they win.
-    let open = ui.interact(card.rect, egui::Id::new(("toast", t.id)), Sense::click());
-    theme::speak(&open, egui::WidgetType::Button, || {
+    let open = ui.interact(card.rect, ("toast", t.id), Sense::Click);
+    ui.speak(&open, Role::Button, || {
         let secs = SystemTime::now().duration_since(t.time).map_or(0, |d| d.as_secs());
         layout::spoken(&t.app_name, &t.title, &layout::body_text(t), &layout::ago(secs))
     });
-    theme::focus_ring(ui, &open, card.rect, RADIUS);
     if open.clicked() {
         out.events.push(Event::Open(t.id));
     }
@@ -164,16 +173,11 @@ fn draw_card(ui: &mut Ui, card: &Card, replies: &mut HashMap<u32, String>, icons
     // Header: icon, app, time, (clear the app's,) close.
     let header = at(card.parts.header);
     let mid = header.center().y;
-    let source = t.app_icon_source();
-    let icon = source.and_then(|p| icons(ui.ctx(), &p));
+    let icon = t.app_icon_source().and_then(|p| icons(&p));
     let icon_rect = Rect::from_center_size(pos2(header.left() + ICON / 2.0, mid), Vec2::splat(ICON));
     match icon {
-        Some((id, px)) => {
-            egui::Image::from_texture((id, px)).paint_at(ui, icon_rect);
-        }
-        None => {
-            ui.painter().text(icon_rect.center(), Align2::CENTER_CENTER, glyph::APP, icon_font(13.0), c.muted);
-        }
+        Some(image) => ui.image(icon_rect, image, 0.0),
+        None => ui.glyph(icon_rect.center(), glyph::APP, 13.0, c.muted),
     }
     let close = Rect::from_center_size(pos2(header.right() - CLOSE / 2.0 + 4.0, mid), Vec2::splat(CLOSE));
     let mut right_end = close.left() - 4.0;
@@ -181,57 +185,54 @@ fn draw_card(ui: &mut Ui, card: &Card, replies: &mut HashMap<u32, String>, icons
         let label = format!("Clear {n}");
         let w = chip_width(ui, &label, false, Chip::Plain).min(90.0);
         let r = Rect::from_center_size(pos2(close.left() - 4.0 - w / 2.0, mid), vec2(w, 22.0));
-        let resp = chip(ui, r, egui::Id::new(("toast clear app", t.id)), &label, None, Chip::Plain);
-        if resp.on_hover_text(format!("Clear every notification from {}", t.app_name)).clicked() {
+        let resp = chip(ui, r, ("toast clear app", t.id), &label, None, Chip::Plain);
+        ui.tooltip(&resp, format!("Clear every notification from {}", t.app_name));
+        if resp.clicked() {
             out.events.push(Event::ClearApp(t.id));
         }
         right_end = r.left() - 4.0;
     }
-    let name_font = semibold_font(14.0);
-    let name_w = text_width(ui, &t.app_name, name_font.clone()).min((right_end - icon_rect.right() - 8.0 - 60.0).max(40.0));
+    let name_font = Font::semibold(14.0);
+    let name_w = ui.text_width(&t.app_name, name_font).min((right_end - icon_rect.right() - 8.0 - 60.0).max(40.0));
     let name = Rect::from_min_max(pos2(icon_rect.right() + 8.0, header.top()), pos2(icon_rect.right() + 8.0 + name_w, header.bottom()));
-    draw_text(ui, name, &t.app_name, name_font, c.text, false);
+    ui.text_in(name, &t.app_name, name_font, c.text, false);
     let secs = SystemTime::now().duration_since(t.time).map_or(0, |d| d.as_secs());
     let when = Rect::from_min_max(pos2(name.right() + 8.0, header.top()), pos2(right_end, header.bottom()));
-    draw_text(ui, when, &layout::ago(secs), FontId::proportional(12.0), dim(), false);
-    if round_icon(ui, close, egui::Id::new(("toast close", t.id)), glyph::CLOSE, true, false, "Dismiss").on_hover_text("Dismiss").clicked() {
+    ui.text_in(when, &layout::ago(secs), Font::new(12.0), dim(), false);
+    let resp = round_icon(ui, close, ("toast close", t.id), glyph::CLOSE, true, "Dismiss");
+    ui.tooltip(&resp, "Dismiss");
+    if resp.clicked() {
         out.events.push(Event::Dismiss(t.id));
     }
 
     if let Some(r) = card.parts.title {
-        draw_text(ui, at(r), &t.title, semibold_font(14.0), c.text, false);
+        ui.text_in(at(r), &t.title, Font::semibold(14.0), c.text, false);
     }
     if let Some(r) = card.parts.body {
         let r = at(r);
         // Cut at whole lines, with an ellipsis, never half a line.
         let rows = if card.expanded { layout::EXPANDED_LINES } else { layout::MAX_BODY_LINES } as usize;
-        let mut job = egui::text::LayoutJob::single_section(
-            layout::body_text(t),
-            egui::TextFormat { font_id: body_font(), color: c.muted, ..Default::default() },
-        );
-        job.wrap = egui::text::TextWrapping { max_width: r.width(), max_rows: rows, break_anywhere: false, overflow_character: Some('…') };
-        let galley = ui.fonts(|f| f.layout_job(job));
-        ui.painter().with_clip_rect(r.intersect(ui.clip_rect())).galley(r.min, galley, c.muted);
+        let body = layout::body_text(t);
+        ui.with_clip(r, |ui| ui.wrapped(r, &body, body_font(), c.muted, rows));
     }
     if let Some(r) = card.parts.small {
         let r = at(r);
         let mut text_end = r.right();
         if card.parts.overflows {
             let label = if card.expanded { "Show less" } else { "Show more" };
-            let w = text_width(ui, label, FontId::proportional(12.0)) + 4.0;
+            let w = ui.text_width(label, Font::new(12.0)) + 4.0;
             let link = Rect::from_min_max(pos2(r.right() - w, r.top()), r.max);
-            let resp = ui.interact(link, egui::Id::new(("toast expand", t.id)), Sense::click());
-            theme::speak(&resp, egui::WidgetType::Button, || label.to_owned());
-            theme::focus_ring(ui, &resp, link, 4.0);
+            let resp = ui.interact(link, ("toast expand", t.id), Sense::Click);
+            ui.speak(&resp, Role::Button, || label.to_owned());
             let color = if resp.hovered() { c.text } else { c.accent_text };
-            draw_text(ui, link, label, FontId::proportional(12.0), color, true);
+            ui.text_in(link, label, Font::new(12.0), color, true);
             if resp.clicked() {
                 out.events.push(Event::Expand(t.id));
             }
             text_end = link.left() - 8.0;
         }
         if let Some(text) = &card.small {
-            draw_text(ui, Rect::from_min_max(r.min, pos2(text_end, r.bottom())), text, FontId::proportional(12.0), dim(), false);
+            ui.text_in(Rect::from_min_max(r.min, pos2(text_end, r.bottom())), text, Font::new(12.0), dim(), false);
         }
     }
     if let Some(r) = card.parts.buttons {
@@ -243,7 +244,7 @@ fn draw_card(ui: &mut Ui, card: &Card, replies: &mut HashMap<u32, String>, icons
                 break;
             }
             let rect = Rect::from_min_size(pos2(x, r.top()), vec2(w, BUTTON_H));
-            if chip(ui, rect, egui::Id::new(("toast button", t.id, i)), &action.label, None, Chip::Soft).clicked() {
+            if chip(ui, rect, ("toast button", t.id, i), &action.label, None, Chip::Soft).clicked() {
                 out.events.push(Event::Button(t.id, i));
             }
             x += w + BUTTON_GAP;
@@ -256,25 +257,53 @@ fn draw_card(ui: &mut Ui, card: &Card, replies: &mut HashMap<u32, String>, icons
         let send = Rect::from_min_size(pos2(r.right() - send_w, r.top()), vec2(send_w, r.height()));
         let field = Rect::from_min_max(r.min, pos2(send.left() - BUTTON_GAP, r.bottom()));
         // Glasshouse's text field: the faint fill inside a hairline, 12 pt round.
-        let (fill, _, line) = soft_colors(c.light);
-        ui.painter().rect(field, theme::shape::corner(theme::shape::SHELL_MENU_ROW), fill, line, egui::StrokeKind::Inside);
-        let text = replies.entry(t.id).or_default();
-        let edit = egui::TextEdit::singleline(text)
-            .id(egui::Id::new(("toast reply", t.id)))
-            .frame(false)
-            .font(FontId::proportional(13.5))
-            .hint_text(egui::RichText::new(if reply.placeholder.is_empty() { "Reply…" } else { &reply.placeholder }).color(dim()))
-            .vertical_align(egui::Align::Center)
-            .desired_width(field.width() - 2.0 * (PAD_X - 2.0));
+        let (fill, _, line) = soft_colors(&c);
+        ui.fill_stroke(field, shellman_ui::theme::shape::SHELL_MENU_ROW, fill, 1.0, line);
+        let placeholder = if reply.placeholder.is_empty() { "Reply…" } else { reply.placeholder.as_str() };
+        let edit = replies
+            .fields
+            .entry(t.id)
+            .or_insert_with(|| {
+                cx.new(|cx| {
+                    let mut f = TextField::new("", placeholder, Palette::current(), cx);
+                    f.set_bare(true);
+                    f
+                })
+            })
+            .clone();
+        // The box takes the pointer from the island under it (the field itself handles it).
         let inner = field.shrink2(vec2(PAD_X - 2.0, 2.0));
-        let resp = ui.put(inner, edit);
-        shellman_ui::widgets::name_field(&resp, &format!("Reply to {}", t.app_name), Some(text.as_str()));
-        if resp.clicked() || resp.gained_focus() {
+        let resp = ui.interact(field, ("toast reply", t.id), Sense::Click);
+        let (text, focused) = {
+            let f = edit.read(cx);
+            (f.text().to_owned(), f.is_focused(ui.window()))
+        };
+        if ui.speaking() {
+            ui.describe(Item::new(resp.id, field.ltwh(), Role::TextInput, format!("Reply to {}", t.app_name)).focused(focused));
+        }
+        if resp.pressed() {
             out.events.push(Event::Focus);
         }
-        out.typing |= resp.has_focus() || !text.is_empty();
-        let entered = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let clicked = chip(ui, send, egui::Id::new(("toast send", t.id)), label, None, Chip::Accent).clicked();
+        edit.update(cx, |f, _| f.set_palette(Palette::current()));
+        let id = t.id;
+        let entered = replies.entered.clone();
+        let element = div()
+            .size_full()
+            .on_key_down(move |e: &KeyDownEvent, _, _| {
+                if e.keystroke.key == "enter" {
+                    entered.set(Some(id));
+                    crate::wake::wake(crate::wake::NOTIFY);
+                }
+            })
+            .child(edit)
+            .into_any_element();
+        ui.element(inner, element);
+        out.typing |= focused || !text.is_empty();
+        let entered = replies.entered.get() == Some(t.id);
+        if entered {
+            replies.entered.set(None);
+        }
+        let clicked = chip(ui, send, ("toast send", t.id), label, None, Chip::Accent).clicked();
         if (entered || clicked) && !text.trim().is_empty() {
             out.events.push(Event::Send(t.id));
         }
@@ -284,13 +313,13 @@ fn draw_card(ui: &mut Ui, card: &Card, replies: &mut HashMap<u32, String>, icons
 /// "Do not disturb" (with "until 15:42" when it ends by itself, or a "1 h" chip to turn it on
 /// for an hour), its switch, and "Clear all", in a pill.
 fn controls(ui: &mut Ui, rect: Rect, view: &View, events: &mut Vec<Event>) {
-    let c = colors();
+    let c = theme();
     let mid = rect.center().y;
     let mut right = rect.right() - 8.0;
     if view.any {
         let clear_w = chip_width(ui, "Clear all", false, Chip::Soft);
         let clear = Rect::from_min_size(pos2(right - clear_w, mid - 14.0), vec2(clear_w, 28.0));
-        if chip(ui, clear, egui::Id::new("notifications clear"), "Clear all", None, Chip::Soft).clicked() {
+        if chip(ui, clear, "notifications clear", "Clear all", None, Chip::Soft).clicked() {
             events.push(Event::ClearAll);
         }
         right = clear.left() - 12.0;
@@ -299,19 +328,22 @@ fn controls(ui: &mut Ui, rect: Rect, view: &View, events: &mut Vec<Event>) {
     }
     // Glasshouse's switch, the same one every settings row shows.
     let track = Rect::from_min_size(pos2(right - SWITCH.x, mid - SWITCH.y / 2.0), SWITCH);
-    let resp = ui.interact(track.expand(4.0), egui::Id::new("notifications dnd"), Sense::click());
-    // A switch: egui 0.31 has no Switch role, a checkbox stands in.
-    theme::speak_selected(&resp, egui::WidgetType::Checkbox, view.dnd, || "Do not disturb".to_owned());
-    theme::focus_ring(ui, &resp, track, SWITCH.y / 2.0);
-    paint_switch(ui, track, resp.id, view.dnd, resp.hovered());
-    if resp.on_hover_text(if view.dnd { "Turn do not disturb off" } else { "Do not disturb: notifications are listed, not shown" }).clicked() {
+    let resp = ui.interact(track.expand(4.0), "notifications dnd", Sense::Click);
+    if ui.speaking() {
+        ui.describe(Item::new(resp.id, resp.rect.ltwh(), Role::CheckBox, "Do not disturb").toggled(view.dnd));
+    }
+    switch(ui, track, resp.id, view.dnd, resp.hovered());
+    ui.tooltip(&resp, if view.dnd { "Turn do not disturb off" } else { "Do not disturb: notifications are listed, not shown" });
+    if resp.clicked() {
         events.push(Event::ToggleDnd);
     }
     let mut label_end = track.left() - 10.0;
     if !view.dnd {
         let w = chip_width(ui, "1 h", false, Chip::Plain);
         let hour = Rect::from_min_size(pos2(label_end - w, mid - 12.0), vec2(w, 24.0));
-        if chip(ui, hour, egui::Id::new("notifications dnd hour"), "1 h", None, Chip::Plain).on_hover_text("Do not disturb for an hour").clicked() {
+        let resp = chip(ui, hour, "notifications dnd hour", "1 h", None, Chip::Plain);
+        ui.tooltip(&resp, "Do not disturb for an hour");
+        if resp.clicked() {
             events.push(Event::DndHour);
         }
         label_end = hour.left() - 6.0;
@@ -321,16 +353,12 @@ fn controls(ui: &mut Ui, rect: Rect, view: &View, events: &mut Vec<Event>) {
         _ => "Do not disturb".to_owned(),
     };
     let r = Rect::from_min_max(pos2(rect.left() + PAD_X, rect.top()), pos2(label_end, rect.bottom()));
-    draw_text(ui, r, &label, FontId::proportional(14.0), c.muted, false);
+    ui.text_in(r, &label, Font::new(14.0), c.muted, false);
 }
 
-fn dim() -> Color32 {
-    let c = colors();
+fn dim() -> Rgba {
+    let c = theme();
     mix(c.muted, c.bg, 0.3)
-}
-
-fn text_width(ui: &Ui, text: &str, font: FontId) -> f32 {
-    ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font, Color32::WHITE)).size().x
 }
 
 /// Where a toast's app icon comes from: the app's entry in the Apps folder, as the dock shows it.

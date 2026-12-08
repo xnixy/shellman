@@ -112,10 +112,15 @@ fn decide() {
 }
 
 fn show(hwnd: isize, visible: bool) {
-    let hwnd = HWND(hwnd as *mut _);
-    unsafe {
-        if IsWindowVisible(hwnd).as_bool() != visible {
-            let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+    crate::place::soon(move || {
+        let hwnd = HWND(hwnd as *mut _);
+        unsafe {
+            if IsWindowVisible(hwnd).as_bool() != visible {
+                let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+            if visible {
+                shellman_gpui::surface::keep_glass_under(hwnd.0 as isize);
+            }
         }
-    }
+    });
 }

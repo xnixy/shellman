@@ -2101,14 +2101,16 @@ installed on this PC), the session's own timer at a real sign-in, and CI (nothin
 - Icon packs (`crates/core/src/icon_pack`): freedesktop themes or folders of images, added in
   Settings › Appearance › Icon pack, matched to Windows apps by exe name, AUMID and shortcut name
   through an alias table. `icons.json` holds the choice and per-app overrides.
-- **Islands**, the built-in pack and the default: the mockups' dock tiles, 66 icons (shellman's
-  own apps, the Recycle Bin empty and full, ~35 kinds of app, ~23 well-known apps in their own
-  colours). Sources in `assets/icon-packs/islands` (written by `tools/islands/make.py`; README
-  there), compiled into every app by `crates/core/build.rs` (about 135 KB an exe) and known by
-  paths that exist nowhere on disk. A small variant (heavier glyph) is drawn at 64 px and under.
-  No `icons.json`, or one without a `pack` key, means Islands; `"pack": null` is "Windows icons"
-  and stays so. Shellman's own apps take a pack's icon only by exact name (`shellman-files`), so
-  other packs leave them in the accent.
+- **Neon**, the built-in pack and the default (it replaced Islands, 8 Dec): other apps' tiles in
+  the look of shellman's own Neon icons, 60 icons (the Recycle Bin empty and full, ~35 kinds of
+  app, ~23 well-known apps in their own hues; none for shellman's own apps, which keep their
+  accent-aware `crates/icons` icons). Sources in `assets/icon-packs/neon` (written by
+  `tools/neon/make.py`; README there), compiled into every app by `crates/core/build.rs` (about
+  270 KB an exe) and known by paths that exist nowhere on disk. A small variant (larger glyph,
+  heavier lines, less detail) is drawn at 64 px and under. No `icons.json`, or one without a
+  `pack` key, means Neon; a saved `"pack": "Islands"` is read as Neon, and no imported folder can
+  take either name; `"pack": null` is "Windows icons" and stays so. Shellman's own apps take a
+  pack's icon only by exact name (`shellman-files`), so other packs leave them in the accent.
 
 ## Opening speed (15 Nov)
 

@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 /// One thing in a stack.
@@ -100,7 +101,7 @@ pub fn read_recent(dir: &Path) -> Vec<Item> {
         .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")))
         .filter_map(|e| Some((e.path(), secs(e.metadata().ok()?.modified().ok()?))))
         .collect();
-    links.sort_by(|a, b| b.1.cmp(&a.1));
+    links.sort_by_key(|l| std::cmp::Reverse(l.1));
     links.truncate(RECENT_MAX);
     let mut items = Vec::new();
     for (link, time) in links {
@@ -128,7 +129,8 @@ pub struct Stacks {
     tx: Sender<(usize, u64, Vec<Item>)>,
     rx: Receiver<(usize, u64, Vec<Item>)>,
     watcher: Watcher,
-    ctx: egui::Context,
+    /// Wakes the shelf (from a reading thread) when a read is done.
+    wake: Arc<dyn Fn() + Send + Sync>,
     active: bool,
 }
 
@@ -141,16 +143,19 @@ fn index(stack: Stack) -> usize {
 }
 
 impl Stacks {
-    pub fn new(ctx: &egui::Context) -> Self {
+    /// `wake` runs (on another thread) when a folder changed or a read is done.
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let (tx, rx) = channel();
+        let on_change = wake.clone();
         Self {
             folders: Folders::default(),
             lists: Default::default(),
             asked: [0; 3],
             tx,
             rx,
-            watcher: Watcher::new(ctx.clone()),
-            ctx: ctx.clone(),
+            watcher: Watcher::notify(move || on_change()),
+            wake,
             active: false,
         }
     }
@@ -222,15 +227,14 @@ impl Stacks {
     fn read(&mut self, stack: Stack) {
         let i = index(stack);
         self.asked[i] += 1;
-        let (n, dirs, tx, ctx) = (self.asked[i], self.dirs(stack), self.tx.clone(), self.ctx.clone());
+        let (n, dirs, tx, wake) = (self.asked[i], self.dirs(stack), self.tx.clone(), self.wake.clone());
         std::thread::spawn(move || {
             let items = match stack {
                 Stack::Recent => dirs.first().map(|d| read_recent(d)).unwrap_or_default(),
                 _ => read_folders(&dirs),
             };
             if tx.send((i, n, items)).is_ok() {
-                // Named: from another thread a plain repaint goes to whichever window was last drawn.
-                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                wake();
             }
         });
     }

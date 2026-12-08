@@ -2,10 +2,13 @@
 //! control centre), then the tray.
 
 use super::{highlight, TopBar};
+use crate::geom::{pos2, Rect};
 use crate::tray::{self, view::{self, Place}};
+use crate::ui::paint::theme;
+use crate::ui::{Align2, Font, Sense, Ui};
 use shellman_core::settings::bar::{BarSettings, TrayMonitors};
 use shellman_core::system::status;
-use shellman_ui::theme::{colors, icon_font};
+use shellman_gpui::access::Role;
 
 const VOLUME: char = '\u{E767}';
 const MUTED: char = '\u{E74F}';
@@ -22,14 +25,10 @@ const ICON_GAP: f32 = 12.0;
 const PAD: f32 = 10.0;
 const STATUS_H: f32 = 30.0;
 
-fn text_width(ui: &egui::Ui, text: &str, font: egui::FontId) -> f32 {
-    ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font, egui::Color32::WHITE)).size().x
-}
-
 impl TopBar {
     /// Status and tray in `row`, the island ending at `right`. Returns the island.
-    pub(super) fn right_side(&mut self, ui: &mut egui::Ui, row: egui::Rect, right: f32, place: &Place) -> egui::Rect {
-        let c = colors();
+    pub(super) fn right_side(&mut self, ui: &mut Ui, row: Rect, right: f32, place: &Place) -> Rect {
+        let c = theme();
         let settings = *self.settings.get_or_insert_with(BarSettings::load);
         let mid = row.center().y;
 
@@ -52,10 +51,10 @@ impl TopBar {
         if let Some(b) = &st.battery {
             items.push((BATTERY, Some(format!("{}%", b.percent))));
         }
-        let small = egui::FontId::proportional(13.0);
+        let small = Font::new(13.0);
         let widths: Vec<f32> = items
             .iter()
-            .map(|(_, t)| ICON + t.as_ref().map_or(0.0, |t| 5.0 + text_width(ui, t, small.clone())))
+            .map(|(_, t)| ICON + t.as_ref().map_or(0.0, |t| 5.0 + ui.text_width(t, small)))
             .collect();
         // The bell at the island's right end, the status group before it.
         let (bell, asked) = super::bell::draw(ui, mid, right - END, self.badge);
@@ -65,18 +64,18 @@ impl TopBar {
         }
         let status_right = bell.left() - 2.0;
         let inner = widths.iter().sum::<f32>() + ICON_GAP * (items.len() - 1) as f32;
-        let group = egui::Rect::from_min_max(
-            egui::pos2(status_right - inner - 2.0 * PAD, mid - STATUS_H / 2.0),
-            egui::pos2(status_right, mid + STATUS_H / 2.0),
+        let group = Rect::from_min_max(
+            pos2(status_right - inner - 2.0 * PAD, mid - STATUS_H / 2.0),
+            pos2(status_right, mid + STATUS_H / 2.0),
         );
-        let resp = ui.interact(group, egui::Id::new("status"), egui::Sense::click());
-        shellman_ui::theme::speak(&resp, egui::WidgetType::Button, || st.spoken());
-        highlight(ui, group, &resp, (STATUS_H / 2.0) as u8);
+        let resp = ui.interact(group, "status", Sense::Click);
+        ui.speak(&resp, Role::Button, || st.spoken());
+        highlight(ui, group, &resp, STATUS_H / 2.0);
         let mut x = group.left() + PAD;
         for ((glyph, text), w) in items.iter().zip(&widths) {
-            ui.painter().text(egui::pos2(x + ICON / 2.0, mid), egui::Align2::CENTER_CENTER, *glyph, icon_font(ICON), c.text);
+            ui.glyph(pos2(x + ICON / 2.0, mid), *glyph, ICON, c.text);
             if let Some(t) = text {
-                ui.painter().text(egui::pos2(x + ICON + 5.0, mid), egui::Align2::LEFT_CENTER, t, small.clone(), c.muted);
+                ui.text(pos2(x + ICON + 5.0, mid), Align2::LEFT_CENTER, t.as_str(), small, c.muted);
             }
             x += w + ICON_GAP;
         }
@@ -86,8 +85,8 @@ impl TopBar {
             shellman_core::summon::control();
         }
         if let Some((level, _)) = vol {
-            let resp = resp.on_hover_text(format!("Volume {:.0}%", level * 100.0));
-            let scroll = ui.input(|i| i.raw_scroll_delta.y);
+            ui.tooltip(&resp, format!("Volume {:.0}%", level * 100.0));
+            let scroll = ui.scroll_delta();
             if resp.hovered() && scroll != 0.0 {
                 // Through the sound worker's kept endpoint, off this thread.
                 if let Some(feed) = &mut self.status {
@@ -105,13 +104,13 @@ impl TopBar {
             };
             if !icons.is_empty() {
                 let sep_x = group.left() - GROUP_GAP / 2.0;
-                ui.painter().vline(sep_x, egui::Rangef::new(mid - 7.0, mid + 7.0), egui::Stroke::new(1.0_f32, c.separator));
-                begin = view::draw(ui, &icons, &mut self.tray_textures, row, group.left() - GROUP_GAP, place);
+                ui.segment(pos2(sep_x, mid - 7.0), pos2(sep_x, mid + 7.0), 1.0, c.separator);
+                begin = view::draw(ui, &icons, row, group.left() - GROUP_GAP, place);
             }
         } else {
             // Not drawn here any more: apps must not be sent to this bar's old places.
             tray::forget_device(place.device);
         }
-        egui::Rect::from_x_y_ranges(begin - END..=right, row.y_range())
+        Rect::from_x_y_ranges(begin - END..=right, row.y_range())
     }
 }

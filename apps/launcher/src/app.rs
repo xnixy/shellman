@@ -3,17 +3,30 @@
 
 use crate::fade::Fade;
 use crate::grid::{self, Dir, Grid, Pos};
+use crate::icon::Look;
 use crate::menu::{self, Facts, Pick};
-use crate::results::{self, Item};
-use crate::summon::{self, Shared};
-use crate::usage::Usage;
 use crate::rank;
+use crate::results::{self, Item, FONT};
+use crate::summon::{self, Instance, Shared};
+use crate::usage::Usage;
+use gpui::{
+    div, px, AnyElement, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, Render, ScrollWheelEvent, StatefulInteractiveElement, Styled,
+    Subscription, Window,
+};
 use shellman_core::apps_index::{self, App, AppIndex};
-use shellman_core::thumbs::Thumbs;
-use shellman_ui::glass;
-use shellman_ui::menu::popup::{self, Anchor, PopupMenu};
+use shellman_core::watch::Watcher;
+use shellman_gpui::access::{id_of, Access, Item as AccessItem, Role};
+use shellman_gpui::icons::GpuiIcons;
+use shellman_gpui::menu::{self as popup, Anchor, Menu};
+use shellman_gpui::surface::{self, glass_style, GlassPanel};
+use shellman_gpui::wake::{self, Waker};
+use shellman_gpui::{Palette, TextField};
+use shellman_ui::appearance::{self, Appearance};
+use shellman_ui::glass::Island;
+use shellman_ui::theme::{glyph, shape};
 use std::sync::mpsc::{channel, Receiver};
-use shellman_ui::theme::{self, colors, glyph, icon_font};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,12 +40,15 @@ const ISLAND_MARGIN: f32 = 20.0;
 const PILL_H: f32 = 58.0;
 const PILL_PAD: f32 = 24.0;
 const GAP: f32 = 12.0;
-const ISLAND_RADIUS: f32 = shellman_ui::theme::shape::SHELL_PANEL;
+const ISLAND_RADIUS: f32 = shape::ISLAND;
 const LIST_PAD: f32 = 10.0;
 /// Room above the rows (and the last row's room below), and above the grid's first label.
 const RESULTS_PAD_TOP: f32 = 16.0;
 const RESULTS_END: f32 = 16.0;
 const GRID_PAD_TOP: f32 = 6.0;
+/// The search text's size.
+const QUERY_SIZE: f32 = 20.0;
+const PLACEHOLDER: &str = "Search apps, files, settings";
 /// How long the content takes to fade in.
 const APPEAR: Duration = Duration::from_millis(120);
 /// If the window has no keyboard focus this long after appearing, ask for it again.
@@ -40,30 +56,106 @@ const FOCUS_RETRY: Duration = Duration::from_millis(250);
 /// Losing focus this soon after appearing is the window settling, not the user clicking away.
 const FOCUS_GRACE: Duration = Duration::from_millis(400);
 
+/// A rectangle in logical pixels of the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Rect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl Rect {
+    fn contains(&self, at: Point<Pixels>) -> bool {
+        let (x, y) = (f32::from(at.x), f32::from(at.y));
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+
+    fn ltwh(&self) -> [f32; 4] {
+        [self.x, self.y, self.w, self.h]
+    }
+}
+
+/// Where the pieces of one frame go.
+#[derive(Clone, Copy, Debug, Default)]
+struct Layout {
+    pill: Rect,
+    /// The island under the pill, when there is anything to list.
+    list: Option<Rect>,
+    /// How far the list's content starts below the island's top.
+    pad_top: f32,
+    /// Whether the content is taller than the island, so it scrolls and fades at the edge.
+    overflows: bool,
+}
+
+impl Layout {
+    /// The part of the list island its content shows in (and is clipped to).
+    fn inner(&self) -> Option<Rect> {
+        self.list.map(|l| Rect {
+            x: l.x + LIST_PAD,
+            y: l.y + self.pad_top,
+            w: (l.w - 2.0 * LIST_PAD).max(0.0),
+            h: (l.h - self.pad_top).max(0.0),
+        })
+    }
+
+    /// Whether a point is on glass (the pill or the list).
+    fn on_island(&self, at: Point<Pixels>) -> bool {
+        self.pill.contains(at) || self.list.is_some_and(|l| l.contains(at))
+    }
+}
+
+/// What the pointer is over in the list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hit {
+    /// A cell of the grid, and its app.
+    Cell(Pos, usize),
+    /// A row of the results.
+    Row(usize),
+}
+
 pub struct Launcher {
     hwnd: isize,
-    /// Whether the window has real acrylic; without it the panel is painted opaque.
+    /// Opened with `--gpui-preview`: shows itself, never hides on losing focus, starts nothing.
+    preview: bool,
+    /// The islands' glass (None only without a window handle), and whether it is composed;
+    /// without it the islands are painted solid.
+    panel: Option<GlassPanel>,
     glass: bool,
+    palette: Palette,
+    look: Appearance,
+    look_watch: Watcher,
+    access: Access,
+    waker: Waker,
     shared: Arc<Shared>,
     index: AppIndex,
     apps: Arc<Vec<App>>,
     usage: Usage,
-    thumbs: Thumbs,
+    icons: GpuiIcons,
+    field: Entity<TextField>,
     query: String,
     grid: Grid,
     grid_sel: Pos,
+    grid_scroll: f32,
+    labels: grid::Labels,
     /// Result rows for the query, and which is selected.
     items: Vec<Item>,
     result_sel: usize,
+    results_scroll: f32,
     /// Scroll the selection into view on the next frame (after arrow keys).
     reveal: bool,
-    reset_scroll: bool,
+    /// Last frame's layout, which the pointer is matched against.
+    layout: Layout,
+    /// Where the pointer is, and what a button went down on.
+    pointer: Option<Point<Pixels>>,
+    pressed: Option<Hit>,
+    pressed_right: Option<Hit>,
     /// The showing this window last saw, whether it has had focus since, and when it appeared.
     seen_shown: u32,
     had_focus: bool,
     shown_at: Instant,
     /// The right-click menu, what it is for, and that row's facts: on their way, then here.
-    menu: PopupMenu<Pick>,
+    menu: Option<Menu<Pick>>,
     menu_for: Option<Item>,
     facts_rx: Option<Receiver<Facts>>,
     facts: Option<Facts>,
@@ -71,40 +163,175 @@ pub struct Launcher {
     /// focus is the focus on its way back from the menu rather than a click elsewhere.
     menu_seen: bool,
     quiet_until: Option<Instant>,
+    /// Holds the single-instance mutex for as long as the process runs.
+    instance: Instance,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Launcher {
-    pub fn new(ctx: egui::Context, hwnd: isize, glass: bool, shared: Arc<Shared>) -> Self {
+    /// The launcher in the window `hwnd`. Unless `background`, it shows at once.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        hwnd: isize,
+        look: Appearance,
+        instance: Instance,
+        background: bool,
+        preview: bool,
+        query: Option<String>,
+    ) -> Self {
+        let palette = Palette::current();
+        // Rounded glass under the islands; without it, the islands paint their own surface.
+        let panel = (hwnd != 0).then(|| GlassPanel::attach(hwnd, glass_style(summon::RADIUS)));
+        let glass = panel.as_ref().is_some_and(GlassPanel::composed);
+        let waker = wake::waker(cx, Self::woken);
+        let shared = Arc::new(Shared::default());
+        // The window is placed just after it is built; only then can it be set up out of sight,
+        // and shown.
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |me, cx| me.start(background, cx));
+        })
+        .detach();
+        let look_watch = Watcher::notify(waker.as_fn());
+        if let Some(dir) = appearance::file().and_then(|f| f.parent().map(|p| p.to_path_buf())) {
+            look_watch.set_dirs(vec![dir]);
+        }
         let index = AppIndex::default();
-        let repaint = ctx.clone();
-        index.refresh(move || repaint.request_repaint());
+        index.refresh(waker.as_fn());
+        let query = query.unwrap_or_default();
+        let initial = query.clone();
+        let field = cx.new(|cx| {
+            let mut f = TextField::new(initial, PLACEHOLDER, palette, cx);
+            f.set_bare(true);
+            f.set_text_size(QUERY_SIZE);
+            f
+        });
+        let subscriptions = vec![
+            cx.observe(&field, |this: &mut Self, field, cx| {
+                let text = field.read(cx).text().to_owned();
+                if text != this.query {
+                    this.query = text;
+                    this.rank();
+                    cx.notify();
+                }
+            }),
+            cx.observe_window_activation(window, |_, _, cx| cx.notify()),
+            // Windows' light or dark mode changed.
+            cx.observe_window_appearance(window, |this, _, cx| {
+                this.apply_look(cx);
+                cx.notify();
+            }),
+        ];
+        let access = Access::attach(hwnd, "shellman launcher", waker.clone());
+        // The icon cache wakes the window when an icon it was asked for is ready.
+        let icons = GpuiIcons::with_waker(waker.as_fn());
         let mut me = Self {
             hwnd,
+            preview,
+            panel,
             glass,
+            palette,
+            look,
+            look_watch,
+            access,
+            waker,
             shared,
             index,
             apps: Arc::default(),
             usage: Usage::load(),
-            thumbs: Thumbs::icons(ctx),
-            query: String::new(),
+            icons,
+            field,
+            query,
             grid: Grid::new(&[], &[]),
             grid_sel: Pos::default(),
+            grid_scroll: 0.0,
+            labels: grid::Labels::default(),
             items: Vec::new(),
             result_sel: 0,
+            results_scroll: 0.0,
             reveal: false,
-            reset_scroll: false,
+            layout: Layout::default(),
+            pointer: None,
+            pressed: None,
+            pressed_right: None,
             seen_shown: 0,
             had_focus: false,
             shown_at: Instant::now(),
-            menu: PopupMenu::new(),
+            menu: None,
             menu_for: None,
             facts_rx: None,
             facts: None,
             menu_seen: false,
             quiet_until: None,
+            instance,
+            _subscriptions: subscriptions,
         };
         me.rebuild_grid();
         me
+    }
+
+    /// Set the built window up as resident and out of sight, and serve summons; show it unless
+    /// started in the background. The preview shows itself.
+    fn start(&mut self, background: bool, cx: &mut Context<Self>) {
+        let (hwnd, preview) = (self.hwnd, self.preview);
+        if preview {
+            self.shared.mark_preview_shown();
+        }
+        // Window calls wait until GPUI is out of this update (`surface::later`), and run after
+        // the surface's own placing, which was queued before this.
+        surface::later(cx, move || {
+            if hwnd != 0 {
+                summon::prepare(hwnd);
+            }
+            if preview {
+                summon::show_preview(hwnd);
+            }
+        });
+        // The summon thread places and shows the window from its own thread.
+        self.instance.serve(hwnd, self.waker.clone(), self.shared.clone());
+        if !preview && !background {
+            self.instance.summon();
+        }
+    }
+
+    /// Something another thread was waiting for happened: a summon, the app list, an icon, a
+    /// menu's facts, a settings file, a screen reader.
+    fn woken(&mut self, cx: &mut Context<Self>) {
+        if !self.look_watch.poll().is_empty() {
+            // The same folder holds the launcher's own file: the settings app can clear its history.
+            self.reload_usage();
+            let look = Appearance::load_or(self.look);
+            if look != self.look {
+                self.apply_look(cx);
+            }
+        }
+        if let Some(facts) = self.facts_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.facts_rx = None;
+            if let Some(menu) = self.menu.as_ref().filter(|m| m.is_open()) {
+                menu.update(cx, menu::app_entries(Some(&facts)));
+            }
+            self.facts = Some(facts);
+        }
+        if self.shared.take_hide_request() {
+            self.hide(cx);
+        }
+        cx.notify();
+    }
+
+    /// Take in the shared look (theme, accent, glass) and Windows' light or dark mode.
+    fn apply_look(&mut self, cx: &mut Context<Self>) {
+        self.look = shellman_gpui::init_theme();
+        // SHELLMAN_FORCE_LIGHT: look at the light palette without changing Windows' setting.
+        if std::env::var_os("SHELLMAN_FORCE_LIGHT").is_some() {
+            shellman_ui::theme::set_light(true);
+        }
+        self.palette = Palette::current();
+        let p = self.palette;
+        self.field.update(cx, |f, cx| {
+            f.set_palette(p);
+            cx.notify();
+        });
     }
 
     fn rebuild_grid(&mut self) {
@@ -115,7 +342,7 @@ impl Launcher {
     }
 
     /// The settings folder changed: take in a cleared history (or one edited by hand).
-    pub fn reload_usage(&mut self) {
+    fn reload_usage(&mut self) {
         if self.usage.reload() {
             self.rebuild_grid();
             if self.typing() {
@@ -139,27 +366,44 @@ impl Launcher {
         !self.query.trim().is_empty()
     }
 
-    /// Back to a clean state and out of sight.
-    fn hide(&mut self) {
-        self.menu.close();
+    /// Back to a clean state and out of sight. The preview just ends.
+    fn hide(&mut self, cx: &mut Context<Self>) {
+        if self.preview {
+            cx.quit();
+            return;
+        }
+        if let Some(menu) = self.menu.take() {
+            menu.close(cx);
+        }
         self.menu_for = None;
         self.facts_rx = None;
         self.shared.mark_hidden();
-        summon::hide(self.hwnd);
+        let hwnd = self.hwnd;
+        surface::later(cx, move || summon::hide(hwnd));
         self.query.clear();
+        self.field.update(cx, |f, cx| f.set_text("", cx));
         self.items.clear();
         self.result_sel = 0;
+        self.results_scroll = 0.0;
         self.rebuild_grid();
-        self.reset_scroll = true;
-        self.thumbs.cancel_pending();
+        self.grid_scroll = 0.0;
+        self.pointer = None;
+        self.pressed = None;
+        self.pressed_right = None;
+        self.icons.cancel_pending();
+        cx.notify();
     }
 
     /// Start what was chosen, and go away. `admin` (Ctrl+Shift, as in Windows' Start) starts it
     /// as administrator, behind the UAC prompt, which the worker waits for.
-    fn activate(&mut self, item: Item, admin: bool) {
+    fn activate(&mut self, item: Item, admin: bool, cx: &mut Context<Self>) {
+        if self.preview {
+            // The preview starts nothing and counts nothing.
+            return;
+        }
         match item {
             Item::App(i) => {
-                let app = self.apps[i].clone();
+                let Some(app) = self.apps.get(i).cloned() else { return };
                 self.usage.record(&app.id);
                 std::thread::spawn(move || {
                     com_init();
@@ -182,33 +426,36 @@ impl Launcher {
                 });
             }
         }
-        self.hide();
+        self.hide(cx);
     }
 
     /// Keyboard: arrows, Enter, Esc. Taken before the search box sees them, so the box does not
-    /// move its caret on Up and Down.
-    fn keys(&mut self, ctx: &egui::Context) {
-        use egui::{Key, Modifiers};
+    /// move its caret on Up and Down. Other keys (and these with Ctrl) go on to the box.
+    fn key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let m = event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+        let plain = !m.control && !m.platform;
         let typing = self.typing();
-        let press = |key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));
-        if press(Key::Escape) {
-            self.hide();
+        if key == "escape" && plain {
+            cx.stop_propagation();
+            self.hide(cx);
             return;
         }
-        // Ctrl+Shift+Enter first: a plain Enter pattern would take it too.
-        let admin = ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Enter));
-        let enter = admin || press(Key::Enter);
-        let dir = [
-            (Key::ArrowLeft, Dir::Left),
-            (Key::ArrowRight, Dir::Right),
-            (Key::ArrowUp, Dir::Up),
-            (Key::ArrowDown, Dir::Down),
-        ]
-        .into_iter()
-        // While typing, left and right stay with the search box, to move its caret.
-        .filter(|&(_, d)| !typing || matches!(d, Dir::Up | Dir::Down))
-        .find(|&(key, _)| press(key))
-        .map(|(_, d)| d);
+        // Ctrl+Shift+Enter starts as administrator; a plain Enter (Shift allowed) normally.
+        let admin = key == "enter" && m.control && m.shift;
+        let enter = admin || (key == "enter" && plain);
+        let dir = match key {
+            "up" if plain => Some(Dir::Up),
+            "down" if plain => Some(Dir::Down),
+            // While typing, left and right stay with the search box, to move its caret.
+            "left" if plain && !typing => Some(Dir::Left),
+            "right" if plain && !typing => Some(Dir::Right),
+            _ => None,
+        };
+        if !enter && dir.is_none() {
+            return;
+        }
+        cx.stop_propagation();
         if typing {
             if let Some(dir) = dir {
                 let last = self.items.len().saturating_sub(1);
@@ -220,7 +467,7 @@ impl Launcher {
             }
             if enter {
                 if let Some(&item) = self.items.get(self.result_sel) {
-                    self.activate(item, admin);
+                    self.activate(item, admin, cx);
                 }
             }
         } else {
@@ -230,179 +477,422 @@ impl Launcher {
             }
             if enter {
                 if let Some(i) = self.grid.app_at(self.grid_sel) {
-                    self.activate(Item::App(i), admin);
+                    self.activate(Item::App(i), admin, cx);
                 }
             }
         }
+        cx.notify();
+    }
+
+    /// Asks for a frame after `after` (a check that needs time to pass, never a repeating timer).
+    fn wake_after(&self, after: Duration, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(after).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
 
     /// Notice a new showing, and hide when focus is lost after having had it.
-    fn follow_window(&mut self, ctx: &egui::Context) {
+    fn follow_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shown = self.shared.shown_count();
         if shown != self.seen_shown {
             self.seen_shown = shown;
             self.had_focus = false;
             self.shown_at = Instant::now();
-            // One wake-up to check that focus arrived; no repeating timer.
-            ctx.request_repaint_after(FOCUS_RETRY + Duration::from_millis(10));
-            let repaint = ctx.clone();
-            self.index
-                .refresh_if_older(REFRESH_AFTER, move || repaint.request_repaint());
+            // One wake-up to check that focus arrived, and one when the fade-in is done.
+            self.wake_after(FOCUS_RETRY + Duration::from_millis(10), cx);
+            self.index.refresh_if_older(REFRESH_AFTER, self.waker.as_fn());
+            // The look may have changed while out of sight (a high contrast theme, say).
+            self.apply_look(cx);
         }
         if self.shared.take_hide_request() {
-            self.hide();
+            self.hide(cx);
             return;
         }
-        // After a `--background` start the window library shows the window once by itself.
+        // Out of sight, but somehow shown: put it back out of sight.
         if !self.shared.is_showing() && summon::is_visible(self.hwnd) {
-            summon::hide(self.hwnd);
+            let hwnd = self.hwnd;
+            surface::later(cx, move || summon::hide(hwnd));
+        }
+        if self.preview {
+            return;
         }
         // The menu is a window of its own and holds the focus while open: that is not the user
         // leaving. When it closes by a pick or Esc the focus comes back, a moment later.
-        if self.menu.is_open() {
+        if self.menu.as_ref().is_some_and(Menu::is_open) {
             self.menu_seen = true;
             return;
         }
         if std::mem::take(&mut self.menu_seen) {
             self.quiet_until = Some(Instant::now() + FOCUS_GRACE);
-            ctx.request_repaint_after(FOCUS_GRACE + Duration::from_millis(10));
+            self.wake_after(FOCUS_GRACE + Duration::from_millis(10), cx);
         }
-        let focused = ctx.input(|i| i.focused);
+        let focused = window.is_window_active();
         if focused {
             self.had_focus = true;
             self.quiet_until = None;
         } else if self.quiet_until.is_some_and(|t| Instant::now() < t) {
             // Still on its way back.
         } else if self.had_focus && self.shown_at.elapsed() > FOCUS_GRACE {
-            self.hide();
+            self.hide(cx);
         } else if self.had_focus {
             // Focus flickered while the window was settling in: not a click elsewhere.
             self.had_focus = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            let hwnd = self.hwnd;
+            surface::later(cx, move || summon::focus(hwnd));
         } else if self.shown_at.elapsed() > FOCUS_RETRY && self.shown_at.elapsed() < FOCUS_RETRY * 2 {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        }
-    }
-
-    /// The search field inside the pill `bar`: a glyph, the text at 20 pt, and an "esc" chip
-    /// once something is typed. No frame and no line beneath; the pill is the field.
-    fn search_box(&mut self, ui: &mut egui::Ui, bar: egui::Rect) {
-        let c = colors();
-        ui.painter().text(
-            egui::pos2(bar.left() + PILL_PAD + 9.0, bar.center().y),
-            egui::Align2::CENTER_CENTER,
-            glyph::SEARCH,
-            icon_font(18.0),
-            c.muted,
-        );
-        let chip_w = if self.typing() { 48.0 } else { 0.0 };
-        let edit_rect = egui::Rect::from_min_max(
-            egui::pos2(bar.left() + PILL_PAD + 32.0, bar.top()),
-            egui::pos2(bar.right() - PILL_PAD - chip_w, bar.bottom()),
-        );
-        let edit = egui::TextEdit::singleline(&mut self.query)
-            .id(egui::Id::new("query"))
-            .font(egui::FontId::proportional(20.0))
-            .frame(false)
-            .margin(egui::Margin::ZERO)
-            .vertical_align(egui::Align::Center)
-            .hint_text(egui::RichText::new("Search apps, files, settings").color(c.muted))
-            .desired_width(edit_rect.width());
-        let resp = ui.put(edit_rect, edit);
-        shellman_ui::widgets::name_field(&resp, "Search apps, files, settings", Some(&self.query));
-        // The box owns the keyboard whenever the launcher is showing.
-        resp.request_focus();
-        if resp.changed() {
-            self.rank();
-        }
-        if self.typing() {
-            let chip = egui::Rect::from_center_size(
-                egui::pos2(bar.right() - PILL_PAD - 17.0, bar.center().y),
-                egui::vec2(34.0, 22.0),
-            );
-            // A key cap in Glasshouse's field fill (as it shows over the glass); outlined in high
-            // contrast, which has no faint fills.
-            let radius = shellman_ui::theme::shape::corner(shellman_ui::theme::shape::BADGE);
-            if c.high_contrast {
-                ui.painter().rect_stroke(chip, radius, egui::Stroke::new(1.0_f32, c.muted), egui::StrokeKind::Inside);
-            } else {
-                ui.painter().rect_filled(chip, radius, shellman_ui::chips::soft_colors(c.light).0);
-            }
-            ui.painter().text(
-                chip.center(),
-                egui::Align2::CENTER_CENTER,
-                "esc",
-                egui::FontId::proportional(11.0),
-                c.muted,
-            );
+            let hwnd = self.hwnd;
+            surface::later(cx, move || summon::focus(hwnd));
         }
     }
 
     /// The search pill and, under it, the island of results (or the app grid); a pill alone when
     /// there is nothing to list. The window stays one size, so what changes with the content is
     /// only these rectangles, and the glass and the content are laid out in the same frame.
-    fn layout(&self, screen: egui::Rect) -> Layout {
-        let left = screen.left() + ISLAND_MARGIN;
-        let right = screen.right() - ISLAND_MARGIN;
-        let pill = egui::Rect::from_min_max(
-            egui::pos2(left, screen.top()),
-            egui::pos2(right, screen.top() + PILL_H),
-        );
-        let top = pill.bottom() + GAP;
-        let room = (screen.bottom() - top).max(0.0);
+    fn layout_for(&self, width: f32, height: f32) -> Layout {
+        let left = ISLAND_MARGIN;
+        let right = width - ISLAND_MARGIN;
+        let pill = Rect { x: left, y: 0.0, w: (right - left).max(0.0), h: PILL_H };
+        let top = PILL_H + GAP;
+        let room = (height - top).max(0.0);
         let (pad_top, content) = if self.typing() {
             (RESULTS_PAD_TOP, results::ROW_H * self.items.len() as f32 + RESULTS_END)
         } else {
             (GRID_PAD_TOP, self.grid.height())
         };
         let want = if content > 0.0 { pad_top + content } else { 0.0 };
-        let height = want.min(room);
-        let list = (height > 0.0)
-            .then(|| egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(right - left, height)));
+        let h = want.min(room);
+        let list = (h > 0.0).then_some(Rect { x: left, y: top, w: pill.w, h });
         Layout { pill, list, pad_top, overflows: want > room }
     }
 
-    /// One frame. Returns the glass for it: the islands, in points; empty while hidden.
-    pub fn frame(&mut self, ctx: &egui::Context) -> Vec<glass::Island> {
-        self.menu_frame(ctx);
-        self.thumbs.poll(ctx);
+    /// What is at `at` in the list, by last frame's layout.
+    fn hit_at(&self, at: Point<Pixels>) -> Option<Hit> {
+        let inner = self.layout.inner()?;
+        if !inner.contains(at) {
+            return None;
+        }
+        let x = f32::from(at.x) - inner.x;
+        if self.typing() {
+            let y = f32::from(at.y) - inner.y + self.results_scroll;
+            results::row_at(y, self.items.len()).map(Hit::Row)
+        } else {
+            let y = f32::from(at.y) - inner.y + self.grid_scroll;
+            self.grid.cell_at(x, y, inner.w).map(|(pos, app)| Hit::Cell(pos, app))
+        }
+    }
+
+    fn item_of(&self, hit: Hit) -> Option<Item> {
+        match hit {
+            Hit::Cell(_, app) => Some(Item::App(app)),
+            Hit::Row(i) => self.items.get(i).copied(),
+        }
+    }
+
+    /// Select what the pointer is on: what the keyboard acts on is what was last pointed at.
+    fn select(&mut self, hit: Hit) {
+        match hit {
+            Hit::Cell(pos, _) => self.grid_sel = pos,
+            Hit::Row(i) => self.result_sel = i,
+        }
+    }
+
+    fn mouse_down(&mut self, event: &MouseDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        // A press that lands on no island (the margins, the gap, the empty window below) is a
+        // click away: the launcher closes, so the transparent part of the window never traps
+        // clicks meant for the desktop.
+        if event.button == MouseButton::Left && !self.layout.on_island(event.position) {
+            self.hide(cx);
+            return;
+        }
+        let hit = self.hit_at(event.position);
+        match event.button {
+            MouseButton::Left => self.pressed = hit,
+            MouseButton::Right => self.pressed_right = hit,
+            _ => {}
+        }
+    }
+
+    fn mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let hit = self.hit_at(event.position);
+        match event.button {
+            MouseButton::Left => {
+                if let Some(hit) = hit.filter(|h| self.pressed.take() == Some(*h)) {
+                    if let Some(item) = self.item_of(hit) {
+                        // Ctrl+Shift+click, like Ctrl+Shift+Enter.
+                        let admin = event.modifiers.control && event.modifiers.shift;
+                        self.activate(item, admin, cx);
+                    }
+                }
+            }
+            MouseButton::Right => {
+                // A right-clicked row is selected, so the menu is seen to be its.
+                if let Some(hit) = hit.filter(|h| self.pressed_right.take() == Some(*h)) {
+                    if let Some(item) = self.item_of(hit) {
+                        self.select(hit);
+                        self.open_menu(item, event.position, window, cx);
+                    }
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.pointer = Some(event.position);
+        if let Some(hit) = self.hit_at(event.position) {
+            self.select(hit);
+        }
+        cx.notify();
+    }
+
+    fn scroll_wheel(&mut self, event: &ScrollWheelEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(inner) = self.layout.inner().filter(|_| self.layout.overflows) else { return };
+        if !self.layout.list.is_some_and(|l| l.contains(event.position)) {
+            return;
+        }
+        let dy = f32::from(event.delta.pixel_delta(px(14.0)).y);
+        let content = self.content_height();
+        let max = (content - inner.h).max(0.0);
+        let scroll = if self.typing() { &mut self.results_scroll } else { &mut self.grid_scroll };
+        *scroll = (*scroll - dy).clamp(0.0, max);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// The list's full height, as it scrolls.
+    fn content_height(&self) -> f32 {
+        if self.typing() {
+            results::height(self.items.len())
+        } else {
+            self.grid.height()
+        }
+    }
+
+    /// Open the menu for a right-clicked row, at the pointer (`at`, in the window's logical px).
+    fn open_menu(&mut self, item: Item, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu_for = Some(item);
+        self.facts = None;
+        self.facts_rx = None;
+        let entries = match item {
+            Item::Run => menu::run_entries(),
+            Item::App(i) => {
+                let Some(app) = self.apps.get(i).cloned() else { return };
+                let (tx, rx) = channel();
+                let wake = self.waker.clone();
+                std::thread::spawn(move || {
+                    com_init();
+                    let _ = tx.send(menu::facts(&app));
+                    wake.wake();
+                });
+                self.facts_rx = Some(rx);
+                menu::app_entries(None)
+            }
+        };
+        let this = cx.entity().downgrade();
+        let anchor = Anchor::in_window(window, f32::from(at.x), f32::from(at.y));
+        self.menu = Some(popup::open(cx, anchor, entries, move |pick, cx| {
+            let _ = this.update(cx, |launcher, cx| launcher.picked(pick, cx));
+        }));
+    }
+
+    /// Do what was picked in the menu.
+    fn picked(&mut self, pick: Pick, cx: &mut Context<Self>) {
+        let Some(item) = self.menu_for.take() else { return };
+        let facts = self.facts.take().unwrap_or_default();
+        match pick {
+            Pick::Open => self.activate(item, false, cx),
+            Pick::Admin => self.activate(item, true, cx),
+            // The launcher stays: the dock shows what happened.
+            Pick::Pin | Pick::Unpin => {
+                if let Some(pin) = facts.pin.filter(|_| !self.preview) {
+                    std::thread::spawn(move || menu::set_pinned(&pin, pick == Pick::Pin));
+                }
+            }
+            Pick::Location => {
+                if let Some(path) = facts.location.filter(|_| !self.preview) {
+                    shellman_core::sibling::start_with("files", &["--select", &path.to_string_lossy()]);
+                }
+                self.hide(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The search field inside the pill: a glyph, the text at 20 px, and an "esc" chip once
+    /// something is typed. No frame and no line beneath; the pill is the field.
+    fn search_box(&mut self, pill: Rect, window: &mut Window) -> AnyElement {
+        let p = self.palette;
+        let chip_w = if self.typing() { 48.0 } else { 0.0 };
+        let glyph = div()
+            .absolute()
+            .left(px(PILL_PAD))
+            .top_0()
+            .w(px(18.0))
+            .h(px(PILL_H))
+            .flex()
+            .items_center()
+            .justify_center()
+            .font_family("Segoe Fluent Icons")
+            .text_size(px(18.0))
+            .text_color(p.muted)
+            .child(glyph::SEARCH.to_string());
+        let edit = Rect {
+            x: PILL_PAD + 32.0,
+            y: 0.0,
+            w: (pill.w - 2.0 * PILL_PAD - 32.0 - chip_w).max(1.0),
+            h: PILL_H,
+        };
+        let field = div()
+            .absolute()
+            .left(px(edit.x))
+            .top_0()
+            .w(px(edit.w))
+            .h(px(PILL_H))
+            .child(self.field.clone());
+        let mut text_item = AccessItem::new(
+            id_of("query"),
+            [pill.x + edit.x, pill.y, edit.w, PILL_H],
+            Role::TextInput,
+            PLACEHOLDER,
+        )
+        .focused(window.is_window_active());
+        text_item.text = Some(self.query.clone());
+        self.access.item(text_item);
+        let mut el = div()
+            .absolute()
+            .left(px(pill.x))
+            .top(px(pill.y))
+            .w(px(pill.w))
+            .h(px(pill.h))
+            .child(glyph)
+            .child(field);
+        if self.typing() {
+            // A key cap in the field wash (as it shows over the glass); outlined in high
+            // contrast, which has no faint fills.
+            let mut chip = div()
+                .absolute()
+                .left(px(pill.w - PILL_PAD - 34.0))
+                .top(px((PILL_H - 22.0) / 2.0))
+                .w(px(34.0))
+                .h(px(22.0))
+                .rounded(px(shape::BADGE))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.0))
+                .text_color(p.muted)
+                .child("esc");
+            chip = if p.high_contrast {
+                chip.border_1().border_color(p.muted)
+            } else {
+                chip.bg(crate::icon::soft(&p))
+            };
+            el = el.child(chip);
+        }
+        el.into_any_element()
+    }
+
+    /// The grid or the result list, inside `inner`, scrolled and faded.
+    fn content(&mut self, inner: Rect, overflows: bool, window: &mut Window) -> Vec<AnyElement> {
+        let scale = window.scale_factor();
+        // Rows only fade into the island's edge when there are more than fit.
+        let fade = if overflows {
+            Fade { edge: inner.h - 4.0, step: 1.0 / scale.max(0.5) }
+        } else {
+            Fade::none()
+        };
+        let look = Look::new(self.palette, scale, accent());
+        let hovered = self.pointer.filter(|_| window.is_window_hovered()).and_then(|at| self.hit_at(at));
+        let content = self.content_height();
+        let max = (content - inner.h).max(0.0);
+        if self.typing() {
+            if std::mem::take(&mut self.reveal) {
+                let top = self.result_sel as f32 * results::ROW_H;
+                self.results_scroll = reveal(self.results_scroll, top, results::ROW_H, inner.h);
+            }
+            self.results_scroll = self.results_scroll.clamp(0.0, max);
+            let view = results::View {
+                origin: (inner.x, inner.y),
+                width: inner.w,
+                height: inner.h,
+                scroll: self.results_scroll,
+                query: &self.query,
+                selected: self.result_sel,
+                hovered: hovered.and_then(|h| if let Hit::Row(i) = h { Some(i) } else { None }),
+                admin: window.modifiers().control && window.modifiers().shift,
+                fade,
+            };
+            results::show(&self.items, &self.apps, &view, &mut self.icons, &look, &mut self.access)
+        } else {
+            if std::mem::take(&mut self.reveal) {
+                let [_, top, _, h] = self.grid.cell_rect(self.grid_sel, inner.w);
+                self.grid_scroll = reveal(self.grid_scroll, top, h, inner.h);
+            }
+            self.grid_scroll = self.grid_scroll.clamp(0.0, max);
+            let view = grid::View {
+                origin: (inner.x, inner.y),
+                width: inner.w,
+                height: inner.h,
+                scroll: self.grid_scroll,
+                selected: self.grid_sel,
+                hovered: hovered.and_then(|h| if let Hit::Cell(pos, _) = h { Some(pos) } else { None }),
+                fade,
+            };
+            grid::show(&self.grid, &self.apps, &view, &mut self.icons, &look, &mut self.labels, &mut self.access, window)
+        }
+    }
+}
+
+impl Render for Launcher {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Icons that arrived since the last frame are drawn in this one.
+        self.icons.poll();
         let apps = self.index.apps();
         if !Arc::ptr_eq(&apps, &self.apps) {
             self.apps = apps;
+            self.labels.clear();
             self.rebuild_grid();
             if self.typing() {
                 self.rank();
             }
         }
-        self.follow_window(ctx);
-        // Hidden: draw nothing. A drawn search box keeps the focus, and its caret blink asks for
-        // repaints that a hidden window never gets, which spins the event loop on a whole core.
+        self.follow_window(window, cx);
+        let scale = window.scale_factor();
+        let size = window.viewport_size();
+        let (width, height) = (f32::from(size.width), f32::from(size.height));
+        // Hidden: draw nothing, and no glass.
         if !self.shared.is_showing() {
-            return Vec::new();
+            if let Some(panel) = &self.panel {
+                panel.set_islands(&[], scale);
+            }
+            self.access.publish((width, height), scale);
+            return div().id("launcher").size_full();
         }
-        self.keys(ctx);
+        // The search box owns the keyboard whenever the launcher is showing.
+        let focus = self.field.focus_handle(cx);
+        if !focus.is_focused(window) {
+            window.focus(&focus);
+        }
         // Opening speed (SHELLMAN_TIMING=1): a showing with the apps listed.
         if !self.apps.is_empty() {
-            shellman_ui::timing::content(ctx, "launcher", self.shared.shown_count().into());
+            content_timing(self.shared.shown_count());
         }
 
-        // SHELLMAN_FORCE_LIGHT: look at the light palette without changing Windows' setting.
-        let force_light = std::env::var_os("SHELLMAN_FORCE_LIGHT").is_some();
-        theme::set_light(force_light || ctx.theme() == egui::Theme::Light);
-        let screen = ctx.screen_rect();
-        let layout = self.layout(screen);
-        let mut islands = vec![glass::Island::pill(layout.pill)];
+        let p = self.palette;
+        let layout = self.layout_for(width, height);
+        self.layout = layout;
+        let mut islands = vec![Island::pill_at(layout.pill.ltwh())];
         if let Some(list) = layout.list {
-            islands.push(glass::Island::new(list, ISLAND_RADIUS));
+            islands.push(Island::at(list.ltwh(), ISLAND_RADIUS));
         }
-
-        // A press that lands on no island (the margins, the gap, the empty window below) is a
-        // click away: the launcher closes, so the transparent part of the window never traps
-        // clicks meant for the desktop.
-        let pressed = ctx.input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten());
-        if pressed.is_some_and(|at| !islands.iter().any(|i| i.rect.contains(at))) {
-            self.hide();
-            return Vec::new();
+        // After the theme may have changed; both are free when nothing changed.
+        if let Some(panel) = &self.panel {
+            panel.set_style(glass_style(summon::RADIUS));
+            panel.set_islands(&islands, scale);
+            self.glass = panel.composed();
         }
 
         // On showing, the content fades in; nothing runs once it is done. (The glass is
@@ -410,164 +900,93 @@ impl Launcher {
         let t = (self.shown_at.elapsed().as_secs_f32() / APPEAR.as_secs_f32()).min(1.0);
         let ease = 1.0 - (1.0 - t) * (1.0 - t);
         if t < 1.0 {
-            ctx.request_repaint();
+            window.request_animation_frame();
         }
-        let mut picked = None;
-        let mut menu_at = None;
-        egui::Area::new(egui::Id::new("content"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
-            .constrain(false)
-            .show(ctx, |ui| {
-                ui.set_min_size(screen.size());
-                // Without composed glass the islands paint their own solid fills, under all this.
-                let under = ui.painter().add(egui::Shape::Noop);
-                ui.set_opacity(ease);
-                ui.scope_builder(egui::UiBuilder::new().max_rect(layout.pill), |ui| {
-                    self.search_box(ui, layout.pill);
-                });
-                if let Some(list) = layout.list {
-                    let inner = egui::Rect::from_min_max(
-                        egui::pos2(list.left() + LIST_PAD, list.top() + layout.pad_top),
-                        egui::pos2(list.right() - LIST_PAD, list.bottom()),
-                    );
-                    // Rows only fade into the island's edge when there are more than fit.
-                    let edge = if layout.overflows { list.bottom() - 4.0 } else { 1.0e9 };
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                        (picked, menu_at) = self.content(ui, Fade { edge });
-                    });
-                }
-                if !self.glass {
-                    let style = glass::Style::from_theme(ISLAND_RADIUS);
-                    ui.painter().set(under, egui::Shape::Vec(glass::islands::solid_shapes(&islands, &style)));
-                }
-            });
-        if let Some(item) = picked {
-            // Ctrl+Shift+click, like Ctrl+Shift+Enter.
-            self.activate(item, admin_held(ctx));
-        } else if let Some((item, at)) = menu_at {
-            self.open_menu(ctx, item, at);
-        }
-        self.reveal = false;
-        self.reset_scroll = false;
-        islands
-    }
 
-    /// The right-click menu's part of a frame, also while the launcher is hidden: its window is
-    /// kept, late facts go into the open menu, and what was picked is done.
-    fn menu_frame(&mut self, ctx: &egui::Context) {
-        popup::declare(ctx);
-        if let Some(facts) = self.facts_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.facts_rx = None;
-            if self.menu.is_open() {
-                self.menu.update(menu::app_entries(Some(&facts)));
-            }
-            self.facts = Some(facts);
-        }
-        let Some(pick) = self.menu.take_pick() else { return };
-        let Some(item) = self.menu_for.take() else { return };
-        let facts = self.facts.take().unwrap_or_default();
-        match pick {
-            Pick::Open => self.activate(item, false),
-            Pick::Admin => self.activate(item, true),
-            // The launcher stays: the dock shows what happened.
-            Pick::Pin | Pick::Unpin => {
-                if let Some(pin) = facts.pin {
-                    std::thread::spawn(move || menu::set_pinned(&pin, pick == Pick::Pin));
-                }
-            }
-            Pick::Location => {
-                if let Some(path) = facts.location {
-                    shellman_core::sibling::start_with("files", &["--select", &path.to_string_lossy()]);
-                }
-                self.hide();
-            }
-        }
-    }
+        let mut root = div()
+            .id("launcher")
+            .size_full()
+            .relative()
+            .font_family(FONT)
+            .text_color(p.text)
+            .capture_key_down(cx.listener(Self::key))
+            .on_modifiers_changed(cx.listener(|_, _: &ModifiersChangedEvent, _, cx| cx.notify()))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::mouse_down))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::mouse_up))
+            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_scroll_wheel(cx.listener(Self::scroll_wheel))
+            .on_hover(cx.listener(|_, _: &bool, _, cx| cx.notify()));
 
-    /// Open the menu for a right-clicked row, at the pointer (`at`, in the window's points).
-    fn open_menu(&mut self, ctx: &egui::Context, item: Item, at: egui::Pos2) {
-        self.menu_for = Some(item);
-        self.facts = None;
-        self.facts_rx = None;
-        let entries = match item {
-            Item::Run => menu::run_entries(),
-            Item::App(i) => {
-                let app = self.apps[i].clone();
-                let (tx, rx) = channel();
-                let wake = ctx.clone();
-                std::thread::spawn(move || {
-                    com_init();
-                    let _ = tx.send(menu::facts(&app));
-                    wake.request_repaint();
-                });
-                self.facts_rx = Some(rx);
-                menu::app_entries(None)
+        // Without composed glass the islands paint their own solid fills, under all this.
+        if !self.glass {
+            let solid = shellman_gpui::theme::to_rgba(glass_style(ISLAND_RADIUS).solid);
+            for (rect, radius) in std::iter::once((layout.pill, PILL_H / 2.0))
+                .chain(layout.list.map(|l| (l, ISLAND_RADIUS)))
+            {
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(px(rect.x))
+                        .top(px(rect.y))
+                        .w(px(rect.w))
+                        .h(px(rect.h))
+                        .rounded(px(radius))
+                        .bg(solid)
+                        .border_1()
+                        .border_color(p.border),
+                );
             }
-        };
-        self.menu.open(ctx, Anchor::in_window(ctx, at), entries);
-    }
+        }
 
-    /// The grid or the result list. Returns what was clicked, and what was right-clicked with
-    /// where the pointer was. A right-clicked row is selected, so the menu is seen to be its.
-    fn content(&mut self, ui: &mut egui::Ui, fade: Fade) -> (Option<Item>, Option<(Item, egui::Pos2)>) {
-        if self.typing() {
-            let out = results::show(
-                ui,
-                &self.items,
-                &self.apps,
-                &self.query,
-                self.result_sel,
-                admin_held(ui.ctx()),
-                &mut self.thumbs,
-                fade,
-                self.reveal,
+        let mut content = div().absolute().left_0().top_0().size_full().opacity(ease);
+        content = content.child(self.search_box(layout.pill, window));
+        if let Some(inner) = layout.inner() {
+            let items = self.content(inner, layout.overflows, window);
+            content = content.child(
+                div()
+                    .absolute()
+                    .left(px(inner.x))
+                    .top(px(inner.y))
+                    .w(px(inner.w))
+                    .h(px(inner.h))
+                    .overflow_hidden()
+                    .children(items),
             );
-            if let Some(i) = out.hover {
-                self.result_sel = i;
-            }
-            let menu = out.menu.and_then(|(i, at)| {
-                self.result_sel = i;
-                self.items.get(i).map(|item| (*item, at))
-            });
-            (out.launch.and_then(|i| self.items.get(i).copied()), menu)
-        } else {
-            let out = grid::show(
-                ui,
-                &self.grid,
-                &self.apps,
-                self.grid_sel,
-                &mut self.thumbs,
-                fade,
-                self.reveal,
-                self.reset_scroll,
-            );
-            if let Some(pos) = out.hover {
-                self.grid_sel = pos;
-            }
-            let menu = out.menu.map(|(pos, index, at)| {
-                self.grid_sel = pos;
-                (Item::App(index), at)
-            });
-            (out.launch.map(Item::App), menu)
         }
+        self.access.publish((width, height), scale);
+        root.child(content)
     }
 }
 
-/// Where the pieces of one frame go.
-struct Layout {
-    pill: egui::Rect,
-    /// The island under the pill, when there is anything to list.
-    list: Option<egui::Rect>,
-    /// How far the list's content starts below the island's top.
-    pad_top: f32,
-    /// Whether the content is taller than the island, so it scrolls and fades at the edge.
-    overflows: bool,
+/// How far to scroll so the box from `top`, `h` tall, is in a view `view` tall now at `scroll`:
+/// as little as will do.
+fn reveal(scroll: f32, top: f32, h: f32, view: f32) -> f32 {
+    if top < scroll {
+        top
+    } else if top + h > scroll + view {
+        (top + h - view).max(0.0)
+    } else {
+        scroll
+    }
 }
 
-/// Ctrl and Shift are both down: what is started now is started as administrator.
-fn admin_held(ctx: &egui::Context) -> bool {
-    ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift)
+/// The accent shellman's own icons are drawn in.
+fn accent() -> [u8; 3] {
+    let c = shellman_ui::theme::colors().accent;
+    [c.r(), c.g(), c.b()]
+}
+
+/// Logs the first frame with content of each showing, when timing is on.
+fn content_timing(generation: u32) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    if !shellman_core::timing::enabled() || LOGGED.swap(generation, Ordering::Relaxed) == generation {
+        return;
+    }
+    shellman_core::timing::mark_with("content frame built", || "launcher".to_owned());
+    shellman_core::timing::mark_presented("launcher");
 }
 
 /// Shell launches want COM on the thread that makes them.
@@ -575,5 +994,20 @@ fn com_init() {
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reveal_scrolls_as_little_as_will_do() {
+        // Already in view: stays.
+        assert_eq!(reveal(0.0, 100.0, 50.0, 400.0), 0.0);
+        // Below: its bottom comes to the view's bottom.
+        assert_eq!(reveal(0.0, 500.0, 50.0, 400.0), 150.0);
+        // Above: its top comes to the view's top.
+        assert_eq!(reveal(300.0, 100.0, 50.0, 400.0), 100.0);
     }
 }

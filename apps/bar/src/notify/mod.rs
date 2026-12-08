@@ -13,10 +13,9 @@
 //! thread whenever the platform logs a change; nothing polls. Tray apps' balloons (which Explorer
 //! would have turned into toasts) join them from the tray (`tray::balloon`); those live only here.
 //!
-//! The window is one egui viewport, made the first time something shows and kept from then on:
-//! between uses it is parked, cloaked, with no islands (so nothing shows and every click goes
-//! through) at its last size, never hidden (a hidden egui window spins on a pending frame) and
-//! never shrunk to nothing. It is as wide as the column and as tall as its islands reach, never
+//! The window is made the first time something shows (or ahead, two seconds after the start) and
+//! kept from then on: between uses it is parked, cloaked, with no islands (so nothing shows and
+//! every click goes through) at its last size, never hidden and never shrunk to nothing. It is as wide as the column and as tall as its islands reach, never
 //! past the work area, placed in physical pixels on the bell's monitor; its size passes
 //! `glass::guard` before Windows sees it, and changes only when what shows does.
 //!
@@ -35,13 +34,16 @@ pub(crate) mod window;
 
 use crate::shape::surface;
 use crate::{host, place, shape};
-use draw::{Card, Event, View};
-use egui::{vec2, Rect, ViewportId};
+use crate::geom::{vec2, Rect};
+use crate::ui::{islands, Ui};
+use crate::wake;
+use draw::{Card, Event, Replies, View};
 use feed::Feed;
 use layout::{GAP, GROUP_GAP, PER_APP, UNDER};
 use shellman_core::notify::platform::Platform;
 use shellman_core::notify::watch::Watch;
 use shellman_core::notify::{Invoke, Source, Toast};
+use shellman_core::notify::source::Fake;
 use shellman_core::settings::bar::{BarSettings, ToastScreen};
 use shellman_ui::glass::{self, Style};
 use std::collections::{HashMap, HashSet};
@@ -50,7 +52,7 @@ use std::time::Instant;
 use target::Clock;
 use windows::Win32::Foundation::RECT;
 
-const TITLE: &str = "shellman notifications";
+pub const TITLE: &str = "shellman notifications";
 /// Frames drawn before the window is uncloaked, as the preview panel does.
 const WARM_FRAMES: u8 = 2;
 
@@ -58,27 +60,9 @@ pub use act::Running;
 pub use draw::Icons;
 pub use window::{areas, show as show_window};
 
-pub fn id() -> ViewportId {
-    ViewportId::from_hash_of("shellman notifications")
-}
-
 /// The islands' glass: the dock's material at the toasts' radius.
 pub fn style() -> Style {
     Style::from_theme(layout::RADIUS)
-}
-
-/// The window as the host declares it: hidden, far away and small until placed.
-pub fn builder() -> egui::ViewportBuilder {
-    egui::ViewportBuilder::default()
-        .with_title(TITLE)
-        .with_decorations(false)
-        .with_transparent(true)
-        .with_resizable(false)
-        .with_always_on_top()
-        .with_taskbar(false)
-        .with_visible(false)
-        .with_position([-30000.0, -30000.0])
-        .with_inner_size([64.0, 64.0])
 }
 
 /// What the top bar's clock shows.
@@ -108,10 +92,11 @@ pub struct Tick<'a> {
 }
 
 pub struct Notify {
-    ctx: egui::Context,
+    /// `--gpui-preview`: sample toasts in memory, no store, no hook on Windows' banner.
+    preview: bool,
     source: Arc<dyn Source>,
     incoming: Incoming,
-    _watch: Watch,
+    _watch: Option<Watch>,
     feed: Feed,
     /// The window, once it exists (it is kept from then on).
     hwnd: Option<isize>,
@@ -120,8 +105,8 @@ pub struct Notify {
     warm: Option<u8>,
     /// Whether it is out (not parked) now.
     out: bool,
-    /// Text typed into reply boxes, by toast.
-    replies: HashMap<u32, String>,
+    /// The reply boxes, by toast.
+    replies: Replies,
     /// Toasts whose long body shows in full.
     expanded: HashSet<u32>,
     /// The app in front when the list opened: the list closes when another comes forward.
@@ -147,20 +132,27 @@ pub struct Notify {
 }
 
 impl Notify {
-    pub fn new(ctx: egui::Context, dnd: bool) -> Self {
-        let source: Arc<dyn Source> = Arc::new(Platform::new());
-        native::start();
+    pub fn new(dnd: bool, preview: bool) -> Self {
         let incoming: Incoming = Arc::default();
-        let inbox = incoming.clone();
-        let watch = Watch::start(
-            source.clone(),
-            Box::new(move |read| {
-                *inbox.lock().unwrap() = Some(read);
-                host::request_frame();
-            }),
-        );
+        let (source, watch): (Arc<dyn Source>, _) = if preview {
+            let samples = samples();
+            *incoming.lock().unwrap() = Some(Ok(samples.clone()));
+            (Arc::new(Fake { toasts: Mutex::new(samples), log: Mutex::default() }), None)
+        } else {
+            let source: Arc<dyn Source> = Arc::new(Platform::new());
+            native::start();
+            let inbox = incoming.clone();
+            let watch = Watch::start(
+                source.clone(),
+                Box::new(move |read| {
+                    *inbox.lock().unwrap() = Some(read);
+                    host::request_frame();
+                }),
+            );
+            (source, Some(watch))
+        };
         Self {
-            ctx,
+            preview,
             source,
             incoming,
             _watch: watch,
@@ -169,7 +161,7 @@ impl Notify {
             ahead: false,
             warm: None,
             out: false,
-            replies: HashMap::new(),
+            replies: Replies::default(),
             expanded: HashSet::new(),
             front_at_open: None,
             failed: false,
@@ -273,9 +265,8 @@ impl Notify {
         }
     }
 
-    /// In the host's frame: take a fresh read, let the timers run, and say whether the window's
-    /// viewport is to be declared (from its first use on, always).
-    pub fn tick(&mut self, t: &Tick) -> bool {
+    /// In the host's work: take a fresh read, and let the timers run.
+    pub fn tick(&mut self, t: &Tick) {
         let now = t.now;
         self.feed.dnd = t.dnd;
         self.dnd_until = t.dnd_until.clone();
@@ -295,12 +286,16 @@ impl Notify {
         let read = match read {
             Some(Ok(list)) => {
                 // shellman shows the store's toasts: Windows' own banner would be a second copy.
-                native::ensure();
+                if !self.preview {
+                    native::ensure();
+                }
                 self.store = list;
                 Some(Ok(self.with_balloons()))
             }
             Some(Err(e)) => {
-                native::release();
+                if !self.preview {
+                    native::release();
+                }
                 Some(Err(e))
             }
             None if !fresh.is_empty() => Some(Ok(self.with_balloons())),
@@ -311,7 +306,7 @@ impl Notify {
                 self.failed = false;
                 if self.feed.update(list, now, quiet) {
                     let feed = &self.feed;
-                    self.replies.retain(|id, _| feed.toast(*id).is_some());
+                    self.replies.fields.retain(|id, _| feed.toast(*id).is_some());
                     self.expanded.retain(|id| feed.toast(*id).is_some());
                     self.repaint();
                 }
@@ -331,7 +326,7 @@ impl Notify {
             self.toast_device = device;
         }
         if let Some(due) = self.feed.due(now) {
-            self.ctx.request_repaint_after_for(due, ViewportId::ROOT);
+            wake::host_after(due);
         }
         if let Some(hwnd) = self.hwnd {
             if self.feed.visible() {
@@ -345,6 +340,10 @@ impl Notify {
                 self.park(hwnd);
             }
         }
+    }
+
+    /// Whether the window is wanted: from its first use (or the make-ahead) on, always.
+    pub fn wants_window(&self) -> bool {
         self.hwnd.is_some() || self.feed.visible() || self.ahead
     }
 
@@ -376,7 +375,7 @@ impl Notify {
 
     fn repaint(&self) {
         if self.hwnd.is_some() {
-            self.ctx.request_repaint_of(id());
+            wake::wake(wake::NOTIFY);
         }
     }
 
@@ -386,21 +385,21 @@ impl Notify {
         self.repaint();
     }
 
-    /// In the host's frame, after it declared the window: find it once it exists and give it its
-    /// manners and glass, once. False while it is still to come.
-    pub fn adopt(&mut self) -> bool {
-        if self.hwnd.is_some() || !(self.feed.visible() || self.ahead) {
-            return true;
+    /// The shell made the window: give it its manners and glass, once.
+    pub fn adopt(&mut self, hwnd: isize) {
+        if self.hwnd.is_some() {
+            return;
         }
-        let Some(hwnd) = shape::own_window(TITLE) else { return false };
         glass::cloak(hwnd, true);
         shape::never_activate(hwnd);
-        shape::see_through(hwnd);
         surface::attach(hwnd, style());
         // No islands until the first frame lays them out: nothing shows, nothing takes clicks.
         surface::set_islands(hwnd, &[], 1.0, true, None);
         self.place(hwnd);
-        window::show(hwnd);
+        place::soon(move || {
+            window::show(hwnd);
+            shellman_gpui::surface::keep_glass_under(hwnd);
+        });
         self.hwnd = Some(hwnd);
         shellman_core::timing::mark_with("notifications: window made", || if self.feed.visible() { "on first use" } else { "ahead" }.to_string());
         if self.feed.visible() {
@@ -409,8 +408,7 @@ impl Notify {
         }
         // Made ahead: it stays cloaked and parked, as after a close; the first open takes the
         // same path as every later one.
-        self.ctx.request_repaint_of(id());
-        true
+        wake::wake(wake::NOTIFY);
     }
 
     /// Make the window now, hidden, so the first open does not wait for it.
@@ -420,7 +418,7 @@ impl Notify {
 
     /// The window's frame: lay out, draw, and do what was clicked. `running` lists the apps
     /// with windows, to bring the clicked toast's app forward.
-    pub fn frame(&mut self, ctx: &egui::Context, icons: Icons, running: &dyn Fn() -> act::Running) {
+    pub fn frame(&mut self, ui: &mut Ui, cx: &mut gpui::App, icons: Icons, running: &dyn Fn() -> act::Running) {
         let Some(hwnd) = self.hwnd else { return };
         let now = Instant::now();
         // While something slides this window repaints itself every frame, and then the host's
@@ -433,20 +431,21 @@ impl Notify {
         }
         if !self.feed.visible() || !self.out {
             // Parked: draw nothing (and so ask for no more frames).
-            surface::set_islands(hwnd, &[], ctx.pixels_per_point(), true, None);
-            egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |_| {});
+            surface::set_islands(hwnd, &[], ui.scale(), true, None);
             return;
         }
         surface::set_style(hwnd, style());
-        let screen = ctx.screen_rect();
+        let screen = ui.max_rect();
         let room = self.area().map_or(screen.height(), |(area, anchor)| layout::room_below(anchor, &area));
-        let measure = draw::Fonts(ctx);
         let list = self.feed.list_open();
-        let (cards, controls, content_h) = if list {
-            list_cards(&self.feed, &self.expanded, screen.width(), room, &measure)
-        } else {
-            let (cards, h) = popup_cards(&self.feed, &self.expanded, screen, room, now, &measure);
-            (cards, None, h)
+        let (cards, controls, content_h) = {
+            let measure = draw::Fonts(std::cell::RefCell::new(&mut *ui));
+            if list {
+                list_cards(&self.feed, &self.expanded, screen.width(), room, &measure)
+            } else {
+                let (cards, h) = popup_cards(&self.feed, &self.expanded, screen, room, now, &measure);
+                (cards, None, h)
+            }
         };
         let view = View {
             cards,
@@ -456,31 +455,31 @@ impl Notify {
             any: !self.feed.toasts().is_empty(),
             composed: surface::composed(hwnd),
         };
-        let drawn = draw::draw(ctx, &view, &mut self.replies, icons);
+        let drawn = draw::draw(ui, cx, &view, &mut self.replies, icons);
         drop(view);
-        surface::set_islands(hwnd, &drawn.islands, ctx.pixels_per_point(), true, None);
-        let over = ctx.pointer_hover_pos().is_some_and(|p| drawn.islands.iter().any(|i| i.rect.contains(p)));
+        surface::set_islands(hwnd, &islands::glass(&drawn.islands), ui.scale(), true, None);
+        let over = ui.pointer().is_some_and(|p| drawn.islands.iter().any(|i| i.rect.contains(p)));
         self.feed.hold(over || drawn.typing, now);
         // The window follows its content's height (only when that changes).
         if (content_h - self.content_h).abs() > 0.5 {
             self.content_h = content_h;
             self.place(hwnd);
-            ctx.request_repaint();
+            ui.request_repaint();
         }
         let was_visible = self.feed.visible();
         for event in drawn.events {
-            self.act(event, hwnd, running);
+            self.act(event, hwnd, cx, running);
         }
         if self.feed.visible() != was_visible {
             host::request_frame();
         }
         if self.feed.moving(Instant::now()) {
-            ctx.request_repaint();
+            ui.request_repaint();
         }
-        self.warm_up(ctx, hwnd);
+        self.warm_up(ui, hwnd);
     }
 
-    fn act(&mut self, event: Event, hwnd: isize, running: &dyn Fn() -> act::Running) {
+    fn act(&mut self, event: Event, hwnd: isize, cx: &mut gpui::App, running: &dyn Fn() -> act::Running) {
         let invoke = |feed: &Feed, id: u32, how: &dyn Fn(&Toast) -> Option<Invoke>| {
             feed.toast(id).and_then(|t| how(t).map(|i| (t.clone(), i)))
         };
@@ -488,7 +487,8 @@ impl Notify {
             Event::Open(id) => invoke(&self.feed, id, &|t| Some(Invoke::click(t))),
             Event::Button(id, i) => invoke(&self.feed, id, &|t| t.actions.get(i).map(Invoke::button)),
             Event::Send(id) => {
-                let text = self.replies.remove(&id).unwrap_or_default();
+                let text = self.replies.text(id, cx);
+                self.replies.fields.remove(&id);
                 invoke(&self.feed, id, &|t| t.reply.as_ref().map(|r| Invoke::reply(r, text.trim())))
             }
             Event::Dismiss(id) => {
@@ -533,7 +533,7 @@ impl Notify {
                 None
             }
             Event::Focus => {
-                window::take_focus(hwnd);
+                place::soon(move || window::take_focus(hwnd));
                 None
             }
         };
@@ -547,14 +547,14 @@ impl Notify {
                 return;
             }
             self.feed.remove(toast.id);
-            self.replies.remove(&toast.id);
+            self.replies.fields.remove(&toast.id);
             // Acted on from the list: it closes as the app comes forward.
             self.feed.close_list();
             act::activate(self.source.clone(), toast, invoke, running());
         }
     }
 
-    fn warm_up(&mut self, ctx: &egui::Context, hwnd: isize) {
+    fn warm_up(&mut self, ui: &mut Ui, hwnd: isize) {
         let Some(n) = self.warm else { return };
         if n + 1 >= WARM_FRAMES {
             glass::cloak(hwnd, false);
@@ -562,7 +562,7 @@ impl Notify {
             self.warm = None;
         } else {
             self.warm = Some(n + 1);
-            ctx.request_repaint();
+            ui.request_repaint();
         }
     }
 
@@ -579,6 +579,29 @@ impl Notify {
 /// The display of the window in front.
 pub fn focused_device() -> Option<String> {
     window::foreground_device()
+}
+
+/// What `--gpui-preview` shows: a few toasts of the usual kinds.
+fn samples() -> Vec<Toast> {
+    use shellman_core::notify::source::sample;
+    use shellman_core::notify::{Action, Activation, Reply};
+    let ago = |mins: u64| std::time::SystemTime::now() - std::time::Duration::from_secs(mins * 60);
+    let mut mail = sample(1, "Mail", "Dana Whitfield", 0);
+    mail.body = vec!["Lunch at noon? The new place on 5th has a terrace, and the forecast looks good.".into()];
+    mail.time = ago(4);
+    let send = Action { label: "Send".into(), args: "reply".into(), kind: Activation::Background, input: Some("reply".into()) };
+    let mut chat = sample(2, "Chat", "Sam", 0);
+    chat.body = vec!["Are you around for a quick call?".into()];
+    chat.time = ago(1);
+    chat.actions = vec![Action { input: None, label: "Mark as read".into(), ..send.clone() }];
+    chat.reply = Some(Reply { id: "reply".into(), placeholder: "Reply…".into(), send });
+    let mut backup = sample(3, "Backup", "Backup finished", 0);
+    backup.body = vec!["312 files, 1.4 GB".into()];
+    backup.attribution = Some("via Backup agent".into());
+    backup.time = ago(42);
+    let mut backup2 = sample(4, "Backup", "Backup started", 0);
+    backup2.time = ago(55);
+    vec![backup2, backup, mail, chat]
 }
 
 fn now_utc() -> i64 {

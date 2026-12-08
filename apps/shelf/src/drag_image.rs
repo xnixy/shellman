@@ -2,15 +2,21 @@
 //! in the Islands look with the item's icon glyph and name, as Files draws its own (see
 //! `apps/files/src/app/drag_image.rs`, which this is a trimmed copy of: a single card, no badge).
 //!
-//! Drawn pixel by pixel, shapes by their distance from the edge for smooth corners, with the
-//! window's own fonts for the text.
+//! Drawn pixel by pixel, shapes by their distance from the edge for smooth corners, with Segoe UI
+//! and Segoe Fluent Icons through GDI for the text, so it draws the same offscreen at any scale.
 
-use egui::{Color32, FontId, Pos2, Rect, Vec2};
+use crate::geom::{pos2, Pos2, Rect, Vec2};
 use shellman_core::transfer::drag::Image;
-use shellman_ui::theme::{colors, glyph, icon_font};
+use shellman_ui::theme::{colors, glyph, with_alpha, Color32};
+use windows::Win32::Foundation::{COLORREF, SIZE};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, GetTextExtentPoint32W, SelectObject, SetBkMode,
+    SetTextColor, TextOutW, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DIB_RGB_COLORS, FF_DONTCARE, FW_NORMAL, HDC, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
+};
 
 /// The picture's size, in points.
-const SIZE: Vec2 = Vec2::new(140.0, 112.0);
+const SIZE_PT: Vec2 = Vec2::new(140.0, 112.0);
 const CARD: Rect = Rect { min: Pos2::new(8.0, 8.0), max: Pos2::new(132.0, 104.0) };
 /// A tile, as Files' cards are.
 const RADIUS: f32 = shellman_ui::theme::shape::TILE;
@@ -33,10 +39,10 @@ impl Canvas {
         if x >= self.w || y >= self.h || coverage <= 0.0 {
             return;
         }
-        let [r, g, b, a] = colour.to_array();
+        let [r, g, b, a] = colour.to_srgba_unmultiplied();
         let k = coverage.min(1.0);
         let a = a as f32 / 255.0 * k;
-        let src = [r as f32 / 255.0 * k, g as f32 / 255.0 * k, b as f32 / 255.0 * k, a];
+        let src = [r as f32 / 255.0 * a, g as f32 / 255.0 * a, b as f32 / 255.0 * a, a];
         let d = &mut self.px[y * self.w + x];
         for i in 0..4 {
             d[i] = src[i] + d[i] * (1.0 - a);
@@ -46,11 +52,12 @@ impl Canvas {
     /// A rounded rectangle (points), filled, with a line of `width` inside its edge.
     fn rounded(&mut self, r: Rect, radius: f32, fill: Color32, line: Color32, width: f32) {
         let s = self.scale;
-        let (r, radius, width) = (Rect::from_min_max(r.min * s, r.max * s), radius * s, width * s);
-        let (x0, x1) = (r.min.x.floor().max(0.0) as usize, r.max.x.ceil() as usize);
-        let (y0, y1) = (r.min.y.floor().max(0.0) as usize, r.max.y.ceil() as usize);
-        let c = r.center();
-        let half = r.size() / 2.0 - Vec2::splat(radius);
+        let (min, max) = (pos2(r.min.x * s, r.min.y * s), pos2(r.max.x * s, r.max.y * s));
+        let (radius, width) = (radius * s, width * s);
+        let (x0, x1) = (min.x.floor().max(0.0) as usize, max.x.ceil() as usize);
+        let (y0, y1) = (min.y.floor().max(0.0) as usize, max.y.ceil() as usize);
+        let c = pos2((min.x + max.x) / 2.0, (min.y + max.y) / 2.0);
+        let half = Vec2::new((max.x - min.x) / 2.0 - radius, (max.y - min.y) / 2.0 - radius);
         for y in y0..y1.min(self.h) {
             for x in x0..x1.min(self.w) {
                 let p = Vec2::new(x as f32 + 0.5 - c.x, y as f32 + 0.5 - c.y);
@@ -69,33 +76,73 @@ impl Canvas {
         }
     }
 
-    /// One line of text centred on `centre` (points), cut with an ellipsis to `max_w`.
-    fn text(&mut self, ctx: &egui::Context, centre: Pos2, text: &str, font: FontId, colour: Color32, max_w: f32) {
-        let s = self.scale;
-        let shown = cut(text, |t| ctx.fonts(|f| f.layout_no_wrap(t.to_owned(), font.clone(), colour)).size().x <= max_w);
-        let galley = ctx.fonts(|f| f.layout_no_wrap(shown, font.clone(), colour));
-        let origin = centre - galley.size() / 2.0;
-        let atlas = ctx.fonts(|f| f.texture_atlas());
-        let atlas = atlas.lock();
-        let img = atlas.image();
-        for row in &galley.rows {
-            for g in &row.glyphs {
-                let uv = g.uv_rect;
-                if uv.is_nothing() {
-                    continue;
-                }
-                let left_top = (origin + g.pos.to_vec2() + uv.offset) * s;
-                let (lx, ly) = (left_top.x.round() as i64, left_top.y.round() as i64);
-                for ty in uv.min[1]..uv.max[1] {
-                    for tx in uv.min[0]..uv.max[0] {
-                        let cover = img.pixels[ty as usize * img.size[0] + tx as usize];
-                        let (x, y) = (lx + i64::from(tx - uv.min[0]), ly + i64::from(ty - uv.min[1]));
-                        if x >= 0 && y >= 0 {
+    /// One line of text centred on `centre` (points) in the font `face` at `pt` points, cut with
+    /// an ellipsis to `max_w`.
+    fn text(&mut self, centre: Pos2, text: &str, pt: f32, face: &str, colour: Color32, max_w: f32) {
+        let height = -(pt * self.scale).round() as i32;
+        let face: Vec<u16> = face.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let font = CreateFontW(
+                height,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                FF_DONTCARE.0 as u32,
+                windows::core::PCWSTR(face.as_ptr()),
+            );
+            let old_font = SelectObject(dc, HGDIOBJ(font.0));
+            let scale = self.scale;
+            let shown = cut(text, |t| extent(dc, t).cx as f32 / scale <= max_w);
+            let wide: Vec<u16> = shown.encode_utf16().collect();
+            let sz = extent(dc, &shown);
+            let (bw, bh) = (sz.cx.max(1) + 4, sz.cy.max(1) + 4);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: bw,
+                    biHeight: -bh,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            if let Ok(bmp) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+                let old_bmp = SelectObject(dc, HGDIOBJ(bmp.0));
+                let pixels = std::slice::from_raw_parts_mut(bits.cast::<u8>(), (bw * bh * 4) as usize);
+                pixels.fill(0);
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, COLORREF(0x00FF_FFFF));
+                let _ = TextOutW(dc, 2, 2, &wide);
+                let ox = (centre.x * self.scale - sz.cx as f32 / 2.0).round() as i64 - 2;
+                let oy = (centre.y * self.scale - sz.cy as f32 / 2.0).round() as i64 - 2;
+                for ty in 0..bh as usize {
+                    for tx in 0..bw as usize {
+                        let i = (ty * bw as usize + tx) * 4;
+                        let cover = pixels[i].max(pixels[i + 1]).max(pixels[i + 2]) as f32 / 255.0;
+                        let (x, y) = (ox + tx as i64, oy + ty as i64);
+                        if cover > 0.0 && x >= 0 && y >= 0 {
                             self.blend(x as usize, y as usize, colour, cover);
                         }
                     }
                 }
+                SelectObject(dc, old_bmp);
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
             }
+            SelectObject(dc, old_font);
+            let _ = DeleteObject(HGDIOBJ(font.0));
+            let _ = DeleteDC(dc);
         }
     }
 
@@ -108,6 +155,14 @@ impl Canvas {
         }
         out
     }
+}
+
+/// The size of `text` in the device context's font, in pixels.
+unsafe fn extent(dc: HDC, text: &str) -> SIZE {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let mut sz = SIZE::default();
+    let _ = GetTextExtentPoint32W(dc, &wide, &mut sz);
+    sz
 }
 
 /// `name`, or its start and its end around an ellipsis, as long as `fits` accepts it.
@@ -132,20 +187,18 @@ fn cut(name: &str, fits: impl Fn(&str) -> bool) -> String {
 }
 
 /// The picture for dragging the item at `path`, `scale` pixels to the point.
-pub fn render(ctx: &egui::Context, path: &std::path::Path, scale: f32) -> Option<Image> {
+pub fn render(path: &std::path::Path, scale: f32) -> Option<Image> {
     let name = path.file_name()?.to_string_lossy().into_owned();
     let c = colors();
     let scale = scale.clamp(1.0, 4.0);
-    let mut cv = Canvas::new(SIZE, scale);
-    // The popup sheet, a touch see-through, inside a hairline. A picture, not the window, so the
-    // colours go in as they are (no `shows_as`).
-    let fill = shellman_ui::theme::with_alpha(c.popup, 240);
-    cv.rounded(CARD, RADIUS, fill, c.hairline, 1.0);
+    let mut cv = Canvas::new(SIZE_PT, scale);
+    // The popup sheet, a touch see-through, inside a hairline.
+    cv.rounded(CARD, RADIUS, with_alpha(c.popup, 240), c.hairline, 1.0);
     let (g, tint) = if path.is_dir() { (glyph::FOLDER_FILL, c.accent_fill) } else { (glyph::FILE, c.text) };
-    let well = Rect::from_min_max(CARD.min + Vec2::splat(9.0), egui::pos2(CARD.max.x - 9.0, CARD.max.y - 28.0));
-    cv.rounded(well, RADIUS - 6.0, shellman_ui::theme::with_alpha(tint, if c.light { 34 } else { 44 }), Color32::TRANSPARENT, 0.0);
-    cv.text(ctx, well.center(), &g.to_string(), icon_font(26.0), tint, well.width());
-    cv.text(ctx, egui::pos2(CARD.center().x, CARD.max.y - 15.0), &name, FontId::proportional(11.5), c.text, CARD.width() - 18.0);
+    let well = Rect::from_min_max(CARD.min + Vec2::splat(9.0), pos2(CARD.max.x - 9.0, CARD.max.y - 28.0));
+    cv.rounded(well, RADIUS - 6.0, with_alpha(tint, if c.light { 34 } else { 44 }), Color32::TRANSPARENT, 0.0);
+    cv.text(well.center(), &g.to_string(), 26.0, "Segoe Fluent Icons", tint, well.width());
+    cv.text(pos2(CARD.center().x, CARD.max.y - 15.0), &name, 11.5, "Segoe UI", c.text, CARD.width() - 18.0);
     Some(Image {
         width: cv.w as u32,
         height: cv.h as u32,
@@ -161,7 +214,7 @@ mod tests {
     #[test]
     fn a_card_has_soft_edges_and_a_solid_middle() {
         let mut cv = Canvas::new(Vec2::new(40.0, 40.0), 2.0);
-        cv.rounded(Rect::from_min_max(egui::pos2(5.0, 5.0), egui::pos2(35.0, 35.0)), 8.0, Color32::WHITE, Color32::TRANSPARENT, 0.0);
+        cv.rounded(Rect::from_min_max(pos2(5.0, 5.0), pos2(35.0, 35.0)), 8.0, Color32::WHITE, Color32::TRANSPARENT, 0.0);
         assert!((cv.px[40 * cv.w + 40][3] - 1.0).abs() < 1e-4);
         assert_eq!(cv.px[0][3], 0.0);
         let bytes = cv.bgra();
@@ -179,31 +232,16 @@ mod tests {
         assert!(c.chars().count() <= 20 && c.contains('…') && c.ends_with(".pdf"), "{c}");
     }
 
-    /// Writes the picture for a file and a folder as 32-bit BMPs in `%TEMP%`, to look at.
     #[test]
-    #[ignore = "writes files to look at"]
-    fn dump_pictures() {
-        let ctx = egui::Context::default();
-        shellman_ui::theme::install_fonts(&ctx);
-        ctx.set_pixels_per_point(2.0);
-        let _ = ctx.run(egui::RawInput::default(), |_| {});
-        let dir = std::env::temp_dir();
-        for (name, path) in [("file", std::path::PathBuf::from("C:/Windows/win.ini")), ("folder", std::path::PathBuf::from("C:/Windows"))] {
-            let img = render(&ctx, &path, 2.0).expect("a picture");
-            let mut out = Vec::new();
-            let size = img.bgra.len() as u32;
-            out.extend_from_slice(b"BM");
-            out.extend_from_slice(&(54 + size).to_le_bytes());
-            out.extend_from_slice(&[0, 0, 0, 0]);
-            out.extend_from_slice(&54u32.to_le_bytes());
-            out.extend_from_slice(&40u32.to_le_bytes());
-            out.extend_from_slice(&(img.width as i32).to_le_bytes());
-            out.extend_from_slice(&(-(img.height as i32)).to_le_bytes());
-            out.extend_from_slice(&1u16.to_le_bytes());
-            out.extend_from_slice(&32u16.to_le_bytes());
-            out.extend_from_slice(&[0; 24]);
-            out.extend_from_slice(&img.bgra);
-            std::fs::write(dir.join(format!("shelf-drag-{name}.bmp")), out).unwrap();
-        }
+    fn the_picture_carries_the_name_and_a_hotspot_on_the_card() {
+        let img = render(std::path::Path::new("C:/Windows/win.ini"), 2.0).expect("a picture");
+        assert_eq!((img.width, img.height), (280, 224));
+        assert_eq!(img.bgra.len(), (img.width * img.height * 4) as usize);
+        assert!(img.hotspot.0 > 0 && img.hotspot.1 > 0 && img.hotspot.0 < img.width as i32);
+        // Text was drawn: some pixel in the name's line is neither the card's fill nor clear.
+        let row = ((CARD.max.y - 15.0) * 2.0) as usize;
+        let line = &img.bgra[row * img.width as usize * 4..(row + 1) * img.width as usize * 4];
+        let distinct: std::collections::HashSet<&[u8; 4]> = line.as_chunks::<4>().0.iter().collect();
+        assert!(distinct.len() > 3);
     }
 }

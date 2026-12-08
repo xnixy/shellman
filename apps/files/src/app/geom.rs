@@ -1,5 +1,5 @@
-//! Pure 2D geometry shim (`Pos2`, `Vec2`, `Rect`) replacing `egui`'s geometry types in Files'
-//! hit-testing, rubber-band selection, layout, and drag-and-drop logic.
+//! Plain 2D geometry (`Pos2`, `Vec2`, `Rect`) for Files' hit-testing, rubber-band selection,
+//! layout, and drag-and-drop logic.
 
 #![allow(dead_code)]
 

@@ -10,7 +10,18 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 
 const WORKERS: usize = 2;
 const MAX_CACHED: usize = 4000;
+/// The size shellman's own icons are drawn at unless a caller asks for one.
 const SHELLMAN_ICON_PX: u32 = 64;
+/// Sizes asked for are rounded up to a step of this, so a cache holds a few sizes, not every one.
+const SHELLMAN_ICON_STEP: u32 = 32;
+const SHELLMAN_ICON_MAX: u32 = 256;
+
+/// The size shellman's own icons are drawn at for a box `px` device pixels across: rounded up to
+/// a step of 32, from 32 to 256.
+pub fn shellman_icon_px(px: f32) -> u32 {
+    let px = px.max(1.0).ceil() as u32;
+    px.div_ceil(SHELLMAN_ICON_STEP).saturating_mul(SHELLMAN_ICON_STEP).clamp(SHELLMAN_ICON_STEP, SHELLMAN_ICON_MAX)
+}
 
 enum Slot {
     Pending,
@@ -25,6 +36,8 @@ type Queue = Arc<(Mutex<Vec<Key>>, Condvar)>;
 pub struct GpuiIcons {
     cache: HashMap<Key, Slot>,
     mapped: HashMap<PathBuf, PathBuf>,
+    /// [`GpuiIcons::pack_tile`]'s answers, by program, id and name; cleared with `mapped`.
+    tiles: HashMap<(Option<PathBuf>, String, String), Option<PathBuf>>,
     mapped_generation: u64,
     shellman_accent: [u8; 3],
     shellman_cache: HashMap<(Kind, u32), Arc<Image>>,
@@ -40,16 +53,29 @@ impl Default for GpuiIcons {
 
 impl GpuiIcons {
     pub fn new() -> Self {
+        Self::start(None)
+    }
+
+    /// A cache that calls `wake` (from a worker thread) whenever an icon is ready, so a view can
+    /// redraw then and call [`GpuiIcons::poll`] instead of polling on a timer. A
+    /// [`crate::wake::Waker`]'s `as_fn` fits.
+    pub fn with_waker(wake: impl Fn() + Send + Sync + 'static) -> Self {
+        Self::start(Some(Arc::new(wake)))
+    }
+
+    fn start(wake: Option<Wake>) -> Self {
         let queue: Queue = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
         let (tx, rx) = channel();
         for _ in 0..WORKERS {
             let queue = queue.clone();
             let tx = tx.clone();
-            std::thread::spawn(move || worker(queue, tx));
+            let wake = wake.clone();
+            std::thread::spawn(move || worker(queue, tx, wake));
         }
         Self {
             cache: HashMap::new(),
             mapped: HashMap::new(),
+            tiles: HashMap::new(),
             mapped_generation: 0,
             shellman_accent: [0, 0, 0],
             shellman_cache: HashMap::new(),
@@ -74,11 +100,7 @@ impl GpuiIcons {
 
     /// Returns a file's thumbnail or icon, queueing an async read if not yet cached.
     pub fn get(&mut self, path: &Path, large: bool) -> Option<Arc<Image>> {
-        let generation = shellman_core::icon_pack::generation();
-        if generation != self.mapped_generation || self.mapped.len() > 8000 {
-            self.mapped.clear();
-            self.mapped_generation = generation;
-        }
+        self.sync_generation();
         let source = match self.mapped.get(path) {
             Some(found) => found.clone(),
             None => {
@@ -88,6 +110,33 @@ impl GpuiIcons {
             }
         };
         self.fetch(source, large)
+    }
+
+    /// The icon pack's tile for an app known by its program, id and name, or None when the pack
+    /// has none. For an icon whose own file names nothing a pack knows (a browser profile's
+    /// picture), so the app still gets its tile. Answers are kept until the pack changes.
+    pub fn pack_tile(&mut self, exe: Option<&Path>, id: &str, name: &str, large: bool) -> Option<Arc<Image>> {
+        self.sync_generation();
+        let key = (exe.map(Path::to_path_buf), id.to_owned(), name.to_owned());
+        let tile = match self.tiles.get(&key) {
+            Some(found) => found.clone(),
+            None => {
+                let found = shellman_core::icon_pack::resolve_app(exe, id, name);
+                self.tiles.insert(key, found.clone());
+                found
+            }
+        }?;
+        self.fetch(tile, large)
+    }
+
+    /// Forgets pack lookups once the pack changed (or they grew past bounds).
+    fn sync_generation(&mut self) {
+        let generation = shellman_core::icon_pack::generation();
+        if generation != self.mapped_generation || self.mapped.len() > 8000 || self.tiles.len() > 8000 {
+            self.mapped.clear();
+            self.tiles.clear();
+            self.mapped_generation = generation;
+        }
     }
 
     /// Returns an app icon resolved by optional path, AUMID/id, and display name, using shellman's
@@ -105,22 +154,36 @@ impl GpuiIcons {
                 if let Some(pack_img) = shellman_core::icon_pack::resolve_path(p, None) {
                     return self.fetch(pack_img, large);
                 }
-                return Some(self.shellman_image(kind, accent));
+                return Some(self.shellman_image(kind, accent, SHELLMAN_ICON_PX));
             }
         }
         let source = shellman_core::icon_pack::resolve_app(path, id, name).or_else(|| path.map(Path::to_path_buf))?;
         self.fetch(source, large)
     }
 
-    /// Returns the icon for an executable or shortcut path, matching `shellman_ui::app_icon::get`.
+    /// Returns the icon for an executable or shortcut path: an icon pack's, shellman's own (for
+    /// its apps, in `accent`), or the shell's.
     pub fn get_exe(&mut self, path: &Path, large: bool, accent: [u8; 3]) -> Option<Arc<Image>> {
+        self.get_exe_px(path, large, accent, SHELLMAN_ICON_PX as f32)
+    }
+
+    /// [`GpuiIcons::get_exe`] for a box `px` device pixels across: shellman's own icons are drawn
+    /// at that size (see [`shellman_icon_px`]), so they stay crisp at a large scale. Other icons
+    /// come as the shell gives them (up to 256 px).
+    pub fn get_exe_px(&mut self, path: &Path, large: bool, accent: [u8; 3], px: f32) -> Option<Arc<Image>> {
         if let Some(kind) = kind_for_exe(path) {
             return match shellman_core::icon_pack::resolve_path(path, None) {
                 Some(pack_img) => self.fetch(pack_img, large),
-                None => Some(self.shellman_image(kind, accent)),
+                None => Some(self.shellman_image(kind, accent, shellman_icon_px(px))),
             };
         }
         self.get(path, large)
+    }
+
+    /// Shellman's own icon `kind` in `accent`, drawn for a box `px` device pixels across (see
+    /// [`shellman_icon_px`]).
+    pub fn shellman_icon(&mut self, kind: Kind, accent: [u8; 3], px: f32) -> Arc<Image> {
+        self.shellman_image(kind, accent, shellman_icon_px(px))
     }
 
     /// Drops queued requests that are no longer needed (e.g., on folder navigation).
@@ -139,16 +202,16 @@ impl GpuiIcons {
         self.cache.retain(|(p, _), s| matches!(s, Slot::Pending) || p.parent() != Some(dir));
     }
 
-    fn shellman_image(&mut self, kind: Kind, accent: [u8; 3]) -> Arc<Image> {
+    fn shellman_image(&mut self, kind: Kind, accent: [u8; 3], px: u32) -> Arc<Image> {
         if self.shellman_accent != accent {
             self.shellman_cache.clear();
             self.shellman_accent = accent;
         }
         self.shellman_cache
-            .entry((kind, SHELLMAN_ICON_PX))
+            .entry((kind, px))
             .or_insert_with(|| {
-                let rgba = shellman_icons::render(kind, SHELLMAN_ICON_PX, accent);
-                encode_png(SHELLMAN_ICON_PX, SHELLMAN_ICON_PX, &rgba)
+                let rgba = shellman_icons::render(kind, px, accent);
+                encode_png(px, px, &rgba)
                     .map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)))
                     .expect("valid png icon")
             })
@@ -180,11 +243,20 @@ pub fn kind_for_exe(path: &Path) -> Option<Kind> {
         "" => None,
         "files" => Some(Kind::Files),
         "settings" => Some(Kind::Settings),
+        "tasks" => Some(Kind::Tasks),
+        "terminal" => Some(Kind::Terminal),
+        "installer" => Some(Kind::Installer),
+        "launcher" => Some(Kind::Launcher),
+        "control" => Some(Kind::Control),
+        "update" | "updater" => Some(Kind::Updater),
         _ => Some(Kind::Shellman),
     }
 }
 
-fn worker(queue: Queue, tx: Sender<(Key, Option<Arc<Image>>)>) {
+/// Called from a worker thread when an icon is ready.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+fn worker(queue: Queue, tx: Sender<(Key, Option<Arc<Image>>)>, wake: Option<Wake>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
@@ -199,9 +271,13 @@ fn worker(queue: Queue, tx: Sender<(Key, Option<Arc<Image>>)>) {
                 q = cv.wait(q).unwrap();
             }
         };
-        let encoded = shellman_core::thumbs::extract_path_rgba(&key.0, key.1, true)
+        let encoded = shellman_core::thumbs::extract_path_rgba(&key.0, shellman_core::thumbs::JUMBO_PX, true)
             .and_then(|(w, h, rgba)| image_from_rgba(w, h, &rgba));
-        if tx.send((key, encoded)).is_err() {
+        let sent = tx.send((key, encoded));
+        if let Some(wake) = &wake {
+            wake();
+        }
+        if sent.is_err() {
             break;
         }
     }
@@ -225,4 +301,18 @@ fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Option<Vec<u8>> {
         writer.write_image_data(rgba).ok()?;
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shellman_icons_come_in_steps_of_32_up_to_256() {
+        assert_eq!(shellman_icon_px(0.0), 32);
+        assert_eq!(shellman_icon_px(32.0), 32);
+        assert_eq!(shellman_icon_px(33.0), 64);
+        assert_eq!(shellman_icon_px(120.0), 128);
+        assert_eq!(shellman_icon_px(1000.0), 256);
+    }
 }

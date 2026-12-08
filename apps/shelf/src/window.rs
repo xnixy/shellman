@@ -20,17 +20,15 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::MutexGuard;
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_BORDER_COLOR};
-use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    IsWindowVisible, PostMessageW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT,
+    IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, SW_SHOWNOACTIVATE, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT,
     HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SPI_SETWORKAREA, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, WINDOWPOS, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_DWMCOMPOSITIONCHANGED, WM_MOUSEACTIVATE, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_STYLECHANGING, WM_WINDOWPOSCHANGING,
+    WM_MOUSEACTIVATE, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_STYLECHANGING, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
     WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_SYSMENU, WS_THICKFRAME,
+    WS_SYSMENU, WS_THICKFRAME, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
 };
 
 /// Posted by the window watcher: look at the window in front again.
@@ -40,7 +38,8 @@ const DESKTOP_CLASSES: [&str; 3] = ["ShellmanDesktop", "Progman", "WorkerW"];
 /// The subclass id.
 const SUBCLASS: usize = 0x5348_4c46;
 
-static CTX: OnceLock<egui::Context> = OnceLock::new();
+/// Wakes the shelf (`app::Shelf::on_wake`) from this window procedure.
+static WAKE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 /// The first window, which the window watcher's checks are posted to.
 static HWND_: AtomicIsize = AtomicIsize::new(0);
 /// Every shelf window.
@@ -51,6 +50,8 @@ static RAISED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 static COVERED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 /// The monitors or work areas changed since the window was last placed.
 static LAYOUT: AtomicBool = AtomicBool::new(true);
+/// A system setting the look follows changed (light or dark mode, high contrast).
+static LOOK: AtomicBool = AtomicBool::new(false);
 /// The machine woke from sleep since this was last asked.
 static RESUMED: AtomicBool = AtomicBool::new(false);
 /// Where the desktop asked for its menu, not yet taken.
@@ -60,10 +61,10 @@ fn list(m: &'static Mutex<Vec<isize>>) -> MutexGuard<'static, Vec<isize>> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Give `hwnd` (the process's first shelf window, created hidden) its manners. Call once, on
-/// the UI thread.
-pub fn prepare(hwnd: isize, ctx: &egui::Context) {
-    let _ = CTX.set(ctx.clone());
+/// Give `hwnd` (the process's first shelf window, created hidden) its manners; `wake` is how the
+/// window procedure wakes the shelf. Call once, on the UI thread.
+pub fn prepare(hwnd: isize, wake: impl Fn() + Send + Sync + 'static) {
+    let _ = WAKE.set(Box::new(wake));
     HWND_.store(hwnd, Ordering::Release);
     prepare_other(hwnd);
 }
@@ -78,13 +79,11 @@ pub fn prepare_other(hwnd: isize) {
     }
     let h = HWND(hwnd as *mut _);
     unsafe {
-        // DWMWA_COLOR_NONE: the glass draws the edge.
-        let none: u32 = 0xFFFF_FFFE;
-        let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, (&raw const none).cast(), 4);
         let _ = SetWindowSubclass(h, Some(proc), SUBCLASS, 0);
-        fix_styles(h);
     }
-    extend_frame(h);
+    // The frame change sizes the window: once GPUI is out of its update (see
+    // `shellman_gpui::surface::later_on_ui_thread`).
+    shellman_gpui::surface::later_on_ui_thread(move || unsafe { fix_styles(HWND(hwnd as *mut _)) });
 }
 
 /// The window library re-applies its own styles, so they are enforced as they change too.
@@ -107,29 +106,48 @@ pub fn fix_style(style: u32) -> u32 {
     style & !(WS_CAPTION.0 | WS_SYSMENU.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0)
 }
 
-/// Let the window's transparent pixels show what is under it (its glass).
-pub fn extend_frame(h: HWND) {
-    let margins = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
-    unsafe {
-        let _ = DwmExtendFrameIntoClientArea(h, &margins);
-    }
-}
-
 /// Put the window exactly on `rect` (physical pixels), at desktop level. Moving onto a monitor
 /// with another scale makes the window library resize it by the ratio, so the rectangle is
 /// checked after the move and set once more.
+/// Run once GPUI is out of its update (see `shellman_gpui::surface::later_on_ui_thread`).
 pub fn place(hwnd: isize, rect: RECT) {
-    let h = HWND(hwnd as *mut _);
-    for _ in 0..2 {
-        let mut now = RECT::default();
-        if unsafe { GetWindowRect(h, &mut now) }.is_ok() && now == rect {
-            return;
+    shellman_gpui::surface::later_on_ui_thread(move || {
+        let h = HWND(hwnd as *mut _);
+        for _ in 0..2 {
+            let mut now = RECT::default();
+            if unsafe { GetWindowRect(h, &mut now) }.is_ok() && now == rect {
+                return;
+            }
+            unsafe {
+                let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+                let _ = SetWindowPos(h, None, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, flags | SWP_NOZORDER);
+            }
         }
+    });
+}
+
+/// Show the window without activating it, once GPUI is out of its update; a preview's on top.
+pub fn show(hwnd: isize, preview: bool) {
+    shellman_gpui::surface::later_on_ui_thread(move || {
+        if preview {
+            shellman_gpui::surface::show(hwnd, shellman_gpui::surface::Layer::Top);
+        } else {
+            unsafe {
+                let _ = ShowWindow(HWND(hwnd as *mut _), SW_SHOWNOACTIVATE);
+            }
+            shellman_gpui::surface::keep_glass_under(hwnd);
+        }
+    });
+}
+
+/// Give the window the focus, once GPUI is out of its update.
+pub fn focus(hwnd: isize) {
+    shellman_gpui::surface::later_on_ui_thread(move || {
         unsafe {
-            let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-            let _ = SetWindowPos(h, None, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, flags | SWP_NOZORDER);
+            let _ = SetForegroundWindow(HWND(hwnd as *mut _));
         }
-    }
+        shellman_gpui::surface::keep_glass_under(hwnd);
+    });
 }
 
 /// A shelf window is about to close (its monitor went away): forget it.
@@ -146,7 +164,8 @@ fn raised(hwnd: isize) -> bool {
     list(&RAISED).contains(&hwnd)
 }
 
-/// Raise the window above everything (a stack is open), or put it back at desktop level.
+/// Raise the window above everything (a stack is open), or put it back at desktop level (the
+/// move itself once GPUI is out of its update).
 pub fn set_raised(hwnd: isize, on: bool) {
     // The lock is let go before the window moves: the move comes back through `proc`.
     {
@@ -160,17 +179,19 @@ pub fn set_raised(hwnd: isize, on: bool) {
             up.retain(|h| *h != hwnd);
         }
     }
-    let h = HWND(hwnd as *mut _);
-    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-    unsafe {
-        if on {
-            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
-        } else {
-            let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
-            // The redirect in `proc` takes it on down to the desktop.
-            let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, flags);
+    shellman_gpui::surface::later_on_ui_thread(move || {
+        let h = HWND(hwnd as *mut _);
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        unsafe {
+            if on {
+                let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            } else {
+                let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+                // The redirect in `proc` takes it on down to the desktop.
+                let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, flags);
+            }
         }
-    }
+    });
 }
 
 /// Take the desktop's latest request for its menu.
@@ -205,6 +226,11 @@ pub fn take_resumed() -> bool {
     RESUMED.swap(false, Ordering::AcqRel)
 }
 
+/// True once after Windows' light or dark mode or high contrast changed.
+pub fn take_look() -> bool {
+    LOOK.swap(false, Ordering::AcqRel)
+}
+
 /// Have the windows placed again (the settings moved or resized the shelf).
 pub fn ask_layout() {
     LAYOUT.store(true, Ordering::Release);
@@ -226,8 +252,8 @@ pub fn request_check() {
 }
 
 fn repaint() {
-    if let Some(ctx) = CTX.get() {
-        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    if let Some(wake) = WAKE.get() {
+        wake();
     }
 }
 
@@ -284,6 +310,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 pos.hwndInsertAfter = desktop_slot();
             }
         }
+        // Wherever the window went in the z-order, its glass goes right under it.
+        WM_WINDOWPOSCHANGED => {
+            let pos = &*(lparam.0 as *const WINDOWPOS);
+            if pos.flags & SWP_NOZORDER == Default::default() {
+                shellman_gpui::surface::keep_glass_under(hwnd.0 as isize);
+            }
+        }
         WM_STYLECHANGING if wparam.0 as i32 == GWL_EXSTYLE.0 => {
             let change = &mut *(lparam.0 as *mut STYLESTRUCT);
             change.styleNew = fix_ex_style(change.styleNew);
@@ -306,13 +339,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             LAYOUT.store(true, Ordering::Release);
             repaint();
         }
+        // "ImmersiveColorScheme" (light or dark mode) and high contrast (SPI_SETHIGHCONTRAST)
+        // come as setting changes too; reading the look again is cheap.
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+            LOOK.store(true, Ordering::Release);
+            repaint();
+        }
         WM_DPICHANGED => {
             let r = DefSubclassProc(hwnd, msg, wparam, lparam);
             LAYOUT.store(true, Ordering::Release);
             repaint();
             return r;
         }
-        WM_DWMCOMPOSITIONCHANGED => extend_frame(hwnd),
         // PBT_APMRESUMEAUTOMATIC: back from sleep (the widgets read their data again).
         WM_POWERBROADCAST if wparam.0 == 0x12 => {
             RESUMED.store(true, Ordering::Release);

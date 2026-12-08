@@ -45,7 +45,7 @@ pub const SHELL_MENU_ROW: f32 = 12.0;
 /// A shell tooltip pill.
 pub const SHELL_TOOLTIP: f32 = 999.0;
 
-// ---- Compatibility aliases used by existing egui callers ----
+// ---- Aliases by role ----
 
 /// Default island radius (`SHELL_CARD` / `POPOVER` tier for floating surfaces, `CARD` for sheet boxes).
 pub const ISLAND: f32 = CARD;
@@ -57,13 +57,3 @@ pub const DIALOG: f32 = MODAL;
 pub const MENU_ROW: f32 = SHELL_MENU_ROW;
 /// A tooltip.
 pub const TOOLTIP: f32 = SHELL_TOOLTIP;
-
-/// `r` as egui's whole-point corner radius.
-pub fn corner(r: f32) -> egui::CornerRadius {
-    egui::CornerRadius::same(r.round().clamp(0.0, 255.0) as u8)
-}
-
-/// As round as `rect` allows: a pill.
-pub fn pill(rect: egui::Rect) -> egui::CornerRadius {
-    corner(rect.height().min(rect.width()) / 2.0)
-}

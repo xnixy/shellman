@@ -10,7 +10,7 @@ use super::popup::Anchor;
 use super::tab::Loc;
 use crate::settings::ViewMode;
 use gpui::{
-    canvas, div, px, rgb, AnyElement, Context, Focusable, InteractiveElement, IntoElement,
+    canvas, div, px, AnyElement, Context, Focusable, InteractiveElement, IntoElement,
     MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
     WindowControlArea,
 };
@@ -22,7 +22,6 @@ use std::path::{Path, PathBuf};
 const TOGGLE_W: f32 = 76.0;
 const TYPE_ZONE: f32 = 56.0;
 const SEP_W: f32 = 16.0;
-const CAPTION_W: f32 = 36.0;
 
 fn round_btn(
     id: impl Into<SharedString>,
@@ -41,9 +40,9 @@ fn round_btn(
     };
     let mut el = div()
         .id(id.into())
-        .w(px(32.0))
-        .h(px(32.0))
-        .rounded(px(16.0))
+        .w(px(30.0))
+        .h(px(30.0))
+        .rounded(px(8.0))
         .bg(bg)
         .border_1()
         .border_color(if active { p.border_strong } else { p.border })
@@ -122,58 +121,7 @@ impl super::FilesView {
             ))
         });
 
-        let is_maximized = window.is_maximized();
-        let max_glyph = if is_maximized { "\u{E923}" } else { "\u{E922}" };
-        let captions = div()
-            .h_full()
-            .flex()
-            .items_center()
-            .flex_shrink_0()
-            .child(
-                div()
-                    .id("cap-min")
-                    .w(px(CAPTION_W))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .font_family("Segoe MDL2 Assets")
-                    .text_size(px(10.0))
-                    .text_color(p.subtext)
-                    .window_control_area(WindowControlArea::Min)
-                    .hover(|s| s.bg(p.row_hover).text_color(p.text))
-                    .child("\u{E921}"),
-            )
-            .child(
-                div()
-                    .id("cap-max")
-                    .w(px(CAPTION_W))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .font_family("Segoe MDL2 Assets")
-                    .text_size(px(10.0))
-                    .text_color(p.subtext)
-                    .window_control_area(WindowControlArea::Max)
-                    .hover(|s| s.bg(p.row_hover).text_color(p.text))
-                    .child(max_glyph),
-            )
-            .child(
-                div()
-                    .id("cap-close")
-                    .w(px(CAPTION_W))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .font_family("Segoe MDL2 Assets")
-                    .text_size(px(10.0))
-                    .text_color(p.subtext)
-                    .window_control_area(WindowControlArea::Close)
-                    .hover(|s| s.bg(rgb(0xC42B1C)).text_color(gpui::white()))
-                    .child("\u{E8BB}"),
-            );
+        let captions = shellman_gpui::titlebar::caption_buttons(true, window.is_maximized(), true, p);
 
         let mut tools = div()
             .flex_1()
@@ -198,21 +146,14 @@ impl super::FilesView {
             .w(px(20.0))
             .h_full()
             .flex_shrink_0()
-            .window_control_area(WindowControlArea::Drag)
-            .on_mouse_down(MouseButton::Left, |ev, window, cx| {
-                cx.stop_propagation();
-                if let Some(hwnd) = shellman_gpui::window::win32_hwnd(window) {
-                    if ev.click_count == 2 {
-                        shellman_gpui::window::toggle_maximize(hwnd);
-                    } else {
-                        shellman_gpui::window::begin_window_drag(hwnd);
-                    }
-                }
-            });
+            .window_control_area(WindowControlArea::Drag);
 
         div()
-            .h(px(shellman_ui::sheet::HEADER_H))
+            .h(px(shellman_gpui::titlebar::TITLEBAR_H))
             .w_full()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(p.border)
             .flex()
             .items_center()
             .justify_between()
@@ -234,8 +175,8 @@ impl super::FilesView {
             div()
                 .id(id)
                 .w(px(33.0))
-                .h(px(26.0))
-                .rounded(px(13.0))
+                .h(px(22.0))
+                .rounded(px(6.0))
                 .bg(if active {
                     if p.high_contrast { p.accent } else { p.card }
                 } else {
@@ -260,10 +201,10 @@ impl super::FilesView {
                 }))
         };
         div()
-            .h(px(32.0))
+            .h(px(30.0))
             .w(px(TOGGLE_W))
             .px(px(3.0))
-            .rounded(px(16.0))
+            .rounded(px(8.0))
             .bg(p.surface0)
             .border_1()
             .border_color(if p.high_contrast { p.text } else { p.border })
@@ -296,8 +237,8 @@ impl super::FilesView {
         div()
             .id("search-box-wrap")
             .w(px(width))
-            .h(px(32.0))
-            .rounded(px(shape::FIELD))
+            .h(px(30.0))
+            .rounded(px(shape::TAB_CONTAINER))
             .bg(p.surface0)
             .border_1()
             .border_color(if focused { p.accent } else { p.border })
@@ -356,8 +297,8 @@ impl super::FilesView {
                     .id("path-edit-wrap")
                     .flex_1()
                     .min_w(px(width.min(80.0)))
-                    .h(px(32.0))
-                    .rounded(px(shape::FIELD))
+                    .h(px(30.0))
+                    .rounded(px(shape::TAB_CONTAINER))
                     .bg(p.surface0)
                     .border_1()
                     .border_color(p.accent)
@@ -393,8 +334,8 @@ impl super::FilesView {
         let mut bar = div()
             .id("path-crumbs-bar")
             .flex_1()
-            .h(px(32.0))
-            .rounded(px(shape::FIELD))
+            .h(px(30.0))
+            .rounded(px(shape::TAB_CONTAINER))
             .bg(p.surface0)
             .border_1()
             .border_color(if p.high_contrast { p.text } else { p.border })
@@ -415,9 +356,9 @@ impl super::FilesView {
             bar = bar
                 .child(
                     div()
-                        .h(px(24.0))
+                        .h(px(22.0))
                         .px(px(8.0))
-                        .rounded(px(12.0))
+                        .rounded(px(6.0))
                         .bg(p.surface1)
                         .flex()
                         .items_center()
@@ -434,10 +375,10 @@ impl super::FilesView {
             let t_mid = target.clone();
             let mut chip = div()
                 .id(SharedString::from(format!("crumb-{i}")))
-                .h(px(24.0))
+                .h(px(22.0))
                 .max_w(px(220.0))
                 .px(px(10.0))
-                .rounded(px(12.0))
+                .rounded(px(6.0))
                 .bg(if is_last { p.accent_bg } else { p.card })
                 .border_1()
                 .border_color(if is_last { p.accent_border } else { p.border })

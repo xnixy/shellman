@@ -266,6 +266,28 @@ pub fn segmented_control<T: Copy + PartialEq + 'static>(
     p: &Palette,
     on_select: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
+    segmented(id_prefix, current, options, 26., p, on_select)
+}
+
+/// A `30 px` segmented control for the title bar, like Guesthouse's tab strip.
+pub fn segmented_compact<T: Copy + PartialEq + 'static>(
+    id_prefix: &'static str,
+    current: T,
+    options: &[(T, &str)],
+    p: &Palette,
+    on_select: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    segmented(id_prefix, current, options, 22., p, on_select)
+}
+
+fn segmented<T: Copy + PartialEq + 'static>(
+    id_prefix: &'static str,
+    current: T,
+    options: &[(T, &str)],
+    pill_h: f32,
+    p: &Palette,
+    on_select: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
     let mut wrap = div()
         .p(px(3.))
         .rounded(px(8.))
@@ -281,7 +303,7 @@ pub fn segmented_control<T: Copy + PartialEq + 'static>(
         let cb = on_select.clone();
         let mut pill = div()
             .id((id_prefix, idx))
-            .h(px(26.))
+            .h(px(pill_h))
             .px(px(10.))
             .rounded(px(7.))
             .flex()

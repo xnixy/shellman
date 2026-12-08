@@ -98,8 +98,8 @@ pub(super) struct Tab {
     pub(super) list_height: f32,
     /// After the next load, select this item, and maybe start renaming it.
     pub(super) select_after_load: Option<(PathBuf, bool)>,
-    /// A New entry was picked here: the paths the tab listed then, and until when (in egui's
-    /// time) to look for the item it makes. Each listing is checked; the first item not there
+    /// A New entry was picked here: the paths the tab listed then, and until when (in seconds
+    /// since the window opened) to look for the item it makes. Each listing is checked; the first item not there
     /// before is selected and renamed.
     pub(super) expect_new: Option<(HashSet<PathBuf>, f64)>,
     /// The Recycle Bin's items by their stored path, for the original location and the handles

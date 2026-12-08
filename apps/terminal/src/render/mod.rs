@@ -1,10 +1,10 @@
-//! The grid renderer: a snapshot of cells in, one OpenGL pass out, inside egui's frame.
+//! The grid renderer: a snapshot of cells in, the grid painted into the GPUI window.
 //!
 //! [`Renderer::prepare`] runs in the frame's update: it hashes each row of the snapshot and, for
 //! the rows that changed, turns the cells into instances (background runs, glyphs from the
-//! atlas, underline and strike runs). [`Renderer::paint`] then gives egui a paint callback that
-//! sends those rows and any new glyphs to the GPU and draws the whole grid with three instanced
-//! draws. Nothing here knows about the emulator or the shell.
+//! atlas, underline and strike runs); the app then drops those (`clear_pending_gpu`), as
+//! [`gpui_paint`] draws the grid itself, cached by the same row hashes. Nothing here knows about
+//! the emulator or the shell.
 
 mod atlas;
 mod boxdraw;

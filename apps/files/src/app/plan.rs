@@ -21,7 +21,7 @@ use shellman_ui::tab_strip;
 /// From the pane's edges to what is in it: the header's tools, the tabs, the folder, the details.
 pub(super) const INSET: f32 = 12.0;
 /// The sidebar's least width when it shows names (as Settings').
-pub(super) const SIDEBAR_MIN: f32 = 240.0;
+pub(super) const SIDEBAR_MIN: f32 = shellman_gpui::sidebar::EXPANDED_W;
 /// The row of tabs under the header.
 pub(super) const TABS_H: f32 = 40.0;
 /// The bar along the bottom: the selection and what can be done to it (or the picker's fields).

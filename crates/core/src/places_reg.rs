@@ -2,7 +2,6 @@
 //! and known folders, loading an entry's icon, and noticing when the registrations change.
 
 use crate::places::{self, ClassData, Host, Place, Snapshot, SyncRootData};
-use egui::ColorImage;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -264,21 +263,9 @@ pub fn read_places() -> Vec<Place> {
 
 // ------------------------------------------------------------------ icons
 
-/// An entry's icon at `px` by `px` pixels, from `path,index` or `@dll,-id`. Windows picks the
-/// closest size inside the file and scales from there, so a multi-size .ico stays crisp at 150%
-/// and 300%.
-pub fn load_icon(spec: &str, px: i32) -> Option<ColorImage> {
-    let (w, h, pixels) = load_icon_rgba(spec, px)?;
-    Some(ColorImage {
-        size: [w, h],
-        pixels: pixels
-            .into_iter()
-            .map(|[r, g, b, a]| egui::Color32::from_rgba_premultiplied(r, g, b, a))
-            .collect(),
-    })
-}
-
-/// Premultiplied `[r, g, b, a]` icon pixels (`px` x `px`) from `path,index` or `@dll,-id`.
+/// An entry's icon at `px` by `px` pixels, from `path,index` or `@dll,-id`: premultiplied
+/// `[r, g, b, a]` pixels. Windows picks the closest size inside the file and scales from there, so
+/// a multi-size .ico stays crisp at 150% and 300%.
 pub fn load_icon_rgba(spec: &str, px: i32) -> Option<(usize, usize, Vec<[u8; 4]>)> {
     let (path, index) = places::split_icon(spec);
     let path = path.trim_start_matches('@');
@@ -399,15 +386,8 @@ pub struct PlacesWatcher {
 }
 
 impl PlacesWatcher {
-    pub fn new(ctx: egui::Context) -> Self {
-        Self::start(Some(ctx))
-    }
-
+    /// A watcher the UI polls (from its own timer).
     pub fn headless() -> Self {
-        Self::start(None)
-    }
-
-    fn start(ctx: Option<egui::Context>) -> Self {
         let shared = Arc::new(Shared {
             latest: Mutex::new(None),
             stop: AtomicBool::new(false),
@@ -415,7 +395,7 @@ impl PlacesWatcher {
         let stop_event = unsafe { CreateEventW(None, true, false, None) }.map_or(0, |h| h.0 as isize);
         let thread = (stop_event != 0).then(|| {
             let shared = shared.clone();
-            std::thread::spawn(move || run(&shared, stop_event, ctx.as_ref()))
+            std::thread::spawn(move || run(&shared, stop_event))
         });
         Self { shared, stop_event, thread }
     }
@@ -444,7 +424,7 @@ impl Drop for PlacesWatcher {
     }
 }
 
-fn run(shared: &Shared, stop_event: isize, ctx: Option<&egui::Context>) {
+fn run(shared: &Shared, stop_event: isize) {
     let stop = HANDLE(stop_event as *mut _);
     let events: Vec<HANDLE> = watch_targets()
         .iter()
@@ -458,9 +438,6 @@ fn run(shared: &Shared, stop_event: isize, ctx: Option<&egui::Context>) {
         if last.as_ref() != Some(&places) {
             last = Some(places.clone());
             *shared.latest.lock().unwrap() = Some(places);
-            if let Some(c) = ctx {
-                c.request_repaint();
-            }
         }
         // Wait for a change, then until the registry has been quiet for a moment.
         let mut handles = vec![stop];
@@ -543,9 +520,9 @@ mod tests {
         for p in read_places() {
             println!("{p:?}");
         }
-        let img = load_icon(r"C:\Windows\System32\imageres.dll,-3", 48).expect("imageres icon");
-        assert_eq!(img.size, [48, 48]);
-        assert!(img.pixels.iter().any(|p| p.a() > 0));
-        assert!(img.pixels.iter().any(|p| p.a() == 0));
+        let (w, h, pixels) = load_icon_rgba(r"C:\Windows\System32\imageres.dll,-3", 48).expect("imageres icon");
+        assert_eq!((w, h), (48, 48));
+        assert!(pixels.iter().any(|p| p[3] > 0));
+        assert!(pixels.iter().any(|p| p[3] == 0));
     }
 }

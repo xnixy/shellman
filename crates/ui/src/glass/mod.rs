@@ -1,17 +1,16 @@
 //! Floating glass: a rounded surface of any radius with real blur, a soft shadow and a light rim,
-//! under a window whose content egui draws on a transparent background.
+//! under a window whose content is drawn on a transparent background.
 //!
-//! What was measured (Windows 11 build 26300, `examples/glass_probe.rs`, screen captures at 150%
-//! and 300%):
+//! What was measured (Windows 11 build 26300, screen captures at 150% and 300%):
 //!
-//! - DWM's system backdrop (`DWMWA_SYSTEMBACKDROP_TYPE`, what `window::frost_window` uses) paints
+//! - DWM's system backdrop (`DWMWA_SYSTEMBACKDROP_TYPE`) paints
 //!   the whole window rectangle; a rounded window region does not clip it. On a window that is
 //!   never active it is a flat grey, not glass.
 //! - The undocumented accent policy (`SetWindowCompositionAttribute`, acrylic blur-behind) does
 //!   blur, but also over the whole rectangle: the rounded region is ignored there too.
 //! - Windows.UI.Composition works: the host backdrop brush (the blurred desktop behind the window)
 //!   clipped by a rounded-rectangle geometry gives real blur with smooth, anti-aliased corners at
-//!   any radius, and a drop shadow masked by the same shape. Its visuals cannot go under an egui
+//!   any radius, and a drop shadow masked by the same shape. Its visuals cannot go under the
 //!   window's own content, and its shadow needs room outside the shape, so they live in a second
 //!   window just below.
 //!
@@ -27,7 +26,7 @@
 //! blur (rounded corners and shadow stay). When composition is not available at all, over Remote
 //! Desktop, in high contrast (or `SHELLMAN_SOLID` / `SHELLMAN_NO_COMPOSITION` is set, to see this
 //! path), the window paints its own rounded surface
-//! with [`content_frame`], without blur or shadow.
+//! in [`content_fill`]'s colours, without blur or shadow.
 //!
 //! DWM serves the host backdrop as a flat colour while a session WNF state says transparency is
 //! not allowed (or nobody has published it: without Explorer or Windows' app host, until the
@@ -47,11 +46,11 @@
 //! few backdrop windows a second. Still, callers should not make glass per click or per frame,
 //! nor a monitor-sized glass popup: make one window, sized to its content, once, and keep it.
 //!
-//! Using it: attach a panel once the window exists, paint the content inside
-//! [`content_frame`]`(panel.composed(), ..)`, and pass the theme's style to
-//! [`GlassPanel::set_style`] when it may have changed. Everything else follows on its own,
-//! except cloaking, which sends no message: cloak the window with [`cloak`], which takes its
-//! glass along (from any thread).
+//! Using it: attach a panel once the window exists, paint the content (over a surface of its own
+//! in [`content_fill`]'s colours when the panel is not [`GlassPanel::composed`]), and pass the
+//! theme's style to [`GlassPanel::set_style`] when it may have changed. Everything else follows
+//! on its own, except cloaking, which sends no message: cloak the window with [`cloak`], which
+//! takes its glass along (from any thread).
 //!
 //! The surface fills the window unless [`GlassPanel::set_shape`] puts it on a part of it. A
 //! window whose surface changes size often (the dock, as apps come and go) can stay one size and
@@ -61,10 +60,10 @@
 //!
 //! An app window (Settings, Files, Task Manager, Terminal, the installer) attaches with
 //! [`GlassPanel::attach_window`] and then follows the user's Window choice
-//! (`theme::window_style`): Frosted puts each island on glass (an app window's one sheet, see
-//! `crate::sheet`); No transparency (or high contrast, or transparency effects off) makes no
+//! (`theme::window_style`): Frosted puts each island on glass (an app window's one sheet);
+//! No transparency (or high contrast, or transparency effects off) makes no
 //! backdrop at all and gives the window back Windows' rounded corners and border, and the app
-//! paints a solid page ([`islands::under`]). The panel notices a change on the app's next frame
+//! paints a solid page under islands in [`islands::solid_look`]'s colours. The panel notices a change on the app's next frame
 //! (or when Windows' settings change) and switches in place: same window, place and size.
 //!
 //! Or the window can have several separate pieces ("islands", see [`islands`]) through
@@ -82,8 +81,8 @@ mod style;
 mod tree;
 
 pub use cloak::{cloak, is_cloaked};
-pub use islands::Island;
-pub use style::{content_frame, Geometry, Luminosity, Shadow, Style};
+pub use islands::{Island, Rect};
+pub use style::{content_fill, Geometry, Luminosity, Shadow, Style};
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -268,7 +267,7 @@ impl GlassPanel {
 
     /// Whether the surface is drawn under the window (blur, tint, rim and shadow): for an app
     /// window, whether each island is on glass. If not, the window paints it itself: see
-    /// [`content_frame`] and [`islands::under`].
+    /// [`content_fill`] and [`islands::solid_look`].
     pub fn composed(&self) -> bool {
         self.inner.composed.borrow().is_some() && self.inner.look.get().islands_on_glass()
     }
@@ -300,7 +299,7 @@ impl GlassPanel {
     }
 
     /// Put the glass on several separate pieces instead of one shape, in points of the window's
-    /// client area at `scale` pixels per point (egui's `pixels_per_point`). The whole window
+    /// client area at `scale` pixels per point (the window's DPI scale). The whole window
     /// keeps taking clicks; only the islands are glass. An empty list shows no glass. Free when
     /// nothing changed, so it can be called every frame; [`GlassPanel::set_shape`] goes back to
     /// one shape.

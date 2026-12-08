@@ -2,6 +2,8 @@
 //! badge, progress, and a call for attention, and how each is shown on the dock icon. Pure, so
 //! the mapping and the animations' timing are tested without windows.
 
+use crate::geom::{pos2, vec2, Rect};
+use gpui::Image;
 use shellman_core::taskbar_list::Progress;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,7 +16,7 @@ pub struct Window {
     /// The fraction done, 0..=1.
     pub done: f32,
     /// The overlay badge: a counter that changes with each new picture, and the picture.
-    pub badge: Option<(u64, Arc<egui::ColorImage>)>,
+    pub badge: Option<(u64, Arc<Image>)>,
     /// Since when it asks for attention (flashing).
     pub attention: Option<Instant>,
     /// Since when it shows progress (the top bar's pill keeps to the first one).
@@ -28,7 +30,7 @@ pub struct Status {
     /// The window showing that progress.
     pub progress_window: Option<isize>,
     /// The badge of the front-most window that has one: its window and counter, and picture.
-    pub badge: Option<(isize, u64, Arc<egui::ColorImage>)>,
+    pub badge: Option<(isize, u64, Arc<Image>)>,
     pub attention: Option<Instant>,
 }
 
@@ -59,7 +61,7 @@ pub struct Shown {
     /// An indeterminate sweep moves on this dock (the one on the window's monitor); elsewhere it
     /// stands still.
     pub sweeping: bool,
-    pub badge: Option<egui::TextureId>,
+    pub badge: Option<Arc<Image>>,
     pub attention: Option<Instant>,
 }
 
@@ -68,9 +70,9 @@ pub const BADGE: f32 = 20.0;
 
 /// The badge over an icon whose left edge is `left` and top `top`, `icon` points square: a
 /// small disc on its top-right corner, sticking out a little.
-pub fn badge_rect(left: f32, top: f32, icon: f32) -> egui::Rect {
-    let center = egui::pos2(left + icon - BADGE * 0.3, top + BADGE * 0.3);
-    egui::Rect::from_center_size(center, egui::vec2(BADGE, BADGE))
+pub fn badge_rect(left: f32, top: f32, icon: f32) -> Rect {
+    let center = pos2(left + icon - BADGE * 0.3, top + BADGE * 0.3);
+    Rect::from_center_size(center, vec2(BADGE, BADGE))
 }
 
 /// How the bar under the icon looks for a progress state.
@@ -123,8 +125,8 @@ pub fn sweep(t: f32) -> f32 {
 mod tests {
     use super::*;
 
-    fn img() -> Arc<egui::ColorImage> {
-        Arc::new(egui::ColorImage::new([2, 2], egui::Color32::RED))
+    fn img() -> Arc<Image> {
+        Arc::new(Image::from_bytes(gpui::ImageFormat::Png, Vec::new()))
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! The rail: the sidebar's rows in GPUI, with the places, the pinned folders, the tags in use
 //! as coloured dots, the apps' places, and This PC with the drives, each group under its heading
 //! (a thin line when folded to icons only). The current place is lit. Rows take drops, open in a
-//! new tab on a middle click, and pins and apps' places have menus; the rail's empty part moves the
-//! window, and its menu brings hidden places back.
+//! new tab on a middle click, and pins and apps' places have menus; the rail's top strip moves the
+//! window, and the empty part's menu brings hidden places back.
 
 use super::actions::Action;
 use super::dnd::{self, Dest};
@@ -14,12 +14,13 @@ use super::tab::Loc;
 use gpui::{
     canvas, div, img, px, AnyElement, Context, Image, InteractiveElement, IntoElement,
     MouseButton, ParentElement, Rgba, SharedString, StatefulInteractiveElement, Styled, Window,
-    WindowControlArea,
 };
+use shellman_gpui::sidebar::{self, SidebarHead};
 use shellman_gpui::Palette;
 use shellman_ui::appearance::RailApp;
 use shellman_ui::theme::glyph;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// The places shown on the rail and on This PC.
@@ -219,12 +220,13 @@ impl super::FileMan {
 }
 
 impl super::FilesView {
-    /// Render the left sidebar (`p.mantle`), its places groups, and the collapse/expand button.
+    /// Render the left sidebar in the shared Guesthouse look (`shellman_gpui::sidebar`): the
+    /// fold button and the name in its top strip, then the places groups.
     pub(super) fn render_rail(
         &mut self,
         rows: &Rail,
         folded: bool,
-        side_w: f32,
+        _side_w: f32,
         p: &Palette,
         _window: &mut Window,
         cx: &mut Context<Self>,
@@ -233,107 +235,40 @@ impl super::FilesView {
         let selected_key = rows.selected(&current).map(str::to_owned);
         let narrow = self.viewport_w() < shellman_ui::rail::NARROW_BELOW;
 
-        let mut list = div()
-            .id("rail-scroll")
-            .flex_1()
-            .w_full()
-            .overflow_y_scroll()
-            .px(px(if folded { 8.0 } else { 10.0 }))
-            .flex()
-            .flex_col()
-            .gap(px(2.0));
+        let mut list = sidebar::list("rail-scroll", folded);
 
         for (idx, (entry, spot)) in rows.entries.iter().zip(&rows.spots).enumerate() {
             match entry {
                 RailEntry::Heading(h) => {
-                    if folded {
-                        list = list.child(div().my(px(4.0)).mx(px(6.0)).h(px(1.0)).bg(p.border));
-                    } else {
-                        list = list.child(
-                            div()
-                                .mt(px(if idx == 0 { 2.0 } else { 10.0 }))
-                                .mb(px(2.0))
-                                .px(px(10.0))
-                                .text_size(px(11.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(p.muted)
-                                .child(h.to_uppercase()),
-                        );
-                    }
+                    list = list.child(sidebar::heading(h, folded, p));
                 }
                 RailEntry::Row(row) => {
                     let active = selected_key.as_deref() == Some(row.key.as_str());
                     let spot = spot.clone();
                     let row_icon = match &row.icon {
-                        RailIcon::Glyph(g) => div()
-                            .w(px(20.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .font_family("Segoe Fluent Icons")
-                            .text_size(px(14.0))
-                            .text_color(if active { p.accent_text } else { p.muted })
-                            .child(g.to_string())
-                            .into_any_element(),
-                        RailIcon::Initial(s) => div()
-                            .w(px(20.0))
-                            .h(px(20.0))
-                            .rounded(px(5.0))
-                            .bg(p.surface0)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(if active { p.accent_text } else { p.subtext })
-                            .child(s.clone())
-                            .into_any_element(),
-                        RailIcon::Dot(col) => div()
-                            .w(px(20.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(*col))
-                            .into_any_element(),
-                        RailIcon::Image(i) => div()
-                            .w(px(20.0))
-                            .h(px(20.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(img(i.clone()).w(px(16.0)).h(px(16.0)))
-                            .into_any_element(),
-                        RailIcon::Blank => div().w(px(20.0)).h(px(20.0)).into_any_element(),
+                        RailIcon::Glyph(g) => sidebar::glyph_tile(&g.to_string(), active, p),
+                        RailIcon::Initial(s) => sidebar::tile(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(if active { p.accent_text } else { p.subtext })
+                                .child(s.clone()),
+                            p,
+                        ),
+                        RailIcon::Dot(col) => sidebar::tile(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(*col), p),
+                        RailIcon::Image(i) => sidebar::tile(img(i.clone()).w(px(16.0)).h(px(16.0)), p),
+                        RailIcon::Blank => sidebar::tile(div(), p),
                     };
 
-                    let mut btn = div()
-                        .id(SharedString::from(format!("rail-row-{idx}")))
-                        .h(px(34.0))
-                        .w_full()
-                        .rounded(px(8.0))
-                        .px(px(if folded { 0.0 } else { 10.0 }))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .cursor_pointer()
-                        .bg(if active { p.surface0 } else { gpui::rgba(0x00000000) })
-                        .hover(|s| s.bg(if active { p.surface0 } else { p.row_hover }))
-                        .opacity(if row.dim { 0.55 } else { 1.0 });
-                    if folded {
-                        btn = btn.justify_center().child(row_icon);
-                    } else {
-                        btn = btn.child(row_icon).child(
-                            div()
-                                .flex_1()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_size(px(13.0))
-                                .font_weight(if active { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::NORMAL })
-                                .text_color(if active { p.text } else { p.subtext })
-                                .child(row.label.clone()),
-                        );
-                    }
+                    let mut btn = sidebar::row(
+                        SharedString::from(format!("rail-row-{idx}")),
+                        row_icon,
+                        row.label.clone(),
+                        active,
+                        folded,
+                        p,
+                    )
+                    .opacity(if row.dim { 0.55 } else { 1.0 });
 
                     if let Some(spot) = spot {
                         if let Some(dest) = spot.dest() {
@@ -394,76 +329,25 @@ impl super::FilesView {
             }
         }
 
-        // Empty rail space background menu + window drag header
-        let header = div()
-            .h(px(shellman_ui::sheet::HEADER_H))
-            .w_full()
-            .window_control_area(WindowControlArea::Drag)
-            .on_mouse_down(MouseButton::Left, |ev, window, cx| {
-                cx.stop_propagation();
-                if let Some(hwnd) = shellman_gpui::window::win32_hwnd(window) {
-                    if ev.click_count == 2 {
-                        shellman_gpui::window::toggle_maximize(hwnd);
-                    } else {
-                        shellman_gpui::window::begin_window_drag(hwnd);
-                    }
-                }
-            })
-            .px(px(if folded { 0.0 } else { 18.0 }))
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(if folded {
-                div().w_full().flex().justify_center().font_family("Segoe Fluent Icons").text_size(px(16.0)).text_color(p.accent_text).child(glyph::FOLDER_FILL.to_string()).into_any_element()
-            } else {
-                div()
-                    .text_size(px(15.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(p.text)
-                    .child("Files")
-                    .into_any_element()
-            });
-
-        let mut footer = div()
-            .h(px(40.0))
-            .w_full()
-            .px(px(10.0))
-            .flex()
-            .items_center()
-            .justify_end();
-        if !narrow {
-            footer = footer.child(
-                div()
-                    .id("rail-fold-btn")
-                    .w(px(28.0))
-                    .h(px(28.0))
-                    .rounded(px(6.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(p.row_hover))
-                    .font_family("Segoe Fluent Icons")
-                    .text_size(px(13.0))
-                    .text_color(p.muted)
-                    .child(if folded { "\u{E76C}" } else { "\u{E76B}" })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.app.look = shellman_ui::appearance::Appearance::toggle_rail_saved(RailApp::Files, this.app.look);
-                    })),
-            );
-        }
+        let view = cx.entity();
+        let on_toggle: Option<Rc<dyn Fn(&mut Window, &mut gpui::App)>> = (!narrow).then(|| {
+            Rc::new(move |_: &mut Window, cx: &mut gpui::App| {
+                view.update(cx, |this, cx| {
+                    this.app.look = shellman_ui::appearance::Appearance::toggle_rail_saved(RailApp::Files, this.app.look);
+                    cx.notify();
+                });
+            }) as Rc<dyn Fn(&mut Window, &mut gpui::App)>
+        });
 
         div()
             .id("rail-root")
-            .w(px(side_w))
             .h_full()
             .flex_shrink_0()
-            .bg(p.mantle)
-            .border_r_1()
-            .border_color(p.border)
-            .flex()
-            .flex_col()
+            .child(
+                sidebar::column(folded, p)
+                    .child(sidebar::header(SidebarHead { title: "Files", on_toggle }, folded, p))
+                    .child(list),
+            )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, ev: &gpui::MouseDownEvent, _, _| {
@@ -472,9 +356,6 @@ impl super::FilesView {
                     super::menu::request(Anchor::in_window(pos), "rail-background", entries);
                 }),
             )
-            .child(header)
-            .child(list)
-            .child(footer)
             .into_any_element()
     }
 }

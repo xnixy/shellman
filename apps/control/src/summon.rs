@@ -6,28 +6,34 @@
 //! mutex, signals it through a named event, and exits at once; the resident process then shows
 //! its window, or hides it if it is showing. `SHELLMAN_INSTANCE` is appended to both names, so a
 //! test copy can run beside the real one.
+//!
+//! Every move, size, show and hide of the window is posted to the window itself and done in a
+//! subclass of its window procedure (`window_proc`). GPUI hears of a new size through the
+//! window's own messages; a size changed while GPUI is in the middle of an update (in a render,
+//! or a timer the view runs) would reach it while it is busy and be lost, and the window would
+//! keep drawing at its old size.
 
 use crate::place;
 use shellman_core::outside;
+use shellman_gpui::wake::Waker;
 use shellman_ui::glass;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::HSTRING;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, POINT, RECT};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, RedrawWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST, RDW_INTERNALPAINT,
-};
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
 };
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+    AllowSetForegroundWindow, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, PostMessageW,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, ASFW_ANY, GWL_EXSTYLE, GWL_STYLE,
-    HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOWNOACTIVATE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+    HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_APP, WS_CAPTION,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
 
 /// The environment variable that names a separate instance, for testing.
@@ -35,6 +41,17 @@ pub const INSTANCE_VAR: &str = "SHELLMAN_INSTANCE";
 /// A summon this soon after a click outside closed the panel is that same click reaching the
 /// top bar's button: it closes, it does not reopen.
 const CLICK_CLOSE_GRACE: Duration = Duration::from_millis(500);
+
+/// The subclass id on the panel's window.
+const SUBCLASS: usize = 0x6374_726c;
+/// Posted to the window: show it on the monitor under the pointer (`Shared::monitor` and the rest).
+const MSG_SHOW: u32 = WM_APP + 0x51;
+/// Posted to the window: put it out of sight (`park`).
+const MSG_PARK: u32 = WM_APP + 0x52;
+/// Posted to the window: move and size it to `Shared::want`.
+const MSG_PLACE: u32 = WM_APP + 0x53;
+/// Posted to the window: ask for the keyboard focus again.
+const MSG_FOCUS: u32 = WM_APP + 0x54;
 
 /// Whether this process is the resident one; if not, the resident one has been signalled and
 /// this process has nothing more to do.
@@ -50,25 +67,42 @@ pub struct Instance {
     _mutex: HANDLE,
 }
 
-/// What the window and the signal thread tell each other.
+/// What the window, its window procedure and the signal thread tell each other.
 #[derive(Default)]
 pub struct Shared {
-    /// Whether the panel is showing (it is never truly hidden: see `park`).
+    /// Whether the panel is showing (or about to: a show is posted).
     showing: AtomicBool,
     hide_requested: AtomicBool,
-    /// Counts showings, so the window notices a new one.
+    /// Counts showings, so the view notices a new one.
     shown: AtomicU32,
     /// The monitor the panel shows on, `(left, top, right, bottom)` in pixels, and its scale.
     monitor: Mutex<Option<Monitor>>,
     /// The content's height in points, as last laid out (f32 bits).
     height: AtomicU32,
-    /// Frames still to lay out before the panel is let out from behind the cloak.
+    /// Where the window should be, for the next `MSG_PLACE`.
+    want: Mutex<Option<place::Px>>,
+    /// Frames still to lay out at the right size before the panel is let out from behind the cloak.
     reveal: AtomicU32,
+    /// Frames laid out since the showing began, so a size that never settles still reveals.
+    waited: AtomicU32,
     /// When a click outside last closed the panel.
     closed_by_click: Mutex<Option<Instant>>,
+    /// Wakes the view (a showing, a hide request).
+    waker: Mutex<Option<Waker>>,
+    /// A preview (`--gpui-preview`): shown without taking the focus by a synthesised key.
+    preview: AtomicBool,
 }
 
 impl Shared {
+    pub fn new(waker: Waker, preview: bool) -> Self {
+        let shared = Self::default();
+        if let Ok(mut w) = shared.waker.lock() {
+            *w = Some(waker);
+        }
+        shared.preview.store(preview, Ordering::Relaxed);
+        shared
+    }
+
     pub fn take_hide_request(&self) -> bool {
         self.hide_requested.swap(false, Ordering::AcqRel)
     }
@@ -86,12 +120,20 @@ impl Shared {
     fn height(&self) -> f32 {
         f32::from_bits(self.height.load(Ordering::Relaxed))
     }
+
+    fn wake(&self) {
+        if let Some(w) = self.waker.lock().ok().and_then(|w| w.clone()) {
+            w.wake();
+        }
+    }
 }
 
-/// How many frames a showing waits behind the cloak: the first ones are laid out for a size and
-/// style the window has not settled on, and Windows would show them (a caption bar, a panel at
-/// the wrong height) for an instant.
+/// How many frames a showing waits behind the cloak, once the window has its size: the first
+/// ones are laid out for a size and style the window has not settled on, and Windows would show
+/// them (a panel at the wrong height) for an instant.
 const REVEAL_AFTER: u32 = 3;
+/// A showing whose size has not settled after this many frames is revealed anyway.
+const REVEAL_AT_MOST: u32 = 30;
 
 /// A monitor's rectangle `(left, top, right, bottom)` in pixels, and its scale.
 type Monitor = ((i32, i32, i32, i32), f32);
@@ -142,14 +184,13 @@ impl Instance {
     }
 
     /// Serve summons for the window `hwnd` from a thread of its own, until the process ends.
-    pub fn serve(&self, hwnd: isize, ctx: egui::Context, shared: Arc<Shared>) {
+    pub fn serve(&self, hwnd: isize, shared: Arc<Shared>) {
         if self.event.is_invalid() {
             return;
         }
         let event = self.event.0 as isize;
         std::thread::spawn(move || {
             let event = HANDLE(event as *mut _);
-            let hwnd = HWND(hwnd as *mut _);
             // The event wakes this thread, so nothing polls while the panel is hidden.
             while unsafe { WaitForSingleObject(event, INFINITE) }.0 == 0 {
                 shellman_core::timing::mark_mem("summon received");
@@ -161,52 +202,115 @@ impl Instance {
                     .is_some_and(|at| at.elapsed() < CLICK_CLOSE_GRACE);
                 if shared.showing.load(Ordering::Acquire) {
                     shared.hide_requested.store(true, Ordering::Release);
+                    shared.wake();
                 } else if !just_closed {
-                    show(hwnd, &shared);
-                    shellman_core::timing::mark("window shown (cloaked)");
-                    shared.shown.fetch_add(1, Ordering::AcqRel);
+                    request_show(hwnd, &shared);
                 }
-                ctx.request_repaint();
             }
         });
     }
 }
 
-/// Put the panel out of sight. Called by the window itself.
+/// Show the panel: the window does it in its own window procedure (see the module's notes),
+/// then wakes the view.
+pub fn request_show(hwnd: isize, shared: &Shared) {
+    shared.showing.store(true, Ordering::Release);
+    post(hwnd, MSG_SHOW);
+}
+
+/// Put the panel out of sight. Called by the view itself.
 pub fn hide(hwnd: isize, shared: &Shared) {
     shared.showing.store(false, Ordering::Release);
     shared.reveal.store(0, Ordering::Release);
-    park(hwnd);
+    post(hwnd, MSG_PARK);
 }
 
-/// Set the window up as resident and out of sight: cloaked, and a tool window, so it is never
-/// listed as a running app. Called once, before the window library first shows it.
-pub fn prepare(hwnd: isize) {
-    glass::cloak(hwnd, true);
-    tool_window(HWND(hwnd as *mut _));
-    shellman_ui::park::shrink(hwnd);
+/// Ask for the keyboard focus again (it did not arrive with the showing).
+pub fn refocus(hwnd: isize) {
+    post(hwnd, MSG_FOCUS);
 }
 
-/// Out of sight, yet never truly hidden. Windows sends a hidden window no paint messages, and
-/// the window library then retries a frame it was asked for (by the last click, say) without
-/// pause, a core spinning for as long as the panel is hidden. So the window is cloaked (with its
-/// glass), and hidden and shown again without activation, which hands the focus back to the
-/// window below: it still paints, so pending frames finish and the UI goes idle.
-pub fn park(hwnd: isize) {
-    glass::cloak(hwnd, true);
-    // Out of sight, its buffers go (`shellman_ui::park`); `show` sets the size again.
-    shellman_ui::park::shrink(hwnd);
-    let hwnd = HWND(hwnd as *mut _);
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_HIDE);
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        // A frame asked for while hidden was dropped; ask again.
-        let _ = RedrawWindow(Some(hwnd), None, None, RDW_INTERNALPAINT);
+fn post(hwnd: isize, msg: u32) {
+    if hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), msg, WPARAM(0), LPARAM(0));
+        }
     }
 }
 
-/// A tool window, never an app window: the dock and the window list leave it out. (The window
-/// library's "no taskbar button" only removes the button.)
+/// Set the window up as resident and out of sight: cloaked, and a tool window, so it is never
+/// listed as a running app; and give its window procedure the panel's own messages. Called
+/// once, before the window is first shown. `shared` lives as long as the window (the process).
+pub fn prepare(hwnd: isize, shared: Arc<Shared>) {
+    glass::cloak(hwnd, true);
+    tool_window(HWND(hwnd as *mut _));
+    // The window procedure holds one reference for as long as the process runs.
+    let data = Arc::into_raw(shared) as usize;
+    unsafe {
+        let _ = SetWindowSubclass(HWND(hwnd as *mut _), Some(window_proc), SUBCLASS, data);
+    }
+}
+
+/// The panel's own messages, done here rather than where they were asked for: see the module's
+/// notes.
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    data: usize,
+) -> LRESULT {
+    // SAFETY: `data` is the `Arc<Shared>` leaked in `prepare`, never released.
+    let shared = unsafe { &*(data as *const Shared) };
+    match msg {
+        MSG_SHOW => {
+            if shared.showing.load(Ordering::Acquire) {
+                if show(hwnd, shared) {
+                    shellman_core::timing::mark("window shown (cloaked)");
+                    shared.shown.fetch_add(1, Ordering::AcqRel);
+                } else {
+                    shared.showing.store(false, Ordering::Release);
+                }
+                shared.wake();
+            }
+            LRESULT(0)
+        }
+        MSG_PARK => {
+            if !shared.showing.load(Ordering::Acquire) {
+                park(hwnd.0 as isize);
+            }
+            LRESULT(0)
+        }
+        MSG_PLACE => {
+            if let Some(want) = shared.want.lock().ok().and_then(|w| *w) {
+                place_now(hwnd, want);
+            }
+            LRESULT(0)
+        }
+        MSG_FOCUS => {
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+            }
+            shellman_gpui::surface::keep_glass_under(hwnd.0 as isize);
+            LRESULT(0)
+        }
+        _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Out of sight: cloaked (with its glass), shrunk so its buffers go (`shellman_ui::park`), and
+/// hidden, which hands the focus back to the window below. A hidden GPUI window draws nothing,
+/// so a hidden panel costs nothing; `show` sets the size again.
+fn park(hwnd: isize) {
+    glass::cloak(hwnd, true);
+    shellman_ui::park::shrink(hwnd);
+    unsafe {
+        let _ = ShowWindow(HWND(hwnd as *mut _), SW_HIDE);
+    }
+}
+
+/// A tool window, never an app window: the dock and the window list leave it out.
 fn tool_window(hwnd: HWND) {
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
@@ -217,8 +321,9 @@ fn tool_window(hwnd: HWND) {
     }
 }
 
-/// Show the panel on the monitor under the pointer, and take the keyboard focus.
-fn show(hwnd: HWND, shared: &Shared) {
+/// Show the panel on the monitor under the pointer, and take the keyboard focus. False when
+/// the monitor could not be read.
+fn show(hwnd: HWND, shared: &Shared) -> bool {
     unsafe {
         let mut at = POINT::default();
         let _ = GetCursorPos(&mut at);
@@ -229,7 +334,7 @@ fn show(hwnd: HWND, shared: &Shared) {
         let monitor = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return;
+            return false;
         }
         let (mut dpi_x, mut dpi_y) = (96, 96);
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
@@ -245,67 +350,96 @@ fn show(hwnd: HWND, shared: &Shared) {
             *slot = Some((rect, scale));
         }
         let r = place::panel_rect(rect, scale, shared.height());
+        if let Ok(mut want) = shared.want.lock() {
+            *want = Some(r);
+        }
         // Placed while still cloaked, so it is never seen where it was or at a passing size.
         glass::cloak(hwnd.0 as isize, true);
         strip_frame(hwnd);
         tool_window(hwnd);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), r.x, r.y, r.w, r.h, SWP_SHOWWINDOW | SWP_FRAMECHANGED);
-        // Still cloaked: `fit` lets it out once a few frames have been laid out at its size.
+        // Still cloaked: the view lets it out once a few frames have been laid out at its size.
+        shared.waited.store(0, Ordering::Release);
         shared.reveal.store(REVEAL_AFTER, Ordering::Release);
-        shared.showing.store(true, Ordering::Release);
         outside::set_rect(r.x, r.y, r.w, r.h);
-        if test.is_none() {
+        if shared.preview.load(Ordering::Relaxed) {
+            let _ = SetForegroundWindow(hwnd);
+        } else if test.is_none() {
             take_foreground(hwnd);
         }
+        // Taking the foreground can raise the window over its glass.
+        shellman_gpui::surface::keep_glass_under(hwnd.0 as isize);
+        true
     }
 }
 
-/// Keep the window where it belongs for content `height` points tall: called on every frame,
-/// it corrects a height change, and Windows resizing the window when it lands on a monitor with
-/// another scale.
-pub fn fit(hwnd: isize, shared: &Shared, height: f32, ctx: &egui::Context) {
+/// Keep the window where it belongs for content `height` points tall: called on every frame
+/// while the panel shows, it corrects a height change, and Windows resizing the window when it
+/// lands on a monitor with another scale.
+pub fn fit(hwnd: isize, shared: &Shared, height: f32) {
     shared.height.store(height.to_bits(), Ordering::Relaxed);
     let Some((rect, scale)) = shared.monitor.lock().ok().and_then(|m| *m) else {
         return;
     };
     let want = place::panel_rect(rect, scale, height);
-    let hwnd = HWND(hwnd as *mut _);
-    // The islands fill the whole client area, so a caption the window library gave the window
-    // back would cover the top island: take it off again, with the frame recalculated.
-    unsafe {
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-        if style & (WS_CAPTION.0 | WS_THICKFRAME.0) != 0 {
-            strip_frame(hwnd);
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                want.x,
-                want.y,
-                want.w,
-                want.h,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-        }
+    if let Ok(mut w) = shared.want.lock() {
+        *w = Some(want);
     }
-    let mut now = RECT::default();
-    unsafe {
-        let _ = GetWindowRect(hwnd, &mut now);
-        let have = place::Px { x: now.left, y: now.top, w: now.right - now.left, h: now.bottom - now.top };
-        if have != want {
-            let _ = SetWindowPos(hwnd, None, want.x, want.y, want.w, want.h, SWP_NOZORDER | SWP_NOACTIVATE);
-        }
+    let h = HWND(hwnd as *mut _);
+    let have = window_rect(h);
+    let caption = unsafe { GetWindowLongPtrW(h, GWL_STYLE) as u32 } & (WS_CAPTION.0 | WS_THICKFRAME.0) != 0;
+    if have != Some(want) || caption {
+        post(hwnd, MSG_PLACE);
     }
     outside::set_rect(want.x, want.y, want.w, want.h);
-    // Let the panel out once it has settled; until then keep the frames coming.
+}
+
+/// After a frame laid out while the panel shows: whether the window has the size it should,
+/// and, once a few such frames have been drawn, let it out from behind the cloak. True while
+/// more frames are wanted for that.
+pub fn reveal(hwnd: isize, shared: &Shared, drawn: (f32, f32), scale: f32) -> bool {
     let waiting = shared.reveal.load(Ordering::Acquire);
-    if waiting > 0 {
+    if waiting == 0 {
+        return false;
+    }
+    let want = shared.want.lock().ok().and_then(|w| *w);
+    let have = window_rect(HWND(hwnd as *mut _));
+    // The frame is drawn at the window's size as GPUI knows it, which follows a move a message later.
+    let drawn_px = ((drawn.0 * scale).round() as i32, (drawn.1 * scale).round() as i32);
+    let settled = want.is_some_and(|w| have == Some(w) && (drawn_px.0 - w.w).abs() <= 1 && (drawn_px.1 - w.h).abs() <= 1);
+    let waited = shared.waited.fetch_add(1, Ordering::AcqRel) + 1;
+    if settled || waited >= REVEAL_AT_MOST {
         shared.reveal.store(waiting - 1, Ordering::Release);
-        if waiting == 1 {
-            glass::cloak(hwnd.0 as isize, false);
+        if waiting == 1 || waited >= REVEAL_AT_MOST {
+            shared.reveal.store(0, Ordering::Release);
+            glass::cloak(hwnd, false);
             shellman_core::timing::mark("uncloaked");
-            shellman_ui::timing::content(ctx, "control centre", shared.shown_count().into());
+            return false;
         }
-        ctx.request_repaint();
+    }
+    true
+}
+
+fn window_rect(hwnd: HWND) -> Option<place::Px> {
+    let mut now = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut now) }.ok()?;
+    Some(place::Px { x: now.left, y: now.top, w: now.right - now.left, h: now.bottom - now.top })
+}
+
+/// Move and size the window to `want`. The content fills the whole client area, so a caption the
+/// window library gave the window back would cover the top of the panel: take it off again, with
+/// the frame recalculated.
+fn place_now(hwnd: HWND, want: place::Px) {
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        if style & (WS_CAPTION.0 | WS_THICKFRAME.0) != 0 {
+            strip_frame(hwnd);
+            flags |= SWP_FRAMECHANGED;
+        } else if window_rect(hwnd) == Some(want) {
+            return;
+        }
+        let _ = SetWindowPos(hwnd, None, want.x, want.y, want.w, want.h, flags);
     }
 }
 
@@ -313,13 +447,15 @@ pub fn fit(hwnd: isize, shared: &Shared, height: f32, ctx: &egui::Context) {
 /// last input; the top bar that summons the panel never takes the focus, so the first request
 /// is often refused. Then one press of a key no keyboard has (the switcher's trick) makes this
 /// process the last input's sender, and the second request is granted.
-unsafe fn take_foreground(hwnd: HWND) {
-    let _ = SetForegroundWindow(hwnd);
-    if GetForegroundWindow() == hwnd {
-        return;
+fn take_foreground(hwnd: HWND) {
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() == hwnd {
+            return;
+        }
+        send_mask();
+        let _ = SetForegroundWindow(hwnd);
     }
-    send_mask();
-    let _ = SetForegroundWindow(hwnd);
 }
 
 /// One press and release of VK 0xE8, which is unassigned.
@@ -337,14 +473,26 @@ fn send_mask() {
 }
 
 /// No caption, system menu or sizing frame: over glass, Windows would otherwise draw its
-/// caption buttons into the panel. Done on every showing, since the window library re-applies
-/// its own styles now and then.
+/// caption buttons into the panel. Done on every showing, in case the window library re-applied
+/// its own styles.
 fn strip_frame(hwnd: HWND) {
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
         let bare = style & !(WS_CAPTION.0 | WS_SYSMENU.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0);
-        SetWindowLongPtrW(hwnd, GWL_STYLE, bare as isize);
+        if bare != style {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, bare as isize);
+        }
     }
+}
+
+/// A test copy (`SHELLMAN_INSTANCE` set) can be shown on a chosen monitor with
+/// `SHELLMAN_TEST_AT=x,y` (a point in screen pixels), as the launcher can; it then never takes the
+/// keyboard (no synthesised key), so it can be measured beside someone's work.
+fn test_point() -> Option<POINT> {
+    std::env::var(INSTANCE_VAR).ok().filter(|i| !i.is_empty())?;
+    let at = std::env::var("SHELLMAN_TEST_AT").ok()?;
+    let (x, y) = at.split_once(',')?;
+    Some(POINT { x: x.trim().parse().ok()?, y: y.trim().parse().ok()? })
 }
 
 #[cfg(test)]
@@ -360,14 +508,4 @@ mod tests {
         let (event, mutex) = names(Some("test"));
         assert!(event.ends_with("-summon-test") && mutex.ends_with("-resident-test"));
     }
-}
-
-/// A test copy (`SHELLMAN_INSTANCE` set) can be shown on a chosen monitor with
-/// `SHELLMAN_TEST_AT=x,y` (a point in screen pixels), as the launcher can; it then never takes the
-/// keyboard (no synthesised key), so it can be measured beside someone's work.
-fn test_point() -> Option<POINT> {
-    std::env::var(INSTANCE_VAR).ok().filter(|i| !i.is_empty())?;
-    let at = std::env::var("SHELLMAN_TEST_AT").ok()?;
-    let (x, y) = at.split_once(',')?;
-    Some(POINT { x: x.trim().parse().ok()?, y: y.trim().parse().ok()? })
 }

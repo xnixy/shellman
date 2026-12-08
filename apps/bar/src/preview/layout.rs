@@ -4,7 +4,7 @@
 //! Tiles are in points (the panel's own units, relative to its top-left); the panel's rectangle on
 //! the screen is in the monitor's physical pixels, like every bar window.
 
-use egui::{pos2, vec2, Rect};
+use crate::geom::{pos2, vec2, Rect};
 use windows::Win32::Foundation::RECT;
 
 /// Most windows one panel shows.
@@ -153,6 +153,16 @@ pub fn panel_rect(center_x: i32, bottom: i32, size: (i32, i32), monitor: RECT, e
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    trait Within {
+        fn contains_rect(&self, r: Rect) -> bool;
+    }
+
+    impl Within for Rect {
+        fn contains_rect(&self, r: Rect) -> bool {
+            self.min.x <= r.min.x && self.min.y <= r.min.y && r.max.x <= self.max.x && r.max.y <= self.max.y
+        }
+    }
 
     const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT { left, top, right, bottom }

@@ -1,17 +1,17 @@
-//! Embeds the built-in icon pack (`assets/icon-packs/islands`): writes a table of its icons, each
+//! Embeds the built-in icon pack (`assets/icon-packs/neon`): writes a table of its icons, each
 //! with its large and small SVG, for `icon_pack::builtin`.
 
 use std::fmt::Write;
 use std::path::Path;
 
 fn main() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icon-packs/islands");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icon-packs/neon");
     let big = root.join("scalable/apps");
     let small = root.join("24x24/apps");
     println!("cargo:rerun-if-changed={}", big.display());
     println!("cargo:rerun-if-changed={}", small.display());
     let mut names: Vec<String> = std::fs::read_dir(&big)
-        .expect("assets/icon-packs/islands/scalable/apps")
+        .expect("assets/icon-packs/neon/scalable/apps")
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
         .filter_map(|f| f.strip_suffix(".svg").map(str::to_string))
@@ -27,6 +27,6 @@ fn main() {
         let _ = writeln!(out, "    ({name:?}, include_bytes!({:?}), include_bytes!({:?})),", b, s);
     }
     out.push_str("];\n");
-    let dest = Path::new(&std::env::var("OUT_DIR").unwrap()).join("islands.rs");
+    let dest = Path::new(&std::env::var("OUT_DIR").unwrap()).join("builtin_pack.rs");
     std::fs::write(dest, out).unwrap();
 }

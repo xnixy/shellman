@@ -5,7 +5,7 @@
 use shellman_core::frames::{self, FramesSettings, Palette, Rgb};
 use shellman_core::watch::Watcher;
 use shellman_ui::appearance::Appearance;
-use shellman_ui::theme::Colors;
+use shellman_ui::theme::{Color32, Colors};
 use std::cell::RefCell;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -14,10 +14,10 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 pub const WM_FRAMES_POLL: u32 = 0x8000 + 3;
 
 thread_local! {
-    static WATCHER: RefCell<Option<(Watcher, egui::Context)>> = const { RefCell::new(None) };
+    static WATCHER: RefCell<Option<Watcher>> = const { RefCell::new(None) };
 }
 
-fn rgb(c: egui::Color32) -> Rgb {
+fn rgb(c: Color32) -> Rgb {
     Rgb(c.r(), c.g(), c.b())
 }
 
@@ -45,26 +45,18 @@ fn current() -> (FramesSettings, Palette) {
 pub fn start(controller: HWND) {
     let (settings, pal) = current();
     frames::start(settings, pal);
-    let ctx = egui::Context::default();
+    // The watcher's thread posts to the controller, which reads the change on the UI thread.
     let ctl = controller.0 as isize;
-    ctx.set_request_repaint_callback(move |_| unsafe {
+    let watcher = Watcher::notify_quick(move || unsafe {
         let _ = PostMessageW(Some(HWND(ctl as *mut _)), WM_FRAMES_POLL, WPARAM(0), LPARAM(0));
     });
-    let watcher = Watcher::quick(ctx.clone());
     watcher.set_dirs(shellman_core::config::config_dir().into_iter().collect());
-    WATCHER.with(|w| *w.borrow_mut() = Some((watcher, ctx)));
+    WATCHER.with(|w| *w.borrow_mut() = Some(watcher));
 }
 
 /// A settings file changed.
 pub fn poll() {
-    let changed = WATCHER.with(|w| {
-        let w = w.borrow();
-        let Some((watcher, ctx)) = w.as_ref() else { return false };
-        // egui folds repaint requests until a pass has run, so run an empty one: otherwise only the
-        // first change would ever be announced.
-        let _ = ctx.run(Default::default(), |_| {});
-        !watcher.poll().is_empty()
-    });
+    let changed = WATCHER.with(|w| w.borrow().as_ref().is_some_and(|watcher| !watcher.poll().is_empty()));
     if changed {
         refresh();
     }
@@ -88,7 +80,7 @@ mod tests {
 
     #[test]
     fn dark_palette_follows_the_theme() {
-        let c = Colors::new(false, egui::Color32::from_rgb(0, 103, 192));
+        let c = Colors::new(false, Color32::from_rgb(0, 103, 192));
         let p = palette(&c);
         assert!(p.dark);
         assert_eq!(p.caption, rgb(c.bg));
@@ -99,7 +91,7 @@ mod tests {
 
     #[test]
     fn light_palette_is_light() {
-        let p = palette(&Colors::new(true, egui::Color32::from_rgb(196, 54, 78)));
+        let p = palette(&Colors::new(true, Color32::from_rgb(196, 54, 78)));
         assert!(!p.dark);
         // A black hairline over a light page is a little darker than the page.
         assert!(p.dim.0 < p.caption.0 && p.dim.0 > 180);

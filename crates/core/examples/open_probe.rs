@@ -55,8 +55,8 @@ fn step<T>(what: &str, f: impl FnOnce() -> T) -> T {
     r
 }
 
-/// What an OpenGL window costs on its own, step by step (as eframe's glow path does it, minus
-/// egui): a window, a pixel format, the driver's context, making it current, the first string.
+/// What an OpenGL window costs on its own, step by step: a window, a pixel format, the driver's
+/// context, making it current, the first string.
 fn gl() {
     use windows::core::w;
     use windows::Win32::Graphics::Gdi::GetDC;

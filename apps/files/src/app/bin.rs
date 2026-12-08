@@ -254,7 +254,7 @@ impl FilesView {
                 .id(id)
                 .h(px(30.0))
                 .px(px(if compact { 10.0 } else { 12.0 }))
-                .rounded(px(15.0))
+                .rounded(px(8.0))
                 .bg(bg)
                 .border_1()
                 .border_color(border)

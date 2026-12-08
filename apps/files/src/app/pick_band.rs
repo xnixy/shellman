@@ -50,16 +50,6 @@ impl super::FilesView {
         let mut title_drag = div()
             .h_full()
             .window_control_area(WindowControlArea::Drag)
-            .on_mouse_down(MouseButton::Left, |ev, window, cx| {
-                cx.stop_propagation();
-                if let Some(hwnd) = shellman_gpui::window::win32_hwnd(window) {
-                    if ev.click_count == 2 {
-                        shellman_gpui::window::toggle_maximize(hwnd);
-                    } else {
-                        shellman_gpui::window::begin_window_drag(hwnd);
-                    }
-                }
-            })
             .flex()
             .items_center()
             .gap(px(10.0))
@@ -118,17 +108,7 @@ impl super::FilesView {
             div()
                 .flex_1()
                 .h_full()
-                .window_control_area(WindowControlArea::Drag)
-                .on_mouse_down(MouseButton::Left, |ev, window, cx| {
-                    cx.stop_propagation();
-                    if let Some(hwnd) = shellman_gpui::window::win32_hwnd(window) {
-                        if ev.click_count == 2 {
-                            shellman_gpui::window::toggle_maximize(hwnd);
-                        } else {
-                            shellman_gpui::window::begin_window_drag(hwnd);
-                        }
-                    }
-                }),
+                .window_control_area(WindowControlArea::Drag),
         );
         if let Some(t) = toast {
             row = row.child(div().text_size(px(12.5)).text_color(p.accent_text).child(t));
@@ -327,7 +307,7 @@ impl super::FilesView {
                     .h(px(30.0))
                     .max_w(px(240.0))
                     .px(px(12.0))
-                    .rounded(px(15.0))
+                    .rounded(px(8.0))
                     .bg(p.surface0)
                     .border_1()
                     .border_color(p.border)

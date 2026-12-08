@@ -1,7 +1,7 @@
 //! The look every shellman app shares: accent color, glass amount, window style and theme, saved once in
 //! `%APPDATA%\shellman\appearance.json`. Files edits it; the bars follow it live.
 
-use crate::fonts::{self, FontChoice};
+use crate::fonts::FontChoice;
 use crate::theme::window_style::{self, ThemeChoice, WindowStyle};
 use crate::theme::{self, AccentChoice, CustomThemeColors};
 use serde::{Deserialize, Serialize};
@@ -129,41 +129,14 @@ impl Appearance {
         shellman_core::config::save(NAME, self);
     }
 
-    /// Applies theme globals without an egui context (used by standalone GPUI windows).
+    /// Make the theme use this look: window style, theme choice, custom colours, accent and
+    /// glass amount. Light or dark is the window's to set (`theme::set_light`).
     pub fn apply_headless(&self) {
         window_style::set_window_style(self.window);
         window_style::set_theme_choice(self.theme);
         theme::set_custom_theme(self.custom_theme);
         theme::set_accent_color(self.accent.resolve());
         theme::set_glass_amount(self.glass);
-    }
-
-    /// Make the theme use this look.
-    pub fn apply(&self, ctx: &egui::Context) {
-        let _timing = shellman_core::timing::span("look: apply");
-        window_style::set_window_style(self.window);
-        window_style::set_theme_choice(self.theme);
-        theme::set_custom_theme(self.custom_theme);
-        // The preview overrides (`SHELLMAN_THEME`) still win; see `env::preference`.
-        let want = theme::env::preference();
-        if ctx.options(|o| o.theme_preference) != want {
-            ctx.set_theme(want);
-        }
-        theme::set_light(ctx.theme() == egui::Theme::Light);
-        theme::set_accent(ctx, self.accent.resolve());
-        theme::set_glass(ctx, self.glass);
-        // Does nothing when the window already wears this font.
-        fonts::apply(ctx, self.font);
-        // A window's glass panel notices a new window style on the next frame.
-        ctx.request_repaint();
-    }
-}
-
-/// The saved font choice, read without writing anything (the default when nothing is saved).
-pub fn saved_font() -> FontChoice {
-    match file() {
-        Some(path) if path.exists() => shellman_core::config::load::<Appearance>(NAME).font,
-        _ => FontChoice::Default,
     }
 }
 

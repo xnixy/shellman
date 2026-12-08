@@ -1,5 +1,5 @@
-//! The Task Manager GPUI root view: `43 px` frameless titlebar with Windows 11 Snap Layouts,
-//! search + interval header bar, collapsible `240 px` Guesthouse sidebar, and live Processes /
+//! The Task Manager GPUI root view: the shared collapsible `244 px` Guesthouse sidebar, a `44 px`
+//! frameless title bar with the search and interval and Windows 11 Snap Layouts, and live Processes /
 //! Performance / Services views.
 
 use crate::actions::Actions;
@@ -8,21 +8,22 @@ use crate::instance::Instance;
 use crate::model::{Line, List};
 use crate::{performance, processes, services};
 use gpui::{
-    div, px, AnyElement, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, px, AnyElement, App, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Render, Styled, Window,
 };
 use shellman_core::procs::end::Native;
 use shellman_core::procs::native::NativeSource;
 use shellman_core::procs::sampler::Sampler;
 use shellman_core::procs::{Details, Key, System};
 use shellman_core::watch::Watcher;
-use shellman_gpui::components::segmented_control;
-use shellman_gpui::sidebar::{render_sidebar, SidebarItem};
+use shellman_gpui::components::segmented_compact;
+use shellman_gpui::sidebar::{render_sidebar, SidebarHead, SidebarItem, SidebarSection};
 use shellman_gpui::text_field::TextField;
 use shellman_gpui::theme::Palette;
-use shellman_gpui::titlebar::{render_titlebar, TitlebarConfig};
+use shellman_gpui::titlebar::{caption_buttons, main_bar, page_title, search_pill};
 use shellman_ui::appearance::{Appearance, RailApp};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
@@ -60,6 +61,12 @@ pub struct State {
     pub clear_search: bool,
     pub services: services::Page,
     pub palette: Palette,
+    /// The process table's rows: only those on screen are built each frame.
+    pub proc_rows: gpui::ListState,
+    /// The lines `proc_rows` was last told about.
+    pub proc_lines: Vec<Line>,
+    /// Each process's own icon, read from its executable off the UI thread.
+    pub icons: shellman_gpui::icons::GpuiIcons,
 }
 
 fn elevator() -> crate::actions::Elevator {
@@ -101,7 +108,11 @@ impl TasksView {
         if let Some(dir) = shellman_ui::appearance::file().and_then(|f| f.parent().map(|p| p.to_path_buf())) {
             look_watch.set_dirs(vec![dir]);
         }
-        let search_field = cx.new(|cx| TextField::new("", "Search processes or services", palette, cx));
+        let search_field = cx.new(|cx| {
+            let mut f = TextField::new("", "Search processes or services", palette, cx);
+            f.set_bare(true);
+            f
+        });
 
         let view = Self {
             page: start_page,
@@ -123,6 +134,9 @@ impl TasksView {
                 clear_search: false,
                 services: services::Page::default(),
                 palette,
+                proc_rows: gpui::ListState::new(0, gpui::ListAlignment::Top, px(240.)),
+                proc_lines: Vec::new(),
+                icons: shellman_gpui::icons::GpuiIcons::new(),
             },
             _instance: instance,
             hwnd,
@@ -152,11 +166,17 @@ impl TasksView {
     fn tick(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
 
+        let mut relook = false;
         if !self.look_watch.poll().is_empty() {
             let look = Appearance::load_or(self.look);
             if look != self.look {
                 self.look = look;
                 let _ = shellman_gpui::init_theme();
+                relook = true;
+            }
+        }
+        if relook || shellman_gpui::follow_system(&self.look) {
+            {
                 self.st.palette = Palette::current();
                 let palette = self.st.palette;
                 self.search_field.update(cx, |f, cx| {
@@ -179,6 +199,10 @@ impl TasksView {
         let query = self.search_field.read(cx).text().to_owned();
         if self.st.list.query != query {
             self.st.list.set_query(&query);
+            changed = true;
+        }
+
+        if self.st.icons.poll() {
             changed = true;
         }
 
@@ -295,43 +319,37 @@ impl Render for TasksView {
         }
 
         let p = self.st.palette;
-        let collapsed = self.look.rail_folded(RailApp::Tasks);
-        let items = [
-            SidebarItem { id: "processes", glyph: "\u{E8FD}", label: "Processes", active: self.page == Page::Processes },
-            SidebarItem { id: "performance", glyph: "\u{E9D2}", label: "Performance", active: self.page == Page::Performance },
-            SidebarItem { id: "services", glyph: "\u{E713}", label: "Services", active: self.page == Page::Services },
-            SidebarItem { id: "startup", glyph: "\u{E7E8}", label: "Startup apps", active: false },
+        let narrow = f32::from(window.viewport_size().width) < shellman_ui::rail::NARROW_BELOW;
+        let collapsed = narrow || self.look.rail_folded(RailApp::Tasks);
+        let sections = [
+            SidebarSection {
+                title: Some("Monitor"),
+                items: vec![
+                    SidebarItem { id: "processes", glyph: "\u{E8FD}", label: "Processes", active: self.page == Page::Processes },
+                    SidebarItem { id: "performance", glyph: "\u{E9D2}", label: "Performance", active: self.page == Page::Performance },
+                    SidebarItem { id: "services", glyph: "\u{E713}", label: "Services", active: self.page == Page::Services },
+                ],
+            },
+            SidebarSection {
+                title: Some("Elsewhere"),
+                items: vec![SidebarItem { id: "startup", glyph: "\u{E7E8}", label: "Startup apps", active: false }],
+            },
         ];
 
-        let collapse_btn = div()
-            .id("rail-collapse")
-            .w_full()
-            .h(px(32.))
-            .rounded(px(7.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(8.))
-            .cursor_pointer()
-            .text_size(px(12.))
-            .text_color(p.subtext)
-            .hover(|s| s.bg(p.row_hover).text_color(p.text))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.look = Appearance::toggle_rail_saved(RailApp::Tasks, this.look);
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .font_family("Segoe MDL2 Assets")
-                    .text_size(px(12.))
-                    .child(if collapsed { "\u{E76C}" } else { "\u{E76B}" }),
-            )
-            .child(if collapsed { SharedString::from("") } else { SharedString::from("Collapse") })
-            .into_any_element();
+        let fold_view = cx.entity();
+        let on_toggle: Option<Rc<dyn Fn(&mut Window, &mut App)>> = (!narrow).then(|| {
+            Rc::new(move |_: &mut Window, cx: &mut App| {
+                fold_view.update(cx, |this, cx| {
+                    this.look = Appearance::toggle_rail_saved(RailApp::Tasks, this.look);
+                    cx.notify();
+                });
+            }) as Rc<dyn Fn(&mut Window, &mut App)>
+        });
 
         let side_view = cx.entity();
         let sidebar = render_sidebar(
-            &items,
+            SidebarHead { title: "Task Manager", on_toggle },
+            &sections,
             collapsed,
             &p,
             move |idx: usize, _, cx| {
@@ -348,15 +366,16 @@ impl Render for TasksView {
                     cx.notify();
                 });
             },
-            Some(collapse_btn),
+            None,
         );
 
-        let mut header_right = div().flex().items_center().gap(px(10.));
+        let mut header_right = div().flex().items_center().gap(px(8.));
         if matches!(self.page, Page::Processes | Page::Services) {
-            header_right = header_right.child(div().w(px(260.)).child(self.search_field.clone()));
+            let focused = self.search_field.read(cx).is_focused(window);
+            header_right = header_right.child(search_pill(self.search_field.clone(), 260., focused, &p));
         }
         let interval_view = cx.entity();
-        header_right = header_right.child(segmented_control(
+        header_right = header_right.child(segmented_compact(
             "tasks-interval",
             self.interval_ms,
             &INTERVALS,
@@ -370,24 +389,12 @@ impl Render for TasksView {
             },
         ));
 
-        let page_header = div()
-            .w_full()
-            .h(px(52.))
-            .px(px(20.))
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(p.border)
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .text_size(px(18.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(p.text)
-                    .child(self.page.label()),
-            )
-            .child(header_right);
+        let titlebar = main_bar(
+            Some(page_title(self.page.label(), &p).into_any_element()),
+            Some(header_right.into_any_element()),
+            caption_buttons(true, window.is_maximized(), true, &p),
+            &p,
+        );
 
         let content: AnyElement = match self.page {
             Page::Processes => processes::render(&mut self.st, cx),
@@ -399,9 +406,10 @@ impl Render for TasksView {
             .flex_1()
             .min_w(px(0.))
             .h_full()
+            .bg(p.bg)
             .flex()
             .flex_col()
-            .child(page_header)
+            .child(titlebar)
             .child(
                 div()
                     .flex_1()
@@ -412,36 +420,14 @@ impl Render for TasksView {
                     .child(content),
             );
 
-        let titlebar = render_titlebar(
-            TitlebarConfig {
-                title: "Task Manager",
-                subtitle: Some(self.page.label()),
-                allow_maximize: true,
-                close_enabled: true,
-            },
-            window.is_maximized(),
-            &p,
-        );
-
         div()
             .id("tasks-root")
             .on_key_down(cx.listener(Self::on_key_down))
-            .w_full()
-            .h_full()
+            .size_full()
             .flex()
-            .flex_col()
-            .bg(p.bg)
             .font_family("Segoe UI")
             .text_color(p.text)
-            .child(titlebar)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .w_full()
-                    .flex()
-                    .child(sidebar)
-                    .child(main_pane),
-            )
+            .child(sidebar)
+            .child(main_pane)
     }
 }

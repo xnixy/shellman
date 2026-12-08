@@ -8,14 +8,11 @@ pub mod surface;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
-use windows::Win32::UI::Controls::MARGINS;
-use windows::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_BORDER_COLOR};
-use windows::core::BOOL;
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, GetWindowThreadProcessId};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, STYLESTRUCT,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_DPICHANGED,
-    WM_DWMCOMPOSITIONCHANGED, WM_STYLECHANGING,
+    WM_STYLECHANGING,
     WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
     WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
@@ -24,8 +21,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// would always see the dock instead. Windows' window border (which follows the accent color) is
 /// turned off: the glass draws the edge.
 ///
-/// The window library re-applies its own styles on resizes, so the styles are enforced as they
-/// change, in a subclass, rather than set once.
+/// The styles are enforced as they change, in a subclass, rather than set once, in case the
+/// window library re-applies its own. The subclass also hears the app bar's callback and scale
+/// changes.
 pub fn never_activate(hwnd: isize) {
     let hwnd = HWND(hwnd as *mut _);
     unsafe {
@@ -37,8 +35,13 @@ pub fn never_activate(hwnd: isize) {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, fix_ex_style(ex as u32) as isize);
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         SetWindowLongPtrW(hwnd, GWL_STYLE, fix_style(style as u32) as isize);
-        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
+    // The frame change makes Windows send the window messages at once: not inside an update.
+    let raw = hwnd.0 as isize;
+    crate::place::soon(move || unsafe {
+        let hwnd = HWND(raw as *mut _);
+        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    });
 }
 
 /// Never "show on the taskbar" (the library marks every window so and hides it another way,
@@ -90,76 +93,4 @@ unsafe extern "system" fn dock_proc(
         }
         _ => DefSubclassProc(hwnd, msg, wparam, lparam),
     }
-}
-
-/// Let the window's own transparent pixels show what is under it (its glass). A window the
-/// window library made transparent should already, but a bar window's GL surface showed black
-/// there until DWM was told its frame covers the whole window.
-///
-/// DWM forgets this when it restarts (it crashed and restarted nine times in a minute once while
-/// the bar ran, and every bar window started in that minute stayed a black slab), and a call
-/// made while it is down fails. Windows tells every top-level window when DWM is back
-/// (`WM_DWMCOMPOSITIONCHANGED`), so the window says it again then.
-pub fn see_through(hwnd: isize) {
-    extend_frame(HWND(hwnd as *mut _));
-    unsafe {
-        let _ = SetWindowSubclass(HWND(hwnd as *mut _), Some(see_through_proc), SEE_THROUGH, 0);
-    }
-}
-
-/// The subclass id of `see_through`'s handler.
-const SEE_THROUGH: usize = 4;
-
-fn extend_frame(hwnd: HWND) {
-    let margins = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
-    unsafe {
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-    }
-}
-
-unsafe extern "system" fn see_through_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    _id: usize,
-    _data: usize,
-) -> LRESULT {
-    if msg == WM_DWMCOMPOSITIONCHANGED {
-        extend_frame(hwnd);
-    }
-    DefSubclassProc(hwnd, msg, wparam, lparam)
-}
-
-/// This process's window with the given title. egui creates extra windows (the top bar) without
-/// handing out their handles, so they are found by title.
-pub fn own_window(title: &str) -> Option<isize> {
-    struct Search<'a> {
-        title: &'a str,
-        pid: u32,
-        found: Option<isize>,
-    }
-    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let search = &mut *(lparam.0 as *mut Search);
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == search.pid {
-            let mut buf = [0u16; 128];
-            let n = GetWindowTextW(hwnd, &mut buf).max(0) as usize;
-            if String::from_utf16_lossy(&buf[..n]) == search.title {
-                search.found = Some(hwnd.0 as isize);
-                return BOOL(0);
-            }
-        }
-        BOOL(1)
-    }
-    let mut search = Search {
-        title,
-        pid: std::process::id(),
-        found: None,
-    };
-    unsafe {
-        let _ = EnumWindows(Some(visit), LPARAM((&raw mut search) as isize));
-    }
-    search.found
 }

@@ -35,7 +35,7 @@ pub const ROLES: &[(&str, &str)] = &[
     ("small", "var-small-regular"),
 ];
 
-/// A face for egui to draw with: its key, the bytes, the face index.
+/// A face for the page to draw with (loaded into GPUI's text system): its key, the bytes, the face index.
 pub type FaceBytes = (String, Arc<Vec<u8>>, u32);
 
 /// A change under way.

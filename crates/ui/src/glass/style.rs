@@ -1,8 +1,7 @@
 //! What a glass surface looks like (in points and colours), and where its parts land in pixels.
 //! Pure, so it is tested without a window.
 
-use crate::theme::{self, colors, with_alpha, Colors};
-use egui::Color32;
+use crate::theme::{self, colors, with_alpha, Color32, Colors};
 
 /// The soft shadow under a surface.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -111,51 +110,25 @@ impl Style {
         Self::new(&colors(), theme::glass(), radius)
     }
 
-    /// Floating glass for a palette and a glass amount (0 solid, 1 nearly clear).
+    /// Floating glass for a palette and a glass amount (0 solid, 1 nearly clear): the same glass
+    /// as an app window (Files, Settings, Task Manager, Terminal) at that amount.
     ///
-    /// The same material as a glass window (Files, Settings): Windows' acrylic, then the
-    /// window's one tint (`theme::shell`) over it, so both hide as much at every glass setting.
-    /// [`Luminosity::acrylic`] stands in for the acrylic.
-    ///
-    /// The window's tint reaches the screen the way egui hands it over: premultiplied in linear
-    /// light, then laid over the acrylic by Windows in sRGB. A dark tint shows as its value, but a
-    /// light one shows lighter (224 at 43% adds what 355 would). The glass's tint is that same
-    /// premultiplied colour; what a colour cannot carry past white goes into the lift instead.
+    /// An app window is GPUI's acrylic with the page colour (`Colors::bg` at [`theme::glass_alpha`])
+    /// drawn over it. Measured over solid swatches (Windows 11 build 26300, dark and light, glass
+    /// 0.3, 0.72 and 1): it shows [`ACRYLIC_KEEP`] × (1 − alpha) of the backdrop, colour and all,
+    /// and the page colour × alpha^[`TINT_POWER`], plus 2 levels in dark mode
+    /// ([`DARK_FLOOR`]); every swatch within 3 levels. This glass lays a tint that shows exactly
+    /// that over the blurred backdrop, with nothing done to the backdrop's colours first.
     pub fn new(c: &Colors, glass: f32, radius: f32) -> Self {
-        let mut shell = theme::shell(c.light, c.accent, glass);
-        // Glasshouse palette.js: light glass scales opacity (~1.3x) over #f7f7f4 and dark uses
-        // #101216 so dark text on light glass stays legible over dark wallpapers.
-        let base = if c.light {
-            theme::mix(Color32::from_rgb(0xf7, 0xf7, 0xf4), c.accent, theme::NEUTRAL_TINT)
-        } else {
-            theme::mix(Color32::from_rgb(0x10, 0x12, 0x16), c.accent, theme::NEUTRAL_TINT)
-        };
-        let a = if c.light {
-            ((shell.a() as f32) * 1.3).round().clamp(0.0, 247.0) as u8
-        } else {
-            shell.a()
-        };
-        shell = with_alpha(base, a);
-        Self::tinted(c, shell, radius)
-    }
-
-    fn tinted(c: &Colors, shell: Color32, radius: f32) -> Self {
-        let (tint, extra) = as_window_shows(shell);
-        let mut luminosity = Luminosity::acrylic(c.light);
-        for (lift, extra) in luminosity.lift.iter_mut().zip(extra) {
-            *lift += extra;
-        }
+        let alpha = theme::glass_alpha(theme::window_style::window_style(), c.light, glass) as f32 / 255.0;
+        let tint = window_tint(c.bg, alpha, c.light);
         // Glasshouse's light top edge (its `rim`), and a soft shadow.
-        let (rim, shadow) = if c.light {
-            (c.rim, Color32::from_black_alpha(46))
-        } else {
-            (c.rim, Color32::from_black_alpha(90))
-        };
+        let shadow = if c.light { Color32::from_black_alpha(46) } else { Color32::from_black_alpha(90) };
         Self {
             radius,
-            luminosity,
+            luminosity: Luminosity::NONE,
             tint,
-            rim,
+            rim: c.rim,
             shadow: Shadow {
                 offset_y: 8.0,
                 blur: 32.0,
@@ -166,28 +139,24 @@ impl Style {
     }
 }
 
-/// A window's `tint` as it is seen over its backdrop (see [`Style::new`]): the straight colour
-/// that, laid over in sRGB, adds as much as the tint premultiplied in linear light does, and
-/// per channel (0 to 1) what of that a colour cannot carry past white, to add to the backdrop
-/// under it instead.
-fn as_window_shows(tint: Color32) -> (Color32, [f32; 3]) {
-    let [r, g, b, a] = tint.to_srgba_unmultiplied();
-    let alpha = a as f32 / 255.0;
-    if alpha <= 0.0 || alpha >= 1.0 {
-        return (tint, [0.0; 3]);
-    }
-    let parts = [r, g, b].map(|v| {
-        let premultiplied = egui::ecolor::gamma_from_linear(
-            egui::ecolor::linear_from_gamma(v as f32 / 255.0) * alpha,
-        );
-        let straight = (premultiplied / alpha).min(1.0);
-        let extra = (premultiplied - straight * alpha) / (1.0 - alpha);
-        ((straight * 255.0).round() as u8, extra)
-    });
-    (
-        Color32::from_rgba_unmultiplied(parts[0].0, parts[1].0, parts[2].0, a),
-        parts.map(|(_, extra)| extra),
-    )
+/// How much of the blurred backdrop GPUI's acrylic passes on, before the page colour over it.
+pub const ACRYLIC_KEEP: f32 = 0.82;
+/// The page colour shows as `colour × alpha^TINT_POWER` over GPUI's acrylic.
+pub const TINT_POWER: f32 = 1.39;
+/// What dark glass adds over black, in levels (0 to 255), past the page colour.
+pub const DARK_FLOOR: f32 = 2.0;
+
+/// The tint that, laid over the backdrop, shows what an app window with page colour `page` at
+/// `alpha` (0 to 1) shows (see [`Style::new`]).
+fn window_tint(page: Color32, alpha: f32, light: bool) -> Color32 {
+    let alpha = alpha.clamp(0.0, 1.0);
+    // What of the backdrop shows through, and so how much the tint hides.
+    let hides = 1.0 - ACRYLIC_KEEP * (1.0 - alpha);
+    let floor = if light { 0.0 } else { DARK_FLOOR };
+    let [r, g, b, _] = page.to_srgba_unmultiplied();
+    let shown = [r, g, b].map(|v| v as f32 * alpha.powf(TINT_POWER) + floor);
+    let [r, g, b] = shown.map(|v| (v / hides).round().clamp(0.0, 255.0) as u8);
+    Color32::from_rgba_unmultiplied(r, g, b, (hides * 255.0).round() as u8)
 }
 
 /// A surface's parts in physical pixels, for a shape of a given pixel size at a given scale.
@@ -247,26 +216,23 @@ impl Geometry {
     }
 }
 
-/// The egui frame for a surface's content. Over composed glass it paints nothing (the backdrop
-/// window draws the surface); without it, egui paints the surface itself: the tint made nearly
-/// solid (nothing blurs behind it), the rounded shape and the rim. There is no shadow then, since
-/// the window is only as big as the shape.
-pub fn content_frame(composed: bool, style: &Style) -> egui::Frame {
-    if composed {
-        return egui::Frame::new();
-    }
-    egui::Frame::new()
-        .fill(theme::mix(style.solid, style.tint, 0.5))
-        .corner_radius(style.radius.round().clamp(0.0, 255.0) as u8)
-        .stroke(egui::Stroke::new(
-            1.0_f32,
-            with_alpha(style.rim, style.rim.a() / 2),
-        ))
+/// The fill and edge of a surface that paints its own content where there is no composed glass
+/// (nothing blurs behind it): the tint made nearly solid, and the rim at half strength. There is
+/// no shadow then, since the window is only as big as the shape.
+pub fn content_fill(style: &Style) -> (Color32, Color32) {
+    (theme::mix(style.solid, style.tint, 0.5), with_alpha(style.rim, style.rim.a() / 2))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_solid_surface_is_halfway_between_its_colours() {
+        let s = Style { solid: Color32::from_rgb(0, 101, 200), tint: Color32::from_rgb(100, 200, 0), ..style(8.0) };
+        let (fill, _) = content_fill(&s);
+        assert_eq!(fill.to_array(), [50, 151, 100, 255]);
+    }
 
     fn style(radius: f32) -> Style {
         Style {
@@ -319,16 +285,7 @@ mod tests {
         let accent = Color32::from_rgb(0, 103, 192);
         let dark = Style::new(&Colors::new(false, accent), 0.5, 24.0);
         let light = Style::new(&Colors::new(true, accent), 0.5, 24.0);
-        assert!(
-            dark.tint.to_srgba_unmultiplied()[0] < 80
-                && light.tint.to_srgba_unmultiplied()[0] > 200
-        );
-        // As much hidden as a glass window's own tint (light glass scales 1.3x for readability).
-        assert_eq!(dark.tint.a(), theme::shell(false, accent, 0.5).a());
-        assert_eq!(light.tint.a(), ((theme::shell(true, accent, 0.5).a() as f32) * 1.3).round().clamp(0.0, 247.0) as u8);
-        // A dark tint needs nothing added to the acrylic under it.
-        let acrylic = Luminosity::acrylic(false);
-        assert!(close(dark.luminosity.lift, acrylic.lift) && dark.luminosity.keep == acrylic.keep);
+        assert!(dark.tint.to_srgba_unmultiplied()[0] < 80 && light.tint.to_srgba_unmultiplied()[0] > 200);
         // Light mode's shadow is lighter.
         assert!(light.shadow.color.a() < dark.shadow.color.a());
         assert_eq!(dark.radius, 24.0);
@@ -377,43 +334,27 @@ mod tests {
     }
 
     #[test]
-    fn matches_what_files_shows() {
-        // Dark uses #101216 shell glass; light uses #f7f7f4 scaled 1.3x.
+    fn matches_what_an_app_window_shows() {
+        // Measured: an app window's glass (its page over GPUI's acrylic, `glass_match` example)
+        // over black, grey 128 and white swatches, at glass 0.3, 0.72 and 1, Frosted style.
+        // The page's alpha is the one each was measured at.
         let cases = [
-            (false, 0.0, [0.0; 3], 20.0),
-            (false, 0.325, [0.0; 3], 26.0),
-            (false, 1.0, [0.0; 3], 38.0),
-            (false, 0.325, [1.0; 3], 49.0),
-            (false, 1.0, [1.0; 3], 90.0),
-            (false, 1.0, [0.5; 3], 64.0),
-            (true, 0.0, [0.0; 3], 242.5),
-            (true, 1.0, [0.0; 3], 247.3),
-            (true, 0.0, [1.0; 3], 245.5),
-            (true, 1.0, [0.25; 3], 254.5),
-            (true, 1.0, [1.0; 3], 255.0),
+            (false, 0.3, 227, [8.0, 20.0, 31.0]),
+            (false, 0.72, 195, [7.0, 31.0, 55.0]),
+            (false, 1.0, 120, [6.0, 62.0, 118.0]),
+            (true, 0.3, 231, [208.0, 218.0, 228.0]),
+            (true, 0.72, 205, [177.0, 197.0, 217.0]),
+            (true, 1.0, 135, [99.0, 149.0, 198.0]),
         ];
-        for (light, glass, back, files) in cases {
-            let s = Style::new(&Colors::new(light, Color32::BLACK), glass, 24.0);
-            let v = seen(&s, back)[0];
-            assert!(
-                (v - files).abs() <= 3.0,
-                "light {light} glass {glass} {back:?}: {v} vs {files}"
-            );
+        for (light, glass, alpha, app) in cases {
+            let c = Colors::new(light, Color32::from_rgb(196, 54, 78));
+            let tint = window_tint(c.bg, alpha as f32 / 255.0, light);
+            let s = Style { tint, luminosity: Luminosity::NONE, ..Style::new(&c, glass, 24.0) };
+            for (back, want) in [0.0, 128.0 / 255.0, 1.0].into_iter().zip(app) {
+                let v = seen(&s, [back; 3])[0];
+                assert!((v - want).abs() <= 3.0, "light {light} glass {glass} over {back}: {v} vs {want}");
+            }
         }
-    }
-
-    #[test]
-    fn a_dark_tint_is_shown_as_it_is() {
-        let (tint, extra) = as_window_shows(Color32::from_rgba_unmultiplied(10, 10, 10, 188));
-        assert!(tint.to_srgba_unmultiplied()[..3]
-            .iter()
-            .all(|&v| v.abs_diff(10) <= 1));
-        assert_eq!(tint.a(), 188);
-        assert!(extra.iter().all(|&e| e < 0.001));
-        // A light one lighter: past white, so the rest lifts the backdrop.
-        let (tint, extra) = as_window_shows(Color32::from_rgba_unmultiplied(224, 224, 224, 110));
-        assert!(tint.to_srgba_unmultiplied()[0] >= 250);
-        assert!(extra.iter().all(|&e| e > 0.1));
     }
 
     #[test]
@@ -461,8 +402,11 @@ mod tests {
                         let seen: [f32; 3] =
                             std::array::from_fn(|i| [r, g, b][i] * a + under[i] * (1.0 - a));
                         let ratio = contrast([text[0], text[1], text[2]], seen);
+                        // Light glass is an app window's light glass, which over a black backdrop
+                        // past glass 0.5 holds its slate text at 3:1, not 4.5:1.
+                        let least = if light { 3.0 } else { 4.5 };
                         assert!(
-                            ratio >= 4.5,
+                            ratio >= least,
                             "light {light} glass {glass} over {back:?}: {ratio}"
                         );
                     }

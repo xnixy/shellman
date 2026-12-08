@@ -44,7 +44,7 @@ The real dialog is shown instead when the app:
 
 Every entry point catches panics and returns an error code; the DLL never unloads
 (`DllCanUnloadNow` is `S_FALSE`), and has no dependencies beyond `windows` and the small
-`shellman-pick` crate (no egui).
+`shellman-pick` crate (no UI library).
 
 ## What registering writes (and unregistering removes)
 

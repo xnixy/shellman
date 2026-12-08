@@ -8,6 +8,7 @@
 //! at the moment of summoning.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use shellman_gpui::wake::Waker;
 use std::sync::Arc;
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, POINT, RECT};
@@ -23,18 +24,18 @@ use shellman_ui::glass;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, GetCursorPos, GetForegroundWindow, GetWindowRect, IsIconic,
     IsWindowVisible, GetWindowLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, ASFW_ANY, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    ShowWindow, ASFW_ANY, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SET_WINDOW_POS_FLAGS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
 
-/// The panel's size in points, where its centre sits in the work area (a little above the middle),
+/// The panel's size in logical pixels, where its centre sits in the work area (a little above the middle),
 /// and the margin it keeps from the work area's edges.
 pub const WIDTH: f32 = 560.0;
 pub const HEIGHT: f32 = 560.0;
 const CENTRE_FRACTION: f64 = 0.46;
 const MARGIN: f32 = 24.0;
-/// The panel's corner radius in points: Glasshouse's dialog.
+/// The panel's corner radius in logical pixels: Glasshouse's dialog.
 pub const RADIUS: f32 = shellman_ui::theme::shape::DIALOG;
 
 /// Whether this process is the resident launcher; if not, the resident one has been signalled
@@ -78,6 +79,12 @@ impl Shared {
 
     pub fn shown_count(&self) -> u32 {
         self.shown.load(Ordering::Acquire)
+    }
+
+    /// The preview shows itself once, as if it had been summoned.
+    pub fn mark_preview_shown(&self) {
+        self.showing.store(true, Ordering::Release);
+        self.shown.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -130,7 +137,8 @@ impl Instance {
     }
 
     /// Serve summons for the window `hwnd` from a thread of its own, until the process ends.
-    pub fn serve(&self, hwnd: isize, ctx: egui::Context, shared: Arc<Shared>) {
+    /// `wake` has the window look at `shared` again.
+    pub fn serve(&self, hwnd: isize, wake: Waker, shared: Arc<Shared>) {
         if self.event.is_invalid() {
             return;
         }
@@ -141,8 +149,8 @@ impl Instance {
             // The event wakes this thread, so nothing polls while the launcher is hidden.
             while unsafe { WaitForSingleObject(event, INFINITE) }.0 == 0 {
                 shellman_core::timing::mark_mem("summon received");
-                // Toggle on what this launcher last did, not on `IsWindowVisible`: after a
-                // `--background` start the window library shows the window once by itself.
+                // Toggle on what this launcher last did, not on `IsWindowVisible`: out of sight,
+                // the window is cloaked, which `IsWindowVisible` does not see.
                 if shared.showing.load(Ordering::Acquire) {
                     shared.hide_requested.store(true, Ordering::Release);
                 } else {
@@ -152,9 +160,15 @@ impl Instance {
                     show(hwnd);
                     shellman_core::timing::mark("window shown");
                 }
-                ctx.request_repaint();
+                wake.wake();
             }
         });
+    }
+
+    /// No instance at all: for the preview, which must not claim the single instance or answer
+    /// summons meant for the real launcher.
+    pub fn detached() -> Self {
+        Self { event: HANDLE::default(), _mutex: HANDLE::default() }
     }
 }
 
@@ -174,9 +188,10 @@ pub fn prepare(hwnd: isize) {
 /// Put the window out of sight. Called by the window itself.
 ///
 /// Out of sight means cloaked, not hidden: a hidden window gets no paint messages, so a frame
-/// egui had already asked for (the caret's next blink, say) never comes, and the window library
-/// waits for it on a whole core until the next showing. Hiding and showing again without
-/// activation hands the keyboard back to the window behind.
+/// already asked for would only come at the next showing, and the window would show a stale
+/// frame first. Hiding and showing again without activation hands the keyboard back to the window
+/// behind. Like every call that sizes or shows the window, it must run outside a GPUI update
+/// (`shellman_gpui::surface::later`).
 pub fn hide(hwnd: isize) {
     glass::cloak(hwnd, true);
     // Out of sight, its buffers go (`park`); `show` sets the size again.
@@ -188,9 +203,18 @@ pub fn hide(hwnd: isize) {
     }
 }
 
+/// The preview: placed and shown like a summoned launcher, but it leaves the keyboard where it is.
+pub fn show_preview(hwnd: isize) {
+    place_and_show(HWND(hwnd as *mut _), false);
+}
+
 /// Place the panel on the monitor of the window in front (else the one with the cursor), and
 /// show it with the keyboard focus.
 fn show(hwnd: HWND) {
+    place_and_show(hwnd, test_point().is_none());
+}
+
+fn place_and_show(hwnd: HWND, take_keyboard: bool) {
     unsafe {
         let monitor = front_monitor();
         let mut info = MONITORINFO {
@@ -215,17 +239,19 @@ fn show(hwnd: HWND) {
             y,
             w,
             h,
-            SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            // The preview leaves the window in front active.
+            SWP_SHOWWINDOW | SWP_FRAMECHANGED | if take_keyboard { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOACTIVATE },
         );
         // Moving onto a monitor of another scale makes the window library resize the window to
-        // keep its old size in points (and move it to match), so the place is set once more.
+        // keep its old size in logical pixels (and move it to match), so the place is set once
+        // more.
         let mut now = RECT::default();
         let wanted = RECT { left: x, top: y, right: x + w, bottom: y + h };
         if GetWindowRect(hwnd, &mut now).is_ok() && now != wanted {
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
         }
         glass::cloak(hwnd.0 as isize, false);
-        if test_point().is_none() {
+        if take_keyboard {
             take_foreground(hwnd);
         }
     }
@@ -243,6 +269,13 @@ fn tool_window(hwnd: HWND) {
     }
 }
 
+/// Ask for the keyboard again (it did not arrive, or flickered away while the window settled).
+pub fn focus(hwnd: isize) {
+    if hwnd != 0 && test_point().is_none() {
+        take_foreground(HWND(hwnd as *mut _));
+    }
+}
+
 /// Give `hwnd` the foreground and the keyboard. Windows refuses that to a process that did not
 /// get the last input, and the summoner here is a click on a bar that never activates. So when
 /// the first request is refused, send one press of a key no keyboard has (which makes this
@@ -251,6 +284,8 @@ fn take_foreground(hwnd: HWND) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
     };
+    // Taking the foreground can raise the window over its glass.
+    let _glass = GlassUnder(hwnd.0 as isize);
     unsafe {
         let _ = SetForegroundWindow(hwnd);
         if GetForegroundWindow() == hwnd {
@@ -363,5 +398,14 @@ mod tests {
         assert_eq!(r.2, 700 - 72);
         assert_eq!(r.3, 500 - 72);
         assert!(inside(work, r));
+    }
+}
+
+/// Puts the window's glass back under it when dropped.
+struct GlassUnder(isize);
+
+impl Drop for GlassUnder {
+    fn drop(&mut self) {
+        shellman_gpui::surface::keep_glass_under(self.0);
     }
 }

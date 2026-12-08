@@ -7,7 +7,7 @@
 //! do-not-disturb and "Clear all", then one per toast; as pop-ups: one per toast) stack down from
 //! the top, newest nearest the clock, `EDGE` in from the window's sides so their shadows fit.
 
-use egui::{pos2, vec2, Rect};
+use crate::geom::{pos2, vec2, Rect, Vec2};
 use shellman_core::notify::Toast;
 
 /// A toast island's width (the mockup's 360) and corner radius (Glasshouse's 22 pt popover).
@@ -48,7 +48,7 @@ pub trait Measure {
 /// The pieces of one toast island, relative to its top-left corner.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Parts {
-    pub size: egui::Vec2,
+    pub size: Vec2,
     pub header: Rect,
     pub title: Option<Rect>,
     pub body: Option<Rect>,
@@ -73,7 +73,7 @@ pub fn card(toast: &Toast, small: bool, expanded: bool, measure: &dyn Measure) -
     let header = row(y, HEADER_H);
     y += HEADER_H;
     let mut parts = Parts {
-        size: egui::Vec2::ZERO,
+        size: Vec2::ZERO,
         header,
         title: None,
         body: None,

@@ -1,7 +1,7 @@
 //! Cloaking a window together with its glass. A cloaked window is left out by the compositor
 //! and clicks pass it by, but it stays shown as far as Windows is concerned, so it keeps getting
-//! paint messages. That matters for egui: a frame asked for while the window is hidden never
-//! comes, and the window library then waits for it on a whole core.
+//! paint messages. That matters for a UI library that draws on request: a frame asked for while
+//! the window is hidden never comes, and the library may then wait for it on a whole core.
 //!
 //! The served window keeps its backdrop's handle in a window property, so this works from any
 //! thread without the panel itself.

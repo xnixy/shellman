@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject, INFINITE};
+use shellman_gpui::wake::Waker;
 use shellman_ui::glass;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic,
@@ -92,18 +93,30 @@ pub fn claim(background: bool) -> Claim {
     }
 }
 
-impl Instance {
-    pub fn summon(&self) {
-        if !self.event.is_invalid() {
+/// A summon to send later, from wherever the instance itself is not at hand.
+pub struct Summoner(isize);
+
+impl Summoner {
+    pub fn summon(self) {
+        let event = HANDLE(self.0 as *mut _);
+        if !event.is_invalid() {
             unsafe {
-                let _ = SetEvent(self.event);
+                let _ = SetEvent(event);
             }
         }
+    }
+}
+
+impl Instance {
+    /// Show (or hide) the resident Task View, as Win+Tab does. The event lives as long as the
+    /// instance, which lives as long as the process.
+    pub fn summoner(&self) -> Summoner {
+        Summoner(self.event.0 as isize)
     }
 
     /// Serve summons for `hwnd` from a thread of its own, until the process ends: each one
     /// toggles Task View.
-    pub fn serve(&self, hwnd: isize, ctx: egui::Context, shared: Arc<Shared>) {
+    pub fn serve(&self, hwnd: isize, waker: Waker, shared: Arc<Shared>) {
         if self.event.is_invalid() {
             return;
         }
@@ -121,7 +134,7 @@ impl Instance {
                     shared.shown.fetch_add(1, Ordering::AcqRel);
                     show(hwnd);
                 }
-                ctx.request_repaint();
+                waker.wake();
             }
         });
     }
@@ -132,7 +145,8 @@ pub fn is_visible(hwnd: isize) -> bool {
 }
 
 /// Resident and out of sight, and a tool window (never listed as a running app, so never in its
-/// own list). Called once, before the window library first shows it.
+/// own list). Called once, before the first showing, from outside GPUI's own updates (the frame
+/// change and the shrink send the window messages GPUI handles at once).
 pub fn prepare(hwnd: isize) {
     glass::cloak(hwnd, true);
     edge_to_edge(hwnd);
@@ -146,8 +160,7 @@ pub fn prepare(hwnd: isize) {
     shellman_ui::park::shrink(hwnd);
 }
 
-/// No Windows corners or border: the overlay runs edge to edge. Again after `paint_frame`, which
-/// sets a border colour.
+/// No Windows corners or border: the overlay runs edge to edge. Again after a theme change.
 pub fn edge_to_edge(hwnd: isize) {
     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND};
     let set = |attribute, value: u32| unsafe {
@@ -158,9 +171,9 @@ pub fn edge_to_edge(hwnd: isize) {
     set(DWMWA_BORDER_COLOR, 0xFFFF_FFFE);
 }
 
-/// Out of sight: cloaked, not hidden (a hidden window gets no paint messages, and the window
-/// library then waits on a whole core for a frame it asked for). Hiding and showing again
-/// without activation hands the keyboard back.
+/// Out of sight: cloaked, not hidden (a hidden window gets no paint messages, so the view could
+/// not draw its empty page for the next showing). Hiding and showing again without activation
+/// hands the keyboard back. Called from outside GPUI's own updates, like `prepare`.
 pub fn hide(hwnd: isize) {
     glass::cloak(hwnd, true);
     shellman_ui::park::shrink(hwnd);
@@ -190,8 +203,8 @@ fn show(hwnd: HWND) {
         strip_frame(hwnd);
         tool_window(hwnd);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_SHOWWINDOW | SWP_FRAMECHANGED);
-        // Onto a monitor of another scale the window library resizes the window to keep its size
-        // in points, so the place is set once more.
+        // Onto a monitor of another scale GPUI resizes the window to the size Windows suggests
+        // for the new scale, so the place is set once more.
         let mut now = RECT::default();
         if GetWindowRect(hwnd, &mut now).is_ok() && now != r {
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);

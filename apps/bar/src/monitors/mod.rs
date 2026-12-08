@@ -1,5 +1,5 @@
 //! The monitors, as Windows reports them in physical pixels (the bar is per-monitor DPI aware,
-//! as every eframe app is), each with its own scale.
+//! as every shellman app is), each with its own scale.
 
 pub mod layout;
 

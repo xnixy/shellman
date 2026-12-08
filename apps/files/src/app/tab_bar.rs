@@ -199,7 +199,7 @@ impl super::FilesView {
             .id("new-tab-btn")
             .w(px(28.0))
             .h(px(28.0))
-            .rounded(px(14.0))
+            .rounded(px(7.0))
             .flex()
             .items_center()
             .justify_center()
@@ -228,17 +228,7 @@ impl super::FilesView {
                 div()
                     .flex_1()
                     .h_full()
-                    .window_control_area(WindowControlArea::Drag)
-                    .on_mouse_down(MouseButton::Left, |ev, window, cx| {
-                        cx.stop_propagation();
-                        if let Some(hwnd) = shellman_gpui::window::win32_hwnd(window) {
-                            if ev.click_count == 2 {
-                                shellman_gpui::window::toggle_maximize(hwnd);
-                            } else {
-                                shellman_gpui::window::begin_window_drag(hwnd);
-                            }
-                        }
-                    }),
+                    .window_control_area(WindowControlArea::Drag),
             )
             .into_any_element()
     }
