@@ -12,11 +12,12 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 
 /// (shortcut name, exe in the install folder, description)
-pub const SET: [(&str, &str, &str); 4] = [
+pub const SET: [(&str, &str, &str); 5] = [
     ("shellman Files", "shellman-files.exe", "Files"),
     ("shellman Settings", "shellman-settings.exe", "Settings"),
     ("shellman Task Manager", "shellman-tasks.exe", "Task Manager"),
     ("shellman Terminal", "shellman-terminal.exe", "Terminal"),
+    ("shellman Snip", "shellman-snip.exe", "Snip"),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,9 +141,9 @@ mod tests {
     }
 
     #[test]
-    fn the_set_is_files_settings_tasks_terminal() {
+    fn the_set_is_files_settings_tasks_terminal_snip() {
         let names: Vec<_> = our_files();
-        assert_eq!(names, ["shellman Files.lnk", "shellman Settings.lnk", "shellman Task Manager.lnk", "shellman Terminal.lnk"]);
+        assert_eq!(names, ["shellman Files.lnk", "shellman Settings.lnk", "shellman Task Manager.lnk", "shellman Terminal.lnk", "shellman Snip.lnk"]);
     }
 
     /// The temp folder in its long form: `%TEMP%` can be a short 8.3 path (GitHub's runners),

@@ -4686,6 +4686,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "shellman-snip"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "image",
+ "resvg 0.49.0",
+ "shellman-buildinfo",
+ "shellman-core",
+ "shellman-gpui",
+ "shellman-icons",
+ "shellman-pick",
+ "shellman-ui",
+ "windows 0.61.3",
+ "winresource",
+]
+
+[[package]]
 name = "shellman-switcher"
 version = "0.1.0"
 dependencies = [
