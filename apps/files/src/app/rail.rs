@@ -51,6 +51,8 @@ pub(super) enum Kind {
     App(String),
     Pc,
     Drive,
+    /// The Network place.
+    Net,
     /// A Linux distribution of WSL.
     Linux,
 }
@@ -150,6 +152,29 @@ impl Rail {
     }
 }
 
+/// Segoe Fluent Icons glyphs for the network, which the shared glyph set does not have.
+pub(super) mod net_glyph {
+    /// The Network place.
+    pub(in super::super) const NETWORK: char = '\u{EC27}';
+    /// A computer on the network.
+    pub(in super::super) const COMPUTER: char = '\u{E7F8}';
+    /// A mapped drive.
+    pub(in super::super) const MAPPED: char = '\u{E8CE}';
+    /// A mapped drive that is not connected.
+    pub(in super::super) const OFFLINE: char = '\u{E8CD}';
+    /// A network location.
+    pub(in super::super) const LOCATION: char = '\u{E71B}';
+}
+
+/// The glyph of a drive: a mapped one shows whether it is connected.
+pub(super) fn drive_glyph(root: &std::path::Path, mapped: &[crate::net::Mapped]) -> char {
+    match mapped.iter().find(|m| m.root == root) {
+        Some(m) if m.connected => net_glyph::MAPPED,
+        Some(_) => net_glyph::OFFLINE,
+        None => glyph::DRIVE,
+    }
+}
+
 fn glyph_row(key: impl Into<String>, g: char, label: impl Into<String>, loc: Loc, kind: Kind) -> (RailRow, Spot) {
     (RailRow::new(key.into(), RailIcon::Glyph(g), label.into()), Spot { loc, kind })
 }
@@ -196,14 +221,20 @@ impl super::FileMan {
             .collect();
         let mut drives = vec![glyph_row("pc", glyph::PC, "This PC", Loc::Pc, Kind::Pc)];
         drives.extend(self.drives.iter().map(|d| {
-            glyph_row(format!("drive:{}", d.root.display()), glyph::DRIVE, d.title(), Loc::Dir(d.root.clone()), Kind::Drive)
+            let g = drive_glyph(&d.root, &self.mapped);
+            glyph_row(format!("drive:{}", d.root.display()), g, d.title(), Loc::Dir(d.root.clone()), Kind::Drive)
+        }));
+        let mut network = vec![glyph_row("net", net_glyph::NETWORK, "Network", Loc::Net, Kind::Net)];
+        network.extend(self.net_places.iter().map(|l| {
+            let key = format!("netplace:{}", l.target.display());
+            glyph_row(key, net_glyph::LOCATION, l.name.clone(), Loc::Dir(l.target.clone()), Kind::Drive)
         }));
         let linux = self
             .linux
             .iter()
             .map(|d| glyph_row(format!("linux:{}", d.name), glyph::LINUX, d.name.clone(), Loc::Dir(d.root.clone()), Kind::Linux))
             .collect();
-        Rail::build(vec![("Places", places), ("Pinned", pins), ("Tags", tags), ("Apps", apps), ("Drives", drives), ("Linux", linux)])
+        Rail::build(vec![("Places", places), ("Pinned", pins), ("Tags", tags), ("Apps", apps), ("Drives", drives), ("Network", network), ("Linux", linux)])
     }
 
     pub(super) fn rail_folded(&self, window_width: f32) -> bool {

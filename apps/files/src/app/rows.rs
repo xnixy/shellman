@@ -33,11 +33,13 @@ pub(super) enum FileKind {
     Code,
     /// Programs, installers and libraries (a program usually shows its own icon instead).
     Program,
+    /// A computer on the network (`\\server`).
+    Computer,
 }
 
 impl FileKind {
     #[cfg(test)]
-    const ALL: [FileKind; 13] = [
+    const ALL: [FileKind; 14] = [
         FileKind::Folder,
         FileKind::File,
         FileKind::Text,
@@ -51,6 +53,7 @@ impl FileKind {
         FileKind::Archive,
         FileKind::Code,
         FileKind::Program,
+        FileKind::Computer,
     ];
 
     /// The kind of an item by its name (its extension, without regard to case).
@@ -107,12 +110,16 @@ impl FileKind {
             FileKind::Archive => ("archive-manager", false),
             FileKind::Code => ("code-editor", false),
             FileKind::Program => ("virtual-machine", false),
+            FileKind::Computer => ("preferences-desktop-remote-desktop", false),
         }
     }
 }
 
 /// The kind of an item, for its icon.
 pub(super) fn kind_of(e: &Entry) -> FileKind {
+    if e.is_dir && crate::net::server_root(&e.path).is_some() {
+        return FileKind::Computer;
+    }
     FileKind::of(&e.name, e.is_dir)
 }
 

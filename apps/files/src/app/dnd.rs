@@ -399,7 +399,7 @@ impl super::FileMan {
             return;
         }
         let tab = &mut self.tabs[self.active];
-        if matches!(tab.loc, Loc::Bin | Loc::Pc) || r >= tab.view.len() {
+        if matches!(tab.loc, Loc::Bin | Loc::Pc | Loc::Net) || r >= tab.view.len() {
             return;
         }
         if !tab.selected.contains(&tab.entry(r).path) {

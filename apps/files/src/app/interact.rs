@@ -102,7 +102,20 @@ pub(super) fn empty_state(tab: &Tab, p: &Palette) -> Option<AnyElement> {
         return None;
     }
     let bin = tab.loc == super::tab::Loc::Bin;
+    let server = tab.loc.dir().is_some_and(|d| crate::net::server_root(d).is_some());
     let el = match (bin, tab.filter.is_empty()) {
+        (_, true) if tab.loc == super::tab::Loc::Net => state_message(
+            super::rail::net_glyph::NETWORK,
+            "No computers found",
+            "Network discovery finds them on a private network. To go to one, type \\\\ and its name in the address bar.",
+            p,
+        ),
+        (_, true) if server => state_message(
+            super::rail::net_glyph::COMPUTER,
+            "No shared folders",
+            "This computer shares no folders you can see.",
+            p,
+        ),
         (true, true) => state_message(
             glyph::DELETE,
             "Recycle Bin is empty",

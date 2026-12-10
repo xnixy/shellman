@@ -115,11 +115,15 @@ impl super::FilesView {
 
         let preview_h = ((width - 36.0) * 0.6).clamp(80.0, 190.0).round();
         let preview_el = match sel.as_slice() {
+            [] if matches!(&loc, Loc::Dir(d) if crate::net::server_root(d).is_some()) => {
+                self.kind_well(preview_h, FileKind::Computer, p)
+            }
             [] if matches!(loc, Loc::Dir(_)) => self.kind_well(preview_h, FileKind::Folder, p),
             [] => {
                 let g = match loc {
                     Loc::Pc => glyph::PC,
                     Loc::Bin => glyph::DELETE,
+                    Loc::Net => super::rail::net_glyph::NETWORK,
                     _ => glyph::FOLDER,
                 };
                 let col = if matches!(loc, Loc::Dir(_)) { p.accent_text } else { p.muted };

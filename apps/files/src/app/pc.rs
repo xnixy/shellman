@@ -14,6 +14,19 @@ use shellman_ui::theme::{glyph, shape};
 use std::path::PathBuf;
 
 const CARD_MIN_W: f32 = 250.0;
+
+/// What a card says under its name: how full the drive is, or a note.
+#[derive(Clone, Copy)]
+enum Info {
+    Space(u64, u64),
+    Note(&'static str),
+}
+
+impl Info {
+    fn space(space: Option<(u64, u64)>) -> Self {
+        space.map_or(Info::Note(""), |(free, total)| Info::Space(free, total))
+    }
+}
 const CARD_H: f32 = 76.0;
 const GAP: f32 = 12.0;
 
@@ -47,18 +60,46 @@ impl super::FilesView {
             let mut row = div().flex().items_center().gap(px(GAP));
             for (col, d) in drives.iter().enumerate() {
                 let space = (d.total > 0).then_some((d.free, d.total));
+                let offline = self.app.mapped.iter().any(|m| m.root == d.root && !m.connected);
                 row = row.child(self.pc_card(
                     format!("drive-{line}-{col}"),
-                    glyph::DRIVE,
+                    super::rail::drive_glyph(&d.root, &self.app.mapped),
                     d.title(),
                     d.root.clone(),
-                    space,
+                    if offline { Info::Note("Not connected: open it to connect") } else { Info::space(space) },
                     card_w,
                     p,
                     cx,
                 ));
             }
             content = content.child(row);
+        }
+
+        if !self.app.net_places.is_empty() {
+            content = content.child(
+                div()
+                    .mt(px(8.0))
+                    .text_size(px(12.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(p.muted)
+                    .child("Network locations"),
+            );
+            for (line, places) in self.app.net_places.chunks(cols).enumerate() {
+                let mut row = div().flex().items_center().gap(px(GAP));
+                for (col, l) in places.iter().enumerate() {
+                    row = row.child(self.pc_card(
+                        format!("netplace-{line}-{col}"),
+                        super::rail::net_glyph::LOCATION,
+                        l.name.clone(),
+                        l.target.clone(),
+                        Info::Note(""),
+                        card_w,
+                        p,
+                        cx,
+                    ));
+                }
+                content = content.child(row);
+            }
         }
 
         if !self.app.linux.is_empty() {
@@ -78,7 +119,7 @@ impl super::FilesView {
                         glyph::LINUX,
                         d.name.clone(),
                         d.root.clone(),
-                        None,
+                        Info::Note(""),
                         card_w,
                         p,
                         cx,
@@ -105,7 +146,7 @@ impl super::FilesView {
         icon: char,
         name: String,
         root: PathBuf,
-        space: Option<(u64, u64)>,
+        info: Info,
         width: f32,
         p: &Palette,
         cx: &mut Context<Self>,
@@ -141,7 +182,12 @@ impl super::FilesView {
                     ),
             );
 
-        if let Some((free, total)) = space {
+        if let Info::Note(note) = info {
+            if !note.is_empty() {
+                inner = inner.child(div().text_size(px(11.5)).text_color(p.muted).child(note));
+            }
+        }
+        if let Info::Space(free, total) = info {
             let used = (1.0 - free as f32 / total as f32).clamp(0.0, 1.0);
             let bar_col = if used > 0.9 { p.danger } else { p.accent };
             let free_text = format!(

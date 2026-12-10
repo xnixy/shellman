@@ -14,6 +14,9 @@ pub(super) enum Loc {
     Bin,
     /// Every item with this tag (from 0), wherever it is: a list, like search results.
     Tag(u8),
+    /// The computers on the network. Each is a `Dir` of its own (`\\server`), which lists the
+    /// folders it shares.
+    Net,
 }
 
 impl Loc {
@@ -22,24 +25,33 @@ impl Loc {
             Loc::Pc => "This PC".into(),
             Loc::Bin => "Recycle Bin".into(),
             Loc::Tag(i) => super::tag_ui::name_of(*i as usize),
+            Loc::Net => "Network".into(),
             Loc::Dir(p) => p
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
+                .or_else(|| crate::net::share_root(p).map(|(_, share)| share))
+                .or_else(|| crate::net::server_root(p))
                 .unwrap_or_else(|| p.display().to_string()),
         }
     }
 
     pub(super) fn dir(&self) -> Option<&Path> {
         match self {
-            Loc::Pc | Loc::Bin | Loc::Tag(_) => None,
+            Loc::Pc | Loc::Bin | Loc::Tag(_) | Loc::Net => None,
             Loc::Dir(p) => Some(p),
         }
     }
 
     pub(super) fn parent(&self) -> Option<Loc> {
         match self {
-            Loc::Pc | Loc::Bin | Loc::Tag(_) => None,
-            Loc::Dir(p) => Some(p.parent().map_or(Loc::Pc, |q| Loc::Dir(q.to_path_buf()))),
+            Loc::Pc | Loc::Bin | Loc::Tag(_) | Loc::Net => None,
+            // On the network, a shared folder's top leads up to its server, and a server to the
+            // Network.
+            Loc::Dir(p) if crate::net::server_root(p).is_some() => Some(Loc::Net),
+            Loc::Dir(p) => match crate::net::share_root(p) {
+                Some((server, _)) => Some(Loc::Dir(crate::net::server_path(&server))),
+                None => Some(p.parent().map_or(Loc::Pc, |q| Loc::Dir(q.to_path_buf()))),
+            },
         }
     }
 }
@@ -654,6 +666,20 @@ mod tests {
         t.rebuild_view(true);
         assert_eq!(t.cursor, None);
         assert_eq!(t.anchor, row(&t, "b.png"));
+    }
+
+    #[test]
+    fn a_share_leads_up_to_its_server_and_the_server_to_the_network() {
+        let dir = |s: &str| Loc::Dir(PathBuf::from(s));
+        assert_eq!(dir(r"\\nas\media\films").parent(), Some(dir(r"\\nas\media")));
+        assert_eq!(dir(r"\\nas\media").parent(), Some(dir(r"\\nas")));
+        assert_eq!(dir(r"\\nas").parent(), Some(Loc::Net));
+        assert_eq!(Loc::Net.parent(), None);
+        assert_eq!(dir(r"\\nas").title(), "nas");
+        assert_eq!(dir(r"\\nas\media").title(), "media");
+        assert_eq!(Loc::Net.title(), "Network");
+        // WSL's distributions are not on the network.
+        assert_eq!(dir(r"\\wsl.localhost\Debian").parent(), Some(Loc::Pc));
     }
 
     #[test]
