@@ -15,6 +15,7 @@ mod win;
 use shellman_core::startup::{items, packaged_win, win as files};
 
 pub use dry::dry_run;
+pub use win::is_elevated;
 
 use crate::registry::{Real, Registry};
 use crate::{log, shutdown};
