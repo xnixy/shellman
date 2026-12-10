@@ -67,6 +67,8 @@ pub(super) enum Action {
     OpenTerminal(PathBuf),
     /// Start this program as administrator, behind the UAC prompt.
     RunAsAdmin(PathBuf),
+    /// Open this file in shellman's Notepad, which sits beside Files.
+    OpenInNotepad(PathBuf),
     /// Sort by this key; the key it is sorted by already turns the order around.
     SortBy(super::tab::SortKey),
     /// Sort ascending (true) or descending.
@@ -295,6 +297,14 @@ impl super::FileMan {
                         eprintln!("files: {e}");
                     }
                 });
+            }
+            Action::OpenInNotepad(file) => {
+                let notepad = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("shellman-notepad.exe")));
+                if let Some(notepad) = notepad {
+                    if let Err(e) = std::process::Command::new(notepad).arg(&file).spawn() {
+                        eprintln!("files: could not start Notepad: {e}");
+                    }
+                }
             }
             Action::RunAsAdmin(program) => {
                 // The worker waits for the prompt; the shell's `runas` wants COM on its thread.

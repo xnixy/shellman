@@ -1,0 +1,26 @@
+[package]
+name = "shellman-notepad"
+version = "0.1.0"
+edition.workspace = true
+description = "Shellman's Notepad: plain text in tabs, quick on large files"
+license.workspace = true
+publish = false
+
+[dependencies]
+gpui.workspace = true
+# Find and replace with regular expressions.
+regex = "1"
+serde.workspace = true
+serde_json.workspace = true
+shellman-core.workspace = true
+shellman-gpui.workspace = true
+shellman-ui.workspace = true
+unicode-segmentation.workspace = true
+# How many cells a character takes on the grid (wide CJK, zero-width marks).
+unicode-width = "0.2"
+# Win32_Storage_Xps: printing (`print.rs`) through GDI.
+windows = { workspace = true, features = ["Win32_Storage_Xps", "Win32_System_Recovery", "Win32_UI_Controls_Dialogs"] }
+
+[build-dependencies]
+shellman-buildinfo.workspace = true
+winresource.workspace = true

@@ -267,12 +267,13 @@ fn remove_shortcuts(env: &Env, dry: bool) -> Result<(), String> {
 
 /// The folders earlier versions kept the apps' window state in, under `%APPDATA%` (their app
 /// ids); uninstalling still removes them.
-pub const STATE_IDS: [&str; 11] = [
+pub const STATE_IDS: [&str; 12] = [
     "shellman-bar",
     "shellman-control",
     "shellman-files",
     "shellman-installer",
     "shellman-launcher",
+    "shellman-notepad",
     "shellman-settings",
     "shellman-shelf",
     "shellman-switcher",
