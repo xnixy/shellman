@@ -6,12 +6,13 @@ use super::App;
 use std::path::Path;
 
 /// shellman's own apps: the exe's name after `shellman-`, and the name shown.
-pub const OWN: [(&str, &str); 5] = [
+pub const OWN: [(&str, &str); 6] = [
     ("files", "Files"),
     ("notepad", "Notepad"),
     ("settings", "Settings"),
     ("tasks", "Task Manager"),
     ("terminal", "Terminal"),
+    ("photos", "Photos"),
 ];
 
 /// A Start menu shortcut and what it points at.

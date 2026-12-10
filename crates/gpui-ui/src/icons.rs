@@ -248,6 +248,7 @@ pub fn kind_for_exe(path: &Path) -> Option<Kind> {
         "installer" => Some(Kind::Installer),
         "launcher" => Some(Kind::Launcher),
         "control" => Some(Kind::Control),
+        "photos" => Some(Kind::Photos),
         "update" | "updater" => Some(Kind::Updater),
         "notepad" => Some(Kind::Notepad),
         _ => Some(Kind::Shellman),

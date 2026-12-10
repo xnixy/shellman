@@ -100,7 +100,8 @@ fn register_entry(env: &Env, rec: &Record) -> Result<(), String> {
     let bytes: u64 = rec.files.iter().filter_map(|f| std::fs::metadata(env.prefix.join(f)).ok()).map(|m| m.len()).sum();
     integrate::register_app(&*env.reg, &env.prefix, &rec.stamp, (bytes / 1024).min(u32::MAX as u64) as u32, &sys::yyyymmdd())?;
     say!("listed in Apps & features (uninstall from there or with `shellman-setup uninstall`).");
-    register_notepad(env)
+    register_notepad(env)?;
+    register_photos(env)
 }
 
 /// Notepad in plain-text files' "Open with" and in Default apps, when it is part of the install;
@@ -112,6 +113,24 @@ fn register_notepad(env: &Env) -> Result<(), String> {
         say!("Notepad is in text files' \"Open with\" (Settings > Default apps makes it the one they open in).");
     } else if integrate::notepad_registered(reg) {
         integrate::unregister_notepad(reg).map_err(|e| format!("Notepad's text types: {e}"))?;
+    } else {
+        return Ok(());
+    }
+    if reg.is_real() {
+        sys::file_types_changed();
+    }
+    Ok(())
+}
+
+/// Photos in pictures' "Open with" and in Default apps, when it is part of the install; taken out
+/// again when an update no longer has it.
+fn register_photos(env: &Env) -> Result<(), String> {
+    let reg = &*env.reg;
+    if env.prefix.join(integrate::PHOTOS_EXE).is_file() {
+        integrate::register_photos(reg, &env.prefix).map_err(|e| format!("Photos' picture types: {e}"))?;
+        say!("Photos is in pictures' \"Open with\" (Settings > Default apps makes it the one they open in).");
+    } else if integrate::photos_registered(reg) {
+        integrate::unregister_photos(reg).map_err(|e| format!("Photos' picture types: {e}"))?;
     } else {
         return Ok(());
     }
@@ -258,7 +277,14 @@ pub fn update(o: &Opts, env: &Env) -> Result<(), String> {
 /// this way that is not the user's first click on it (`shellman_core::warm`, whose list and
 /// flag these are).
 fn warm(env: &Env, out: &[(Item, Result<String, String>)]) {
-    const APPS: [&str; 5] = ["shellman-files.exe", "shellman-notepad.exe", "shellman-settings.exe", "shellman-tasks.exe", "shellman-terminal.exe"];
+    const APPS: [&str; 6] = [
+        "shellman-files.exe",
+        "shellman-notepad.exe",
+        "shellman-photos.exe",
+        "shellman-settings.exe",
+        "shellman-tasks.exe",
+        "shellman-terminal.exe",
+    ];
     let written: Vec<&Item> = out
         .iter()
         .filter(|(i, r)| r.is_ok() && i.action != Action::Unchanged && APPS.iter().any(|a| i.rel.eq_ignore_ascii_case(a)))

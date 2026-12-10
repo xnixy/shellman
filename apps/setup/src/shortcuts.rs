@@ -12,12 +12,13 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 
 /// (shortcut name, exe in the install folder, description)
-pub const SET: [(&str, &str, &str); 5] = [
+pub const SET: [(&str, &str, &str); 6] = [
     ("shellman Files", "shellman-files.exe", "Files"),
     ("shellman Settings", "shellman-settings.exe", "Settings"),
     ("shellman Task Manager", "shellman-tasks.exe", "Task Manager"),
     ("shellman Terminal", "shellman-terminal.exe", "Terminal"),
     ("shellman Notepad", "shellman-notepad.exe", "Notepad"),
+    ("shellman Photos", "shellman-photos.exe", "Photos"),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,11 +142,18 @@ mod tests {
     }
 
     #[test]
-    fn the_set_is_files_settings_tasks_terminal_notepad() {
+    fn the_set_is_files_settings_tasks_terminal_notepad_photos() {
         let names: Vec<_> = our_files();
         assert_eq!(
             names,
-            ["shellman Files.lnk", "shellman Settings.lnk", "shellman Task Manager.lnk", "shellman Terminal.lnk", "shellman Notepad.lnk"]
+            [
+                "shellman Files.lnk",
+                "shellman Settings.lnk",
+                "shellman Task Manager.lnk",
+                "shellman Terminal.lnk",
+                "shellman Notepad.lnk",
+                "shellman Photos.lnk"
+            ]
         );
     }
 

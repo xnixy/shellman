@@ -386,7 +386,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
         // Neon has none: shellman's apps keep their own icons (`crates/icons`) under it.
         let neon = builtin::index();
-        for exe in ["shellman-files", "shellman-settings", "shellman-tasks", "shellman-terminal", "shellman-launcher", "shellman-control"] {
+        for exe in [
+            "shellman-files",
+            "shellman-settings",
+            "shellman-tasks",
+            "shellman-terminal",
+            "shellman-photos",
+            "shellman-launcher",
+            "shellman-control",
+        ] {
             let path = format!(r"C:\Programs\shellman\{exe}.exe");
             let a = AppRef { id: &path, exe: Some(Path::new(&path)), name: Some("Files") };
             assert_eq!(decide(&s, Some(&neon), &a, &keys(&a)), None, "{exe}");

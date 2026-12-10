@@ -15,6 +15,9 @@
 //! - shellman Notepad as a program for plain text: a file type, "Open with" entries and the
 //!   capabilities Default apps lists. It never takes a text type over: Windows keeps that choice
 //!   for the user (Settings > Default apps, or "Always" in "Open with");
+//! - shellman Photos as a program for pictures: a file type, "Open with" entries and the
+//!   capabilities Default apps lists. It never takes a picture type over: Windows keeps that choice
+//!   for the user (Settings > Default apps, or "Always" in "Open with");
 //! - a RunOnce value that finishes an uninstall at the next sign-in, when shellman was the running
 //!   shell and its files are still in use.
 
@@ -122,6 +125,24 @@ fn notepad_app_key() -> String {
     format!(r"Software\Classes\Applications\{NOTEPAD_EXE}")
 }
 
+// ---- Photos as a picture program ----
+
+pub const PHOTOS_EXE: &str = "shellman-photos.exe";
+pub const PHOTOS_PROGID: &str = "shellman.Photos.Image";
+const PHOTOS_APP_NAME: &str = "shellman Photos";
+const PHOTOS_CAPABILITIES: &str = r"Software\shellman\Photos\Capabilities";
+/// The picture types Photos opens, as `apps/photos/src/folder.rs` lists them.
+pub const PHOTOS_TYPES: [&str; 16] =
+    [".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".gif", ".webp", ".bmp", ".dib", ".ico", ".heic", ".heif", ".avif", ".tif", ".tiff", ".jxr"];
+
+fn photos_progid_key() -> String {
+    format!(r"Software\Classes\{PHOTOS_PROGID}")
+}
+
+fn photos_app_key() -> String {
+    format!(r"Software\Classes\Applications\{PHOTOS_EXE}")
+}
+
 fn open_with_key(ext: &str) -> String {
     format!(r"Software\Classes\{ext}\OpenWithProgids")
 }
@@ -173,6 +194,52 @@ pub fn unregister_notepad(reg: &dyn Registry) -> Result<(), String> {
 
 pub fn notepad_registered(reg: &dyn Registry) -> bool {
     reg.key_exists(&notepad_progid_key())
+}
+
+/// Registers Photos for pictures: its file type (what "open" runs), its place in each picture
+/// type's "Open with" list, and the capabilities Default apps shows. Run on every install and
+/// update, so the paths follow the install folder.
+pub fn register_photos(reg: &dyn Registry, prefix: &Path) -> Result<(), String> {
+    let exe = prefix.join(PHOTOS_EXE);
+    let open = format!("{} \"%1\"", quoted(&exe));
+    let icon = format!("{},0", exe.display());
+    let progid = photos_progid_key();
+    reg.set(&progid, "", "Picture")?;
+    reg.set(&progid, "FriendlyTypeName", "Picture")?;
+    reg.set(&format!(r"{progid}\DefaultIcon"), "", &icon)?;
+    reg.set(&format!(r"{progid}\Application"), "ApplicationName", PHOTOS_APP_NAME)?;
+    reg.set(&format!(r"{progid}\shell\open"), "FriendlyAppName", PHOTOS_APP_NAME)?;
+    reg.set(&format!(r"{progid}\shell\open\command"), "", &open)?;
+    let app = photos_app_key();
+    reg.set(&app, "FriendlyAppName", PHOTOS_APP_NAME)?;
+    reg.set(&format!(r"{app}\DefaultIcon"), "", &icon)?;
+    reg.set(&format!(r"{app}\shell\open\command"), "", &open)?;
+    let caps = PHOTOS_CAPABILITIES;
+    reg.set(caps, "ApplicationName", PHOTOS_APP_NAME)?;
+    reg.set(caps, "ApplicationDescription", "View your pictures, and your photos by date")?;
+    reg.set(caps, "ApplicationIcon", &icon)?;
+    for ext in PHOTOS_TYPES {
+        reg.set(&format!(r"{app}\SupportedTypes"), ext, "")?;
+        reg.set(&open_with_key(ext), PHOTOS_PROGID, "")?;
+        reg.set(&format!(r"{caps}\FileAssociations"), ext, PHOTOS_PROGID)?;
+    }
+    reg.set(REGISTERED_APPS, PHOTOS_APP_NAME, caps)
+}
+
+/// Undoes [`register_photos`]. Each picture type's other "Open with" entries stay, and so does a
+/// type the user made Photos the default for: Windows then offers to pick another.
+pub fn unregister_photos(reg: &dyn Registry) -> Result<(), String> {
+    for ext in PHOTOS_TYPES {
+        reg.delete_value(&open_with_key(ext), PHOTOS_PROGID)?;
+    }
+    reg.delete_value(REGISTERED_APPS, PHOTOS_APP_NAME)?;
+    reg.delete_tree(r"Software\shellman\Photos")?;
+    reg.delete_tree(&photos_app_key())?;
+    reg.delete_tree(&photos_progid_key())
+}
+
+pub fn photos_registered(reg: &dyn Registry) -> bool {
+    reg.key_exists(&photos_progid_key())
 }
 
 // ---- the picker hook ----
@@ -566,5 +633,26 @@ mod tests {
             assert!(ext.starts_with('.') && ext.len() > 1 && *ext == ext.to_ascii_lowercase(), "{ext}");
             assert!(!NOTEPAD_TYPES[..i].contains(ext), "{ext} twice");
         }
+    }
+
+    #[test]
+    fn photos_goes_in_and_comes_back_out() {
+        let reg = FileReg::memory();
+        let p = PathBuf::from(r"C:\x\shellman");
+        reg.set(&open_with_key(".jpg"), "Other.Viewer", "").unwrap();
+        register_photos(&reg, &p).unwrap();
+        assert!(photos_registered(&reg));
+        let command = reg.get(&format!(r"{}\shell\open\command", photos_progid_key()), "").unwrap();
+        assert_eq!(command, r#""C:\x\shellman\shellman-photos.exe" "%1""#);
+        assert_eq!(reg.get(&open_with_key(".png"), PHOTOS_PROGID).as_deref(), Some(""));
+        assert_eq!(reg.get(&format!(r"{PHOTOS_CAPABILITIES}\FileAssociations"), ".heic").as_deref(), Some(PHOTOS_PROGID));
+        assert_eq!(reg.get(REGISTERED_APPS, PHOTOS_APP_NAME).as_deref(), Some(PHOTOS_CAPABILITIES));
+        register_photos(&reg, &p).unwrap();
+        unregister_photos(&reg).unwrap();
+        assert!(!photos_registered(&reg));
+        assert!(!reg.key_exists(&photos_app_key()) && !reg.key_exists(PHOTOS_CAPABILITIES));
+        assert_eq!(reg.get(&open_with_key(".png"), PHOTOS_PROGID), None);
+        assert_eq!(reg.get(REGISTERED_APPS, PHOTOS_APP_NAME), None);
+        assert_eq!(reg.get(&open_with_key(".jpg"), "Other.Viewer").as_deref(), Some(""), "another program's entry stays");
     }
 }

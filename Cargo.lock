@@ -4651,6 +4651,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "shellman-photos"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "gpui",
+ "image",
+ "serde",
+ "serde_json",
+ "shellman-buildinfo",
+ "shellman-core",
+ "shellman-gpui",
+ "shellman-icons",
+ "shellman-ui",
+ "windows 0.61.3",
+ "windows-core 0.61.2",
+ "winresource",
+]
+
+[[package]]
 name = "shellman-pick"
 version = "0.1.0"
 dependencies = [

@@ -218,8 +218,15 @@ pub fn uninstall(o: &Opts, env: &Env) -> Result<(), String> {
         }
     } else if left.is_empty() {
         integrate::unregister_app(reg)?;
-        if integrate::notepad_registered(reg) {
+        let notepad = integrate::notepad_registered(reg);
+        if notepad {
             integrate::unregister_notepad(reg)?;
+        }
+        let photos = integrate::photos_registered(reg);
+        if photos {
+            integrate::unregister_photos(reg)?;
+        }
+        if notepad || photos {
             if reg.is_real() {
                 crate::sys::file_types_changed();
             }

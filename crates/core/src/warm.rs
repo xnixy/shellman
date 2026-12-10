@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 pub const FLAG: &str = "--warm";
 
 /// The apps started on demand, by exe name without `shellman-` and `.exe`.
-pub const APPS: [&str; 5] = ["files", "notepad", "settings", "tasks", "terminal"];
+pub const APPS: [&str; 6] = ["files", "notepad", "photos", "settings", "tasks", "terminal"];
 
 /// Whether this run is a warming one. Checked first in `main`, before anything else.
 pub fn asked() -> bool {

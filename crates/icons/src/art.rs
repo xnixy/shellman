@@ -19,10 +19,11 @@ pub enum Kind {
     Control,
     Updater,
     Notepad,
+    Photos,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 10] = [
+    pub const ALL: [Kind; 11] = [
         Kind::Shellman,
         Kind::Files,
         Kind::Settings,
@@ -33,6 +34,7 @@ impl Kind {
         Kind::Control,
         Kind::Updater,
         Kind::Notepad,
+        Kind::Photos,
     ];
 
     /// The icon's file name stem (`assets/icons/<name>.ico`).
@@ -48,6 +50,7 @@ impl Kind {
             Kind::Control => "control",
             Kind::Updater => "updater",
             Kind::Notepad => "notepad",
+            Kind::Photos => "photos",
         }
     }
 
@@ -73,7 +76,8 @@ impl Kind {
             Launcher => "launcher",
             Control => "control",
             Updater => "updater",
-            Notepad => "notepad"
+            Notepad => "notepad",
+            Photos => "photos"
         )
     }
 }
