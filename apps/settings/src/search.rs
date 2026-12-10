@@ -98,6 +98,8 @@ const ENTRIES: &[Entry] = &[
     e(Section::TopBar, "Show tray icons on", "notification area monitors"),
     e(Section::Launcher, "", "search start menu"),
     e(Section::Launcher, "Most used", "history clear recent"),
+    e(Section::Launcher, "Run history", "win+r run box command history clear"),
+    e(Section::Launcher, "Search", "files folders find index documents win+s"),
     e(Section::Terminal, "", "console shell command prompt powershell cmd wsl"),
     e(Section::Terminal, "Default profile", "shell powershell cmd command prompt wsl bash tab"),
     e(Section::Terminal, "Font", "font family size cascadia consolas monospace zoom text"),

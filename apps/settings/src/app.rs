@@ -203,6 +203,10 @@ impl SettingsView {
                 changed = true;
             }
         }
+        // The Launcher page's folder picker: frames keep coming to take its answer in.
+        if self.section == Section::Launcher && self.st.launcher_pick.is_some() {
+            changed = true;
+        }
         match self.section {
             Section::Sound => {
                 if self.st.sound.poll() {

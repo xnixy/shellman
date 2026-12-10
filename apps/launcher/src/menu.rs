@@ -1,5 +1,6 @@
-//! The right-click menu of an app (in the grid or the results) and of the "Run" row: shellman's
-//! glass popup menu, a window of its own. Pure here: what it offers; `app` opens it and acts.
+//! The right-click menu of an app (in the grid or the results), of a file or folder result, and
+//! of the "Run" row and the run mode's rows: shellman's glass popup menu, a window of its own.
+//! Pure here: what it offers; `app` opens it and acts.
 //!
 //! What only the shell and the disk know about an app (whether it can run as administrator,
 //! which dock pin it is, whether that is pinned, where its program is) is read on a worker
@@ -19,6 +20,8 @@ pub enum Pick {
     Unpin,
     /// Open the folder the program is in, in Files, with it selected.
     Location,
+    /// Put a file's path on the clipboard.
+    CopyPath,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -83,6 +86,19 @@ pub fn app_entries(facts: Option<&Facts>) -> Vec<Entry<Pick>> {
     e
 }
 
+/// A file's or folder's menu. A program, script or shortcut (told by its name) can run as
+/// administrator.
+pub fn file_entries(path: &std::path::Path, folder: bool) -> Vec<Entry<Pick>> {
+    let mut e = vec![Entry::item(Pick::Open, "Open").icon(glyph::OPEN_EXTERNAL).hint("Enter")];
+    if !folder && admin::by_name(&path.to_string_lossy()) == Some(true) {
+        e.push(Entry::item(Pick::Admin, "Run as administrator").icon(glyph::ADMIN).hint("Ctrl+Shift+Enter"));
+    }
+    e.push(Entry::separator());
+    e.push(Entry::item(Pick::Location, "Open file location").icon(glyph::FOLDER));
+    e.push(Entry::item(Pick::CopyPath, "Copy path").icon(glyph::COPY));
+    e
+}
+
 /// The "Run" row's menu.
 pub fn run_entries() -> Vec<Entry<Pick>> {
     vec![
@@ -113,5 +129,15 @@ mod tests {
         assert_eq!(picks(&app_entries(Some(&store))), [Pick::Open, Pick::Pin]);
         assert_eq!(picks(&app_entries(Some(&Facts::default()))), [Pick::Open]);
         assert_eq!(picks(&run_entries()), [Pick::Open, Pick::Admin]);
+    }
+
+    #[test]
+    fn a_file_offers_its_place_and_its_path() {
+        let doc = file_entries(std::path::Path::new(r"C:\d\plan.md"), false);
+        assert_eq!(picks(&doc), [Pick::Open, Pick::Location, Pick::CopyPath]);
+        let tool = file_entries(std::path::Path::new(r"C:\d\tool.exe"), false);
+        assert_eq!(picks(&tool), [Pick::Open, Pick::Admin, Pick::Location, Pick::CopyPath]);
+        let dir = file_entries(std::path::Path::new(r"C:\d\x.exe"), true);
+        assert_eq!(picks(&dir), [Pick::Open, Pick::Location, Pick::CopyPath], "a folder named like a program");
     }
 }

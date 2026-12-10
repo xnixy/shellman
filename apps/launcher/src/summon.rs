@@ -3,11 +3,13 @@
 //! The process stays resident with its window out of sight (cloaked; see `hide`). Running
 //! `shellman-launcher.exe` again finds the first one through a named mutex, signals it through a
 //! named event, and exits at once; the resident process then shows its window (or hides it, if it
-//! is already showing).
+//! is already showing). Two more events ask for a mode: `run` (Win+R, or `--run`) for the run
+//! mode, `search` (Win+S, or `--search`) for the search; what each does depends on what is showing
+//! (`decide`).
 //! Showing is a few Win32 calls on a window that already exists, so there is no start-up cost
 //! at the moment of summoning.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use shellman_gpui::wake::Waker;
 use std::sync::Arc;
 use windows::core::HSTRING;
@@ -17,7 +19,7 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject, INFINITE,
+    CreateEventW, CreateMutexW, SetEvent, WaitForMultipleObjects, INFINITE,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use shellman_ui::glass;
@@ -38,6 +40,49 @@ const MARGIN: f32 = 24.0;
 /// The panel's corner radius in logical pixels: Glasshouse's dialog.
 pub const RADIUS: f32 = shellman_ui::theme::shape::DIALOG;
 
+/// What the panel is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum Mode {
+    /// The app grid and search (the Win key, the bar's button, Win+S).
+    #[default]
+    Apps = 0,
+    /// The run box (Win+R).
+    Run = 1,
+}
+
+/// What a summon asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// Show the launcher, or hide it (the Win key, the bar's button, running it again).
+    Toggle = 0,
+    /// Win+R.
+    Run = 1,
+    /// Win+S.
+    Search = 2,
+}
+
+/// What to do about a summon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Hide,
+    Show(Mode),
+    /// Already showing: change to this mode.
+    Switch(Mode),
+}
+
+/// The whole rule. A key for what is showing hides it, as the Win key does; a key for the other
+/// mode changes to it; anything shows the launcher when it is hidden.
+pub fn decide(ask: Ask, showing: bool, mode: Mode) -> Action {
+    let wanted = if ask == Ask::Run { Mode::Run } else { Mode::Apps };
+    match (ask, showing) {
+        (_, false) => Action::Show(wanted),
+        (Ask::Toggle, true) => Action::Hide,
+        (_, true) if mode == wanted => Action::Hide,
+        (_, true) => Action::Switch(wanted),
+    }
+}
+
 /// Whether this process is the resident launcher; if not, the resident one has been signalled
 /// and this process has nothing more to do.
 pub enum Claim {
@@ -48,6 +93,8 @@ pub enum Claim {
 /// The resident launcher's end of the signal.
 pub struct Instance {
     event: HANDLE,
+    /// The run and search events, in `Ask` order after `event`.
+    modes: [HANDLE; 2],
     /// Keeps the mutex alive for as long as the process runs.
     _mutex: HANDLE,
 }
@@ -61,6 +108,10 @@ pub struct Shared {
     shown: AtomicU32,
     /// Whether the panel is up, as this launcher last set it.
     showing: AtomicBool,
+    /// The mode asked for (`Mode` as a number), and how many times it was set, so the window
+    /// notices each.
+    mode: AtomicU8,
+    mode_set: AtomicU32,
 }
 
 impl Shared {
@@ -86,6 +137,24 @@ impl Shared {
         self.showing.store(true, Ordering::Release);
         self.shown.fetch_add(1, Ordering::AcqRel);
     }
+
+    pub fn mode(&self) -> Mode {
+        if self.mode.load(Ordering::Acquire) == Mode::Run as u8 {
+            Mode::Run
+        } else {
+            Mode::Apps
+        }
+    }
+
+    /// Ask the window for a mode (it was summoned in one, or the window changes it itself).
+    pub fn set_mode(&self, mode: Mode) {
+        self.mode.store(mode as u8, Ordering::Release);
+        self.mode_set.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn mode_set_count(&self) -> u32 {
+        self.mode_set.load(Ordering::Acquire)
+    }
 }
 
 /// A kernel object's name. `SHELLMAN_INSTANCE` is added to it, so a test build can run next to the
@@ -95,18 +164,16 @@ fn name(what: &str) -> HSTRING {
     HSTRING::from(format!("Local\\shellman-launcher-{what}{instance}"))
 }
 
-/// Become the resident launcher, or signal the one that is. Both sides create the event before
-/// the mutex, so whichever order two starts interleave in, the one that loses the mutex finds
-/// the event.
-pub fn claim(background: bool) -> Claim {
+/// Become the resident launcher, or signal the one that is (for `ask`). Both sides create the
+/// events before the mutex, so whichever order two starts interleave in, the one that loses the
+/// mutex finds them.
+pub fn claim(background: bool, ask: Ask) -> Claim {
     unsafe {
         let Ok(event) = CreateEventW(None, false, false, &name("summon")) else {
             // Cannot coordinate; run on our own rather than not at all.
-            return Claim::Resident(Instance {
-                event: HANDLE::default(),
-                _mutex: HANDLE::default(),
-            });
+            return Claim::Resident(Instance::detached());
         };
+        let modes = ["run", "search"].map(|m| CreateEventW(None, false, false, &name(m)).unwrap_or_default());
         let mutex = CreateMutexW(None, false, &name("resident"));
         let taken = mutex.is_ok() && GetLastError() == ERROR_ALREADY_EXISTS;
         if taken {
@@ -115,23 +182,34 @@ pub fn claim(background: bool) -> Claim {
             // signal (which would pop the panel open).
             if !background {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
-                let _ = SetEvent(event);
+                let _ = SetEvent(match ask {
+                    Ask::Toggle => event,
+                    Ask::Run => modes[0],
+                    Ask::Search => modes[1],
+                });
             }
             return Claim::Signalled;
         }
         Claim::Resident(Instance {
             event,
+            modes,
             _mutex: mutex.unwrap_or_default(),
         })
     }
 }
 
 impl Instance {
-    /// Show the window now, as if the launcher had been run again.
-    pub fn summon(&self) {
-        if !self.event.is_invalid() {
+    /// Show the window now, as if the launcher had been run again (with `--run` or `--search`
+    /// for those).
+    pub fn summon(&self, ask: Ask) {
+        let event = match ask {
+            Ask::Toggle => self.event,
+            Ask::Run => self.modes[0],
+            Ask::Search => self.modes[1],
+        };
+        if !event.is_invalid() {
             unsafe {
-                let _ = SetEvent(self.event);
+                let _ = SetEvent(event);
             }
         }
     }
@@ -142,23 +220,35 @@ impl Instance {
         if self.event.is_invalid() {
             return;
         }
-        let event = self.event.0 as isize;
+        // Raw handles are not `Send`: carried across as numbers.
+        let events: Vec<isize> =
+            std::iter::once(self.event).chain(self.modes).filter(|e| !e.is_invalid()).map(|e| e.0 as isize).collect();
+        let asks: Vec<Ask> = [(self.event, Ask::Toggle), (self.modes[0], Ask::Run), (self.modes[1], Ask::Search)]
+            .into_iter()
+            .filter(|(e, _)| !e.is_invalid())
+            .map(|(_, a)| a)
+            .collect();
         std::thread::spawn(move || {
-            let event = HANDLE(event as *mut _);
+            let events: Vec<HANDLE> = events.into_iter().map(|e| HANDLE(e as *mut _)).collect();
             let hwnd = HWND(hwnd as *mut _);
-            // The event wakes this thread, so nothing polls while the launcher is hidden.
-            while unsafe { WaitForSingleObject(event, INFINITE) }.0 == 0 {
+            // The events wake this thread, so nothing polls while the launcher is hidden.
+            loop {
+                let which = unsafe { WaitForMultipleObjects(&events, false, INFINITE) }.0 as usize;
+                let Some(&ask) = asks.get(which) else { return };
                 shellman_core::timing::mark_mem("summon received");
-                // Toggle on what this launcher last did, not on `IsWindowVisible`: out of sight,
-                // the window is cloaked, which `IsWindowVisible` does not see.
-                if shared.showing.load(Ordering::Acquire) {
-                    shared.hide_requested.store(true, Ordering::Release);
-                } else {
-                    // Count the showing first: a frame run by the show itself must already know.
-                    shared.showing.store(true, Ordering::Release);
-                    shared.shown.fetch_add(1, Ordering::AcqRel);
-                    show(hwnd);
-                    shellman_core::timing::mark("window shown");
+                // Decided on what this launcher last did, not on `IsWindowVisible`: out of
+                // sight, the window is cloaked, which `IsWindowVisible` does not see.
+                match decide(ask, shared.showing.load(Ordering::Acquire), shared.mode()) {
+                    Action::Hide => shared.hide_requested.store(true, Ordering::Release),
+                    Action::Switch(mode) => shared.set_mode(mode),
+                    Action::Show(mode) => {
+                        shared.set_mode(mode);
+                        // Count the showing first: a frame run by the show itself must already know.
+                        shared.showing.store(true, Ordering::Release);
+                        shared.shown.fetch_add(1, Ordering::AcqRel);
+                        show(hwnd);
+                        shellman_core::timing::mark("window shown");
+                    }
                 }
                 wake.wake();
             }
@@ -168,7 +258,7 @@ impl Instance {
     /// No instance at all: for the preview, which must not claim the single instance or answer
     /// summons meant for the real launcher.
     pub fn detached() -> Self {
-        Self { event: HANDLE::default(), _mutex: HANDLE::default() }
+        Self { event: HANDLE::default(), modes: [HANDLE::default(); 2], _mutex: HANDLE::default() }
     }
 }
 
@@ -361,6 +451,23 @@ mod tests {
 
     fn inside(work: RECT, r: (i32, i32, i32, i32)) -> bool {
         r.0 >= work.left && r.1 >= work.top && r.0 + r.2 <= work.right && r.1 + r.3 <= work.bottom
+    }
+
+    #[test]
+    fn summons_show_hide_or_change_the_mode() {
+        use Action::*;
+        // Hidden: anything shows it, in its mode.
+        assert_eq!(decide(Ask::Toggle, false, Mode::Run), Show(Mode::Apps));
+        assert_eq!(decide(Ask::Run, false, Mode::Apps), Show(Mode::Run));
+        assert_eq!(decide(Ask::Search, false, Mode::Run), Show(Mode::Apps));
+        // Showing: the Win key hides it whatever it shows.
+        assert_eq!(decide(Ask::Toggle, true, Mode::Run), Hide);
+        assert_eq!(decide(Ask::Toggle, true, Mode::Apps), Hide);
+        // Win+R and Win+S hide their own mode and change from the other.
+        assert_eq!(decide(Ask::Run, true, Mode::Run), Hide);
+        assert_eq!(decide(Ask::Run, true, Mode::Apps), Switch(Mode::Run));
+        assert_eq!(decide(Ask::Search, true, Mode::Apps), Hide);
+        assert_eq!(decide(Ask::Search, true, Mode::Run), Switch(Mode::Apps));
     }
 
     #[test]
