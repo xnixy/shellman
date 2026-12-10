@@ -185,6 +185,10 @@ unsafe extern "system" fn whole_client_proc(
     use windows::Win32::Foundation::LRESULT;
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{WM_NCCALCSIZE, WM_NCDESTROY};
+    // A shell surface is never left minimized ("minimize all" included).
+    if let Some(result) = shellman_core::stay_shown::message(hwnd.0 as isize, msg, wparam.0) {
+        return LRESULT(result);
+    }
     match msg {
         // The proposed window rectangle stays the client rectangle.
         WM_NCCALCSIZE if wparam.0 != 0 => LRESULT(0),
