@@ -45,7 +45,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsIconic, PostMessageW, SetForegroundWindow, ShowWindow, SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
+    IsIconic, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE, WM_CLOSE,
 };
 
 /// Wheel movement, in points, that counts as one step through an app's windows. A notch is more
@@ -276,9 +276,8 @@ impl Dock {
             self.front.is_some_and(|f| item.windows.contains(&f) && !unsafe { IsIconic(HWND(f as *mut _)) }.as_bool());
         if in_front && item.windows.len() == 1 {
             let only = item.windows[0];
-            crate::place::soon(move || unsafe {
-                let _ = ShowWindow(HWND(only as *mut _), SW_MINIMIZE);
-            });
+            // One of shellman's own apps sinks away first (`motion`); any other at once.
+            crate::place::soon(move || shellman_gpui::motion::minimise(only));
         } else if let Some(w) = items::cycle_target(&item.windows, self.front, 1) {
             Self::show_window(w);
         }

@@ -163,6 +163,8 @@ pub struct Launcher {
     shown_at: Instant,
     /// Emptied after it faded away: parked once that frame is drawn (see `summon::park`).
     park_after_frame: bool,
+    /// Hidden, and not yet emptied (that waits until it has faded away).
+    unclean: bool,
     /// The right-click menu, what it is for, and that row's facts: on their way, then here.
     menu: Option<Menu<Pick>>,
     menu_for: Option<Item>,
@@ -300,6 +302,7 @@ impl Launcher {
             had_focus: false,
             shown_at: Instant::now(),
             park_after_frame: false,
+            unclean: false,
             menu: None,
             menu_for: None,
             facts_rx: None,
@@ -614,6 +617,7 @@ impl Launcher {
         self.pressed = None;
         self.pressed_right = None;
         self.icons.cancel_pending();
+        self.unclean = true;
         // The rest once it has faded away, unless it was summoned again meanwhile; parked once
         // that is drawn.
         motion::after_leave(cx, motion::PANEL, |this, cx| {
@@ -626,6 +630,7 @@ impl Launcher {
 
     /// The search and the scroll back to their start.
     fn clear(&mut self, cx: &mut Context<Self>) {
+        self.unclean = false;
         self.query.clear();
         self.field.update(cx, |f, cx| f.set_text("", cx));
         self.items.clear();
@@ -778,6 +783,11 @@ impl Launcher {
 
     /// Notice a new showing, and hide when focus is lost after having had it.
     fn follow_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Summoned again while still fading away: it starts empty all the same, before it takes
+        // in the mode it was summoned for.
+        if self.unclean && self.shared.shown_count() != self.seen_shown {
+            self.clear(cx);
+        }
         self.follow_mode(cx);
         let shown = self.shared.shown_count();
         if shown != self.seen_shown {

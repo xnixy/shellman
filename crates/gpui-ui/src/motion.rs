@@ -40,17 +40,18 @@ use std::collections::HashMap;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{w, BOOL};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_TRANSITIONS_FORCEDISABLED,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetPropW, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    RegisterWindowMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SystemParametersInfoW,
-    GWL_EXSTYLE, LWA_ALPHA, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_NCDESTROY, WS_EX_LAYERED,
+    GetPropW, GetWindowLongPtrW, GetWindowRect, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
+    PostMessageW, RegisterWindowMessageW, RemovePropW, SetLayeredWindowAttributes, SetPropW, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, LWA_ALPHA, SC_MINIMIZE,
+    SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_NCDESTROY, WM_SYSCOMMAND, WS_EX_LAYERED,
 };
 
 /// Where a window comes from as it arrives, and goes back to as it leaves.
@@ -139,7 +140,7 @@ pub fn sync_gpui(cx: &mut gpui::App) {
 
 /// How long after a leave's end [`after_leave`] waits: a frame or two, for the window to be out of
 /// sight (its `then` runs on the window's thread once the motion thread says it has left).
-const LEAVE_SETTLED: Duration = Duration::from_millis(40);
+pub(crate) const LEAVE_SETTLED: Duration = Duration::from_millis(40);
 
 /// Runs `f` once a surface leaving with `motion` is out of sight (at once, on GPUI's next turn,
 /// with motion off): for what a view resets when it hides (its search text, open menus), which
@@ -192,11 +193,32 @@ pub fn prepare(hwnd: isize, app: bool) {
         if app {
             let off = BOOL(1);
             let _ = DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, (&raw const off).cast(), 4);
+            // Found by other processes (the dock), which minimise it through its own window.
+            let _ = SetPropW(h, APP_PROP, Some(HANDLE(1 as *mut _)));
         }
         let _ = SetWindowSubclass(h, Some(motion_proc), SUBCLASS, 0);
     }
     let mut tracks = engine().tracks.lock().unwrap_or_else(|e| e.into_inner());
     tracks.entry(hwnd).or_insert_with(|| Track { p: 1.0, ..Default::default() }).prepared = true;
+}
+
+/// The property on an app window made ready by [`prepare`].
+const APP_PROP: windows::core::PCWSTR = w!("ShellmanMotionApp");
+
+/// Minimises any window, from any process. One of shellman's own app windows is asked through
+/// its window menu's command, so it sinks away first (DWM's own animation is off for it, see
+/// [`prepare`]); any other, or one that does not answer, is minimised at once, as before, with
+/// whatever animation Windows gives it.
+pub fn minimise(hwnd: isize) {
+    let h = HWND(hwnd as *mut _);
+    unsafe {
+        let ours = !GetPropW(h, APP_PROP).is_invalid();
+        if ours && !IsHungAppWindow(h).as_bool() {
+            let _ = PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
+        } else {
+            let _ = ShowWindow(h, SW_MINIMIZE);
+        }
+    }
 }
 
 /// Whether `hwnd` was made ready by [`prepare`] (and so stays layered).
@@ -638,6 +660,7 @@ unsafe extern "system" fn motion_proc(
     }
     if msg == WM_NCDESTROY {
         engine().tracks.lock().unwrap_or_else(|e| e.into_inner()).remove(&(hwnd.0 as isize));
+        let _ = unsafe { RemovePropW(hwnd, APP_PROP) };
         let _ = unsafe { RemoveWindowSubclass(hwnd, Some(motion_proc), id) };
     }
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }

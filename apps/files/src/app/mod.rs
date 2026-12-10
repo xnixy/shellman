@@ -1052,7 +1052,8 @@ impl FilesView {
     fn flush_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.app.close_requested {
             self.app.close_requested = false;
-            window.remove_window();
+            // It sinks and fades away first, as its close button makes it.
+            shellman_gpui::window::remove_moving(window, cx);
             return;
         }
 

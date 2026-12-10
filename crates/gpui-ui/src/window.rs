@@ -60,6 +60,27 @@ pub fn win32_hwnd(window: &Window) -> Option<isize> {
     }
 }
 
+/// Closes `window` once it has sunk and faded away (`motion`), as its close button does, but
+/// without asking the app again: for an app that has already decided to close (a pick made, a
+/// close command), where it would call [`Window::remove_window`], which this ends with. With
+/// motion off, or the window not showing, it is removed at once.
+pub fn remove_moving(window: &mut Window, cx: &mut App) {
+    let Some(hwnd) = win32_hwnd(window).filter(|&h| moves(HWND(h as *mut _))) else {
+        window.remove_window();
+        return;
+    };
+    let m = motion_for(hwnd, crate::motion::WINDOW);
+    // Once it has left it stays out of sight (rather than back at full opacity) until it goes.
+    crate::motion::conceal(hwnd, m, move || crate::motion::hold(hwnd));
+    let handle = gpui::Window::window_handle(window);
+    let wait = m.leave + crate::motion::LEAVE_SETTLED;
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(wait).await;
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+    })
+    .detach();
+}
+
 /// Updates the caption bar height (in logical px) and whether the entire header left of the
 /// caption buttons acts as `HTCAPTION` drag chrome.
 pub fn set_frame_config(hwnd: isize, caption_h: f32, full_titlebar_drag: bool) {
