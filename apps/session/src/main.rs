@@ -13,6 +13,7 @@ mod fallback;
 mod find;
 mod leftovers;
 mod log;
+mod netdrives;
 mod policy;
 mod proc;
 mod ready;
@@ -75,6 +76,8 @@ fn main() {
         startup::start(fleet.adopted());
     }
     if !test {
+        // Explorer does this when it starts; with shellman as the shell nobody else does.
+        netdrives::start(startup::is_elevated());
         warm::start();
         autoupdate::start(Instant::now());
     }
