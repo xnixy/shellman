@@ -4,6 +4,7 @@
 
 mod find;
 mod input;
+mod menu;
 mod pointer;
 mod script;
 mod strip;
@@ -24,7 +25,7 @@ use crate::splits::{self, Axis, Dir, Panes};
 use crate::stats::Stats;
 use crate::tabs::Tabs;
 use gpui::{
-    canvas, deferred, div, px, App, AppContext, Bounds, Context, Entity, FocusHandle,
+    canvas, deferred, div, px, App, AppContext, Bounds, Context, DispatchPhase, Entity, FocusHandle,
     Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollEvent, SharedString,
     StatefulInteractiveElement, Styled, Window,
@@ -641,12 +642,17 @@ impl TerminalApp {
         if let Some(p) = self.placed.get(focus) {
             self.grid = p.grid;
         }
+        // The last paint's time and shaping, which only the paint knew.
+        let painted = self.slots.iter().fold((Duration::ZERO, 0), |(d, n), s| {
+            let c = s.cache.borrow();
+            (d + c.painted, n + c.shaped)
+        });
         let started = Instant::now();
         let mut rows = 0;
         for i in 0..n.min(self.slots.len()) {
             rows += self.redraw_if_changed(i);
         }
-        self.stats.frame(None, started.elapsed(), rows);
+        self.stats.frame(Some(painted), started.elapsed(), rows);
     }
 
     fn step_find(&mut self, changed: bool, go: Option<bool>) -> bool {
@@ -683,9 +689,22 @@ impl TerminalApp {
                 self.find.query = q;
                 self.find.changed_by_script();
             }
+            script::Step::Select(all) => self.tabs.current().pane().session.with_term_mut(|t| {
+                if all {
+                    crate::select::all(t);
+                } else {
+                    t.selection = None;
+                }
+            }),
+            script::Step::Menu => self.pointer.menu_at = Some(self.grid.center()),
         }
         self.next_script_at = (!self.script.is_empty()).then(|| Instant::now() + Duration::from_millis(300));
         true
+    }
+
+    /// Where the panes are laid out: the body, less a margin when there are several.
+    fn room(&self) -> Rect {
+        if self.tabs.current().panes.len() > 1 { self.body_rect.shrink(MARGIN) } else { self.body_rect }
     }
 
     /// The renderers' cell size and font metrics (all alike).
@@ -796,17 +815,10 @@ impl TerminalView {
         if self.app.run_script() {
             redraw = true;
         }
-        // Check blink timer or find recount due.
-        let blink_due = self
-            .app
-            .slots
-            .first()
-            .and_then(|s| self.app.view.blink_phase(s.frame.borrow().blinking).1)
-            .is_some_and(|_| self.app.focused);
-        let pane = self.app.tabs.current().pane();
-        let seq = pane.session.output_seq();
-        let shown_dirty = pane.session.mode();
-        let _ = shown_dirty;
+        // The cursor's blink: a frame only when its phase changes, not every tick while it
+        // blinks (which drew the whole window sixty times a second).
+        let blink_due = self.app.focused && self.app.blink_due();
+        let seq = self.app.tabs.current().pane().session.output_seq();
         if self.app.find.open && self.app.find.recount_due(seq).is_some_and(|d| d.is_zero()) {
             if self.app.step_find(false, None) {
                 redraw = true;
@@ -1050,6 +1062,11 @@ impl Render for TerminalView {
 
         self.app.gate_keys(find_focused);
         self.app.layout_panes(viewport, ppp);
+        // A right-click (or the preview script) asked for the context menu: it opens once this
+        // frame is done, since it makes or updates the menu's own window.
+        if let Some(at) = self.app.pointer.menu_at.take() {
+            cx.defer_in(window, move |this, window, cx| this.open_context_menu(at, window, cx));
+        }
 
         let p = self.palette;
         let several = self.app.placed.len() > 1;
@@ -1066,7 +1083,7 @@ impl Render for TerminalView {
                     this.focus_handle.focus(window, cx);
                     this.app.chrome_focus = false;
                     let scale = window.scale_factor().max(1.0);
-                    if this.app.on_mouse_down(event, scale, cx) {
+                    if this.app.on_mouse_down(event, scale) {
                         cx.notify();
                     }
                 }),
@@ -1075,19 +1092,14 @@ impl Render for TerminalView {
                 MouseButton::Right,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     let scale = window.scale_factor().max(1.0);
-                    if this.app.on_mouse_down(event, scale, cx) {
+                    if this.app.on_mouse_down(event, scale) {
                         cx.notify();
                     }
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 let scale = window.scale_factor().max(1.0);
-                let body = this.app.body_rect;
-                let room = if this.app.tabs.current().panes.len() > 1 {
-                    body.shrink(MARGIN)
-                } else {
-                    body
-                };
+                let room = this.app.room();
                 if this.app.on_mouse_move(event, scale, room) {
                     cx.notify();
                 }
@@ -1236,7 +1248,60 @@ impl Render for TerminalView {
         if let Some(menu) = profile_menu {
             root = root.child(menu);
         }
+        // While a button is held on the grid (a selection, a divider), the moves and the release
+        // away from it are the grid's too: past its top or bottom is how a selection reaches the
+        // scrollback. GPUI hands an element's own listeners only what happens over it.
+        if self.app.pointer.pressed() || self.app.dragging.is_some() {
+            let held = cx.entity().downgrade();
+            root = root.child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        let view = held.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble {
+                                let _ = view.update(cx, |this, cx| this.held_move(event, cx));
+                            }
+                        });
+                        let view = held.clone();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble {
+                                let _ = view.update(cx, |this, cx| this.held_up(event, cx));
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_0(),
+            );
+        }
         root
+    }
+}
+
+impl TerminalView {
+    /// A move away from the panes while a button is held on them (over them, the body's own
+    /// listener has it).
+    fn held_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let at = pos2(f32::from(event.position.x), f32::from(event.position.y));
+        if self.app.body_rect.contains(at) {
+            return;
+        }
+        let room = self.app.room();
+        if self.app.on_mouse_move(event, self.last_scale, room) {
+            cx.notify();
+        }
+    }
+
+    /// A release away from the panes, ending a press made on them.
+    fn held_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        let at = pos2(f32::from(event.position.x), f32::from(event.position.y));
+        if self.app.body_rect.contains(at) {
+            return;
+        }
+        if self.app.on_mouse_up(event, self.last_scale, cx) {
+            cx.notify();
+        }
     }
 }
 
