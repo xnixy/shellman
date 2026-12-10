@@ -13,6 +13,8 @@ mod keys;
 mod notifykey;
 mod layout;
 mod panel;
+mod runkey;
+mod searchkey;
 mod select;
 mod shape;
 mod snipkey;

@@ -2,7 +2,8 @@
 //!
 //! One background thread waits on a Win32 change notification per watched folder, plus a wake
 //! event that `set_dirs` and `Drop` signal. Notifications carry no file names, which suits the
-//! app: any change just re-lists the folder.
+//! app: any change just re-lists the folder. A watcher made with [`Watcher::notify_tree`] also
+//! hears of changes anywhere below each folder, and reports the folder it was given.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -46,6 +47,8 @@ struct Shared {
     ready: Mutex<Vec<PathBuf>>,
     stop: AtomicBool,
     quiet: Duration,
+    /// Changes below the folders count too.
+    subtree: bool,
 }
 
 pub struct Watcher {
@@ -77,12 +80,23 @@ impl Watcher {
         Self::with_notify(QUICK, on_change)
     }
 
+    /// [`Watcher::notify`] for whole folder trees: a change anywhere below a watched folder
+    /// reports that folder (for an index of the files in it, say).
+    pub fn notify_tree(on_change: impl Fn() + Send + 'static) -> Self {
+        Self::build(QUIET, true, on_change)
+    }
+
     fn with_notify(quiet: Duration, on_change: impl Fn() + Send + 'static) -> Self {
+        Self::build(quiet, false, on_change)
+    }
+
+    fn build(quiet: Duration, subtree: bool, on_change: impl Fn() + Send + 'static) -> Self {
         let shared = Arc::new(Shared {
             dirs: Mutex::new(Vec::new()),
             ready: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
             quiet,
+            subtree,
         });
         // Manual reset: it stays signaled until the thread has seen it, so a `set_dirs` that lands
         // while the thread is busy is not lost.
@@ -133,7 +147,7 @@ impl Drop for Watcher {
 }
 
 /// Start notifications for each folder, skipping those that cannot be watched (gone, no access).
-fn open_all(dirs: &[PathBuf]) -> Vec<(PathBuf, HANDLE)> {
+fn open_all(dirs: &[PathBuf], subtree: bool) -> Vec<(PathBuf, HANDLE)> {
     let filter = FILE_NOTIFY_CHANGE_FILE_NAME
         | FILE_NOTIFY_CHANGE_DIR_NAME
         | FILE_NOTIFY_CHANGE_SIZE
@@ -145,7 +159,7 @@ fn open_all(dirs: &[PathBuf]) -> Vec<(PathBuf, HANDLE)> {
             break;
         }
         let wide: Vec<u16> = dir.as_os_str().encode_wide_nul();
-        if let Ok(h) = unsafe { FindFirstChangeNotificationW(PCWSTR(wide.as_ptr()), false, filter) }
+        if let Ok(h) = unsafe { FindFirstChangeNotificationW(PCWSTR(wide.as_ptr()), subtree, filter) }
         {
             out.push((dir.clone(), h));
         }
@@ -186,7 +200,7 @@ fn run(shared: &Shared, wake: Wake, on_change: &dyn Fn()) {
             }
             close_all(&mut watches);
             let dirs = shared.dirs.lock().unwrap().clone();
-            watches = open_all(&dirs);
+            watches = open_all(&dirs, shared.subtree);
             pending.retain(|d, _| watches.iter().any(|(w, _)| w == d));
         }
         let timeout = pending
@@ -261,6 +275,19 @@ mod tests {
         assert!(wait_for(&w, &dir, 2), "change not reported");
         // Quiet now: nothing more to report.
         assert!(!wait_for(&w, &dir, 1));
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tree_watch_reports_its_folder_for_a_change_below() {
+        let dir = std::env::temp_dir().join(format!("shellman-watch-tree-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a").join("b")).unwrap();
+        let w = Watcher::notify_tree(|| {});
+        w.set_dirs(vec![dir.clone()]);
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::write(dir.join("a").join("b").join("deep.txt"), b"hi").unwrap();
+        assert!(wait_for(&w, &dir, 2), "change below not reported");
         drop(w);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -13,8 +13,8 @@ accent color, fast.
 | --- | --- | --- |
 | `apps/files` | File Explorer windows | working: tabs, list/grid, thumbnails, shell menu, auto-refresh, Ctrl+H hides or shows hidden files, the Recycle Bin as a place (`--recycle-bin`). No settings UI |
 | `apps/bar` | taskbar, tray, clock, Start button (as a top bar and a dock) | working: a top bar and a dock on every monitor, tray, pins (helper-process apps such as Steam included), Win+1-9, fullscreen step-aside, hover previews |
-| `apps/launcher` | Start menu and search | working: Spotlight-style panel, app grid, ranked search, most used, the Win key (through the switcher's hook) |
-| `apps/switcher` | Alt+Tab; its hook also takes Win, Win+Tab, Win+N, Win+V, Ctrl+Shift+Esc | working: Alt+Tab with live previews |
+| `apps/launcher` | Start menu and search | working: Spotlight-style panel, app grid, ranked search, most used, the Win key (through the switcher's hook), a run box (Win+R), files and folders in the search (Win+S) |
+| `apps/switcher` | Alt+Tab; its hook also takes Win, Win+Tab, Win+N, Win+V, Win+R, Win+S, Ctrl+Shift+Esc | working: Alt+Tab with live previews |
 | `apps/taskview` | Task View (Win+Tab) | working: every window as a live preview over the monitor in front, keyboard and mouse, close from the tile |
 | `apps/clipboard` | clipboard history (Win+V) | working: text (with its HTML and RTF), pictures and file lists, pins, search, paste into the app in front, Settings › Clipboard |
 | `apps/desktop` | wallpaper window | working: wallpaper per monitor; keeps Windows' modern-app host running; hands a right-click to the shelf |
@@ -584,13 +584,68 @@ Rule: **the top bar is the system, the dock is apps.** Both are windows of one p
 - Not seen yet: the prompt itself from an unelevated shellman (built and tested from an elevated
   console, where no prompt shows).
 
+### Run (Win+R) and search (Win+S) (10 Dec)
+
+- Keys: the switcher's hook, only while shellman is the shell (`runkey`, `searchkey`, made like
+  `notifykey`). They signal `Local\shellman-launcher-run` / `-search` (`core::summon::launcher_run`,
+  `launcher_search`), or start the launcher with `--run` / `--search` when it is not running.
+  Win+Shift+S stays the snip's. The launcher has two modes: the key of the mode that shows hides
+  it, the other key changes the mode in place, and a Win tap still toggles.
+- Run mode (`apps/launcher/src/run`), as Windows' Run box: the line, with `%VAR%` expanded, is a
+  link (anything with a scheme of two letters or more: URLs, `shell:`, `ms-settings:`, `mailto:`;
+  `www.` gets `https://`) or a program with arguments. An unquoted path with spaces is tried from
+  the longest reading down (`C:\Program Files\x\y.exe -a`). A bare name is found as Windows finds
+  it: App Paths (user, then machine), a folder in the home folder, then the home folder,
+  System32, Windows and PATH, with PATHEXT. Folders, and `shell:` places that are folders on
+  disk, open in Files; the rest goes through ShellExecuteEx without UI, so a failure comes back
+  as a code and is said under the line in the panel ("Nothing called “x” was found…", no app for
+  a link), never in a dialog. Ctrl+Shift+Enter runs it as administrator (`admin::runas`; saying
+  no at the prompt is not an error). Programs start in the home folder.
+- Completion as you type: up to 6 earlier commands (those starting with the text first, then
+  those containing it) and up to 12 entries of the folder being typed, read on a worker; Tab
+  completes the selected row. History: `launcher-run.json` in the config folder, newest first,
+  50 kept, each once (case ignored), written only for a command that started.
+- Search: files and folders by name join the results after the apps (at most 12, in the room
+  left), from two characters. Every word must be in the name; scored as apps are (whole, start,
+  word start, inside), on the name and on the name without its extension; ties go to recent
+  items, then newer, then shorter. A file opens with its default app, a folder in Files.
+  Right-click: Open, Run as administrator (programs), Open file location (Files `--select`),
+  Copy path.
+- The index (`apps/launcher/src/files`): Desktop, Documents, Downloads, Pictures, Music, Videos,
+  the folders chosen in Settings, and the targets of Recent items outside them. Read on a
+  background-priority thread at start (here 18,830 entries in six folders, published about
+  0.25 s after the thread starts); at most 100,000 entries, 16 deep; hidden and system entries,
+  dot-names, `node_modules`, `.git` and the like skipped; cloud placeholders (iCloud Photos,
+  OneDrive) followed, links not. Kept current by subtree change notifications
+  (`watch::notify_tree`), each folder read again at most every 3 s, and published whole, so the
+  window searches it on the UI thread without waiting. The window ranks again only when a new
+  state is published (`Snapshot::generation`), not on every wake.
+- Windows Search, measured against it (10 Dec, this machine): SystemIndex `LIKE '%q%'` took
+  76 to 350 ms a query (1.8 s the first); `CONTAINS` word prefixes took 14 to 20 ms but cannot
+  match inside a word. The own index takes 0.4 to 2.5 ms a query, 6.5 to 8 ms for two common
+  words ("img 2024": thousands of camera file names). So SystemIndex is not used.
+- Settings › Launcher: Run (history count, Clear) and Search (the "Files and folders" switch, a
+  row per added folder with ✕ to remove it, "Add a folder" with the folder picker). The launcher
+  follows the file.
+- Tried 10 Dec on a resident test copy (`SHELLMAN_INSTANCE`, release, `SHELLMAN_TIMING`) on the
+  third monitor, summoned through the same named events the keys signal, typed with SendInput:
+  Win+S's search found the Screenshots folder and files from "screensh"; Win+R over it changed to
+  run mode in place, with the history listed; "nosuchprog123" said so under the line;
+  `%windir%\sys` listed the folders and files there; "notepad" started Notepad, hid the panel
+  and went into the history. Event to panel presented 15 to 70 ms (the first show after start
+  the slowest, about 30 ms once warm); a keystroke to its ranked results 3 to 5 ms (the search
+  itself about 1.5 ms of it). The panel hides when another window takes the focus (someone
+  working on another monitor), as designed. Not tried yet: the keys through the real hook on the
+  live shell, which needs the installed switcher and launcher replaced for a while.
+
 ## Switcher
 
 - Own resident process. A low-level keyboard hook runs on its own thread, with pure decision
   logic.
 - Takes only Alt+Tab and Alt+Shift+Tab, plus Esc, Enter and arrows while open. Alt's release
   always passes through. While shellman is the shell, the same hook also takes Ctrl+Shift+Esc
-  (Task Manager), Win+N (notifications) and Win+1 ... 9 (the dock's pins, `dockkey`).
+  (Task Manager), Win+N (notifications), Win+R and Win+S (the launcher's run box and search,
+  `runkey`, `searchkey`) and Win+1 ... 9 (the dock's pins, `dockkey`).
 - The same hook turns a lone Win tap into the launcher while Explorer is not the shell: Win's
   press always passes, only a lone tap's release is replaced by 0xE8 and the release.
 - Hidden between uses. While Alt is held it is awake but cloaked, and it shows after 120 ms or on

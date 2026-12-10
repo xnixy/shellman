@@ -1,5 +1,7 @@
 //! The ranked result list shown while typing: icon and name per row, the selected row (the top
-//! hit at first) marked with the accent wash and an "Enter" hint, and a "Run" row last.
+//! hit at first) marked with the accent wash and an "Enter" hint. In the search, apps first, then
+//! files and folders, and a "Run" row last; in run mode, the line, then what it can be completed
+//! to (the history, the paths), and why it would not run when it did not.
 
 use crate::fade::Fade;
 use crate::icon::Look;
@@ -7,10 +9,13 @@ use gpui::{
     div, px, AnyElement, HighlightStyle, Image, IntoElement, ParentElement, Rgba, SharedString,
     Styled, StyledText, TextRun, Window,
 };
+use crate::files;
+use crate::run::{Kind, Row};
 use shellman_core::apps_index::App;
 use shellman_gpui::access::{id_of, Access, Item as AccessItem, Role};
 use shellman_gpui::icons::GpuiIcons;
 use shellman_ui::theme::{glyph, shape};
+use std::path::Path;
 use std::sync::Arc;
 
 /// The launcher's text font.
@@ -25,18 +30,33 @@ const NAME_SIZE: f32 = 15.0;
 pub enum Item {
     /// An app, by index into the list.
     App(usize),
+    /// A file or folder, by index into the file results.
+    File(usize),
     /// Run what was typed.
     Run,
+    /// A run-mode row, by index into those rows.
+    Line(usize),
 }
 
-/// The rows for a ranked list of app indices, then "Run" always last, so it is there both when
-/// nothing matches and as a deliberate choice when something does.
-pub fn items(ranked: impl Iterator<Item = usize>, query_is_empty: bool) -> Vec<Item> {
-    let mut items: Vec<Item> = ranked.map(Item::App).collect();
+/// The rows for a ranked list of app indices and `files` file results, then "Run" always last,
+/// so it is there both when nothing matches and as a deliberate choice when something does.
+pub fn items(ranked: impl Iterator<Item = usize>, files: usize, query_is_empty: bool) -> Vec<Item> {
+    let mut items: Vec<Item> = ranked.map(Item::App).chain((0..files).map(Item::File)).collect();
     if !query_is_empty {
         items.push(Item::Run);
     }
     items
+}
+
+/// What the rows are made from.
+pub struct Sources<'a> {
+    pub apps: &'a [App],
+    pub files: &'a [files::Hit],
+    pub lines: &'a [Row],
+    /// Why the line did not run, shown under it.
+    pub error: Option<&'a str>,
+    /// The user's folder, shown as `~` in a file's place.
+    pub home: &'a Path,
 }
 
 /// What one frame of the list shows: where it is, how far it is scrolled, what is selected and
@@ -68,7 +88,7 @@ pub fn height(len: usize) -> f32 {
 /// Draw the rows in view, and describe them to a screen reader.
 pub fn show(
     items: &[Item],
-    apps: &[App],
+    src: &Sources<'_>,
     view: &View<'_>,
     icons: &mut GpuiIcons,
     look: &Look,
@@ -84,15 +104,16 @@ pub fn show(
         // The search field keeps the keyboard; arrows move the selection, which a screen reader
         // sees as this row's selected state.
         access.item(
-            AccessItem::new(id_of(("result", i)), [ox + rect[0], oy + rect[1], rect[2], rect[3]], Role::ListItem, spoken(item, apps, view.query))
+            AccessItem::new(id_of(("result", i)), [ox + rect[0], oy + rect[1], rect[2], rect[3]], Role::ListItem, spoken(item, src, view.query))
                 .selected(selected),
         );
         let image = match item {
-            Item::App(index) => apps.get(index).and_then(|a| crate::icon::image(a, icons, look)),
-            Item::Run => None,
+            Item::App(index) => src.apps.get(index).and_then(|a| crate::icon::image(a, icons, look)),
+            Item::File(index) => src.files.get(index).and_then(|f| icons.get(&f.path, true)),
+            Item::Run | Item::Line(_) => None,
         };
         let hovered = view.hovered == Some(i);
-        let make = || row(item, apps, image.clone(), view, selected, hovered, look);
+        let make = || row(item, src, image.clone(), view, selected, hovered, look);
         view.fade.place(rect, &make, &mut out);
     }
     out
@@ -101,7 +122,7 @@ pub fn show(
 /// One row, filling its box.
 fn row(
     item: Item,
-    apps: &[App],
+    src: &Sources<'_>,
     image: Option<Arc<Image>>,
     view: &View<'_>,
     selected: bool,
@@ -134,20 +155,42 @@ fn row(
     };
     let name_x = 14.0 + ICON + 14.0;
     let name_w = (width - 14.0 - hint_w - name_x).max(1.0);
-    let (icon, title, kind) = match item {
+    // The line under the name, and whether it says what went wrong.
+    let (icon, title, kind, wrong): (AnyElement, StyledText, String, bool) = match item {
         Item::App(index) => {
-            let Some(app) = apps.get(index) else { return div().into_any_element() };
+            let Some(app) = src.apps.get(index) else { return div().into_any_element() };
             (
                 crate::icon::element(app, image, ICON, look),
                 name(&app.name, app.alias().as_deref(), Some(view.query), ink, p.high_contrast),
-                kind_of(app),
+                kind_of(app).to_owned(),
+                false,
+            )
+        }
+        Item::File(index) => {
+            let Some(f) = src.files.get(index) else { return div().into_any_element() };
+            (
+                crate::icon::file_element(image, f.folder, ICON, look),
+                name(&f.name, None, Some(view.query), ink, p.high_contrast),
+                file_line(f, src.home),
+                false,
             )
         }
         Item::Run => (
             crate::icon::glyph_plate(ICON, glyph::OPEN_EXTERNAL, p),
             name(&format!("Run \"{}\"", view.query.trim()), None, None, ink, p.high_contrast),
-            "Run this command",
+            "Run this command".to_owned(),
+            false,
         ),
+        Item::Line(index) => {
+            let Some(line) = src.lines.get(index) else { return div().into_any_element() };
+            let error = src.error.filter(|_| line.kind == Kind::Typed);
+            (
+                crate::icon::glyph_plate(ICON, if error.is_some() { WARNING } else { line_glyph(line.kind) }, p),
+                name(&line.text, None, None, ink, p.high_contrast),
+                error.map_or_else(|| line_kind(line.kind).to_owned(), str::to_owned),
+                error.is_some(),
+            )
+        }
     };
     // The name sits a little above the middle, with what kind of thing it is beneath.
     let title = div()
@@ -172,7 +215,7 @@ fn row(
         .items_center()
         .text_size(px(11.5))
         .line_height(px(16.0))
-        .text_color(p.muted)
+        .text_color(if wrong { p.danger_text } else { p.muted })
         .child(div().truncate().child(kind));
     let mut el = div().size_full().relative().child(back).child(icon_box.child(icon)).child(title).child(sub);
     if selected {
@@ -211,11 +254,45 @@ fn kind_of(app: &App) -> &'static str {
     }
 }
 
+/// The "Warning" glyph, for a line that did not run.
+const WARNING: char = '\u{E7BA}';
+/// The "History" glyph, for a command run before.
+const HISTORY: char = '\u{E81C}';
+
+fn line_glyph(kind: Kind) -> char {
+    match kind {
+        Kind::Typed => glyph::APP,
+        Kind::History => HISTORY,
+        Kind::Folder => glyph::FOLDER,
+        Kind::File => glyph::FILE,
+    }
+}
+
+fn line_kind(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Typed => "Run this command",
+        Kind::History => "Run before",
+        Kind::Folder => "Folder",
+        Kind::File => "File",
+    }
+}
+
+/// The line under a file's name: what it is, and where.
+fn file_line(f: &files::Hit, home: &Path) -> String {
+    let what = if f.folder { "Folder" } else { "File" };
+    format!("{what} in {}", files::place(&f.path, home))
+}
+
 /// What a screen reader reads for a row: the name and the line under it.
-pub fn spoken(item: Item, apps: &[App], query: &str) -> String {
+pub fn spoken(item: Item, src: &Sources<'_>, query: &str) -> String {
     match item {
-        Item::App(index) => apps.get(index).map_or_else(String::new, |a| format!("{}, {}", a.name, kind_of(a))),
+        Item::App(index) => src.apps.get(index).map_or_else(String::new, |a| format!("{}, {}", a.name, kind_of(a))),
+        Item::File(index) => src.files.get(index).map_or_else(String::new, |f| format!("{}, {}", f.name, file_line(f, src.home))),
         Item::Run => run_name(query),
+        Item::Line(index) => src.lines.get(index).map_or_else(String::new, |l| {
+            let under = src.error.filter(|_| l.kind == Kind::Typed).unwrap_or(line_kind(l.kind));
+            format!("{}, {under}", l.text)
+        }),
     }
 }
 
@@ -259,17 +336,39 @@ pub fn text_width(window: &Window, text: &str, size: f32) -> f32 {
 mod tests {
     use super::*;
 
+    fn none<'a>() -> Sources<'a> {
+        Sources { apps: &[], files: &[], lines: &[], error: None, home: Path::new(r"C:\Users\x") }
+    }
+
     #[test]
     fn the_run_row_says_what_it_runs() {
-        assert_eq!(spoken(Item::Run, &[], "  notepad "), "Run \"notepad\", run this command");
+        assert_eq!(spoken(Item::Run, &none(), "  notepad "), "Run \"notepad\", run this command");
         // An index past the list (a stale frame) reads as nothing rather than panicking.
-        assert_eq!(spoken(Item::App(3), &[], ""), "");
+        assert_eq!(spoken(Item::App(3), &none(), ""), "");
+        assert_eq!(spoken(Item::File(0), &none(), ""), "");
     }
 
     #[test]
     fn run_row_is_always_last() {
-        assert_eq!(items([3, 1].into_iter(), false), [Item::App(3), Item::App(1), Item::Run]);
-        assert_eq!(items(std::iter::empty(), false), [Item::Run]);
-        assert!(items(std::iter::empty(), true).is_empty());
+        assert_eq!(items([3, 1].into_iter(), 2, false), [Item::App(3), Item::App(1), Item::File(0), Item::File(1), Item::Run]);
+        assert_eq!(items(std::iter::empty(), 0, false), [Item::Run]);
+        assert!(items(std::iter::empty(), 0, true).is_empty());
+    }
+
+    #[test]
+    fn files_and_lines_say_what_and_where() {
+        let hit = files::Hit {
+            path: r"C:\Users\x\Documents\plan.md".into(),
+            name: "plan.md".into(),
+            folder: false,
+            score: 1000,
+            recent: false,
+            modified: 0,
+        };
+        let lines = [Row { text: "frob".into(), kind: Kind::Typed }, Row { text: "cmd".into(), kind: Kind::History }];
+        let src = Sources { files: std::slice::from_ref(&hit), lines: &lines, error: Some("Nothing called frob."), ..none() };
+        assert_eq!(spoken(Item::File(0), &src, ""), r"plan.md, File in ~\Documents");
+        assert_eq!(spoken(Item::Line(0), &src, ""), "frob, Nothing called frob.");
+        assert_eq!(spoken(Item::Line(1), &src, ""), "cmd, Run before");
     }
 }

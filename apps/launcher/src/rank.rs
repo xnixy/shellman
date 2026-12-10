@@ -15,8 +15,14 @@ pub struct Hit {
 const EXACT: i32 = 1000;
 const PREFIX: i32 = 800;
 const WORD_START: i32 = 600;
-const SUBSTRING: i32 = 400;
+/// The weakest plain match: below it, letters matched only in order (fuzzy).
+pub const SUBSTRING: i32 = 400;
 const FUZZY: i32 = 100;
+
+/// A query's words, lowercase, as `score` takes them.
+pub fn words(query: &str) -> Vec<Vec<char>> {
+    query.split_whitespace().map(|w| w.chars().flat_map(char::to_lowercase).collect()).collect()
+}
 
 /// Rank `names` against `query`, best first, at most `limit`. Ties go to the more used app
 /// (`uses`, one count per name, may be shorter), then to the shorter name, then list order.
@@ -70,8 +76,9 @@ pub fn rank_apps(
     hits
 }
 
-/// The name's score for all the words, or None when one of them does not match.
-fn score(name: &str, words: &[Vec<char>]) -> Option<i32> {
+/// The name's score for all the words, or None when one of them does not match. The words are
+/// lowercase (`words`).
+pub fn score(name: &str, words: &[Vec<char>]) -> Option<i32> {
     let chars: Vec<char> = name.chars().collect();
     let lower: Vec<char> = name.chars().flat_map(char::to_lowercase).collect();
     // Lowercasing can change the length for a few letters; then positions would not line up, so

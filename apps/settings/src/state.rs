@@ -9,7 +9,7 @@ use shellman_core::settings::bar::BarSettings;
 use shellman_core::settings::clipboard::ClipboardSettings;
 use shellman_core::settings::desktop::DesktopSettings;
 use shellman_core::settings::dock::DockSettings;
-use shellman_core::settings::launcher::LauncherSettings;
+use shellman_core::settings::launcher::{LauncherSettings, RunHistory};
 use shellman_core::settings::shell::ShellSettings;
 use shellman_core::system::app_name;
 use shellman_gpui::icons::GpuiIcons;
@@ -33,6 +33,10 @@ pub struct State {
     pub bar: BarSettings,
     pub launcher: LauncherSettings,
     pub clipboard: ClipboardSettings,
+    /// The launcher's run mode history (only cleared here).
+    pub run_history: RunHistory,
+    /// The Launcher page's folder picker for a folder to search, while it is open.
+    pub launcher_pick: Option<crate::pick::Pick>,
     pub shell: ShellSettings,
     pub saver: Saver,
     pub thumbs: GpuiIcons,
@@ -90,6 +94,8 @@ impl State {
             bar: BarSettings::load(),
             launcher: LauncherSettings::load(),
             clipboard: ClipboardSettings::load(),
+            run_history: RunHistory::load(),
+            launcher_pick: None,
             shell: ShellSettings::load(),
             saver: Saver::new(),
             thumbs: GpuiIcons::new(),
@@ -174,6 +180,11 @@ impl State {
         self.saver.run(move || clipboard.save());
     }
 
+    pub fn save_run_history(&self) {
+        let history = self.run_history.clone();
+        self.saver.run(move || history.save());
+    }
+
     pub fn save_shell(&self) {
         let shell = self.shell;
         self.saver.run(move || shell.save());
@@ -219,6 +230,12 @@ impl State {
         if let Ok(clipboard) = ClipboardSettings::try_load() {
             if clipboard != self.clipboard {
                 self.clipboard = clipboard;
+                changed = true;
+            }
+        }
+        if let Ok(history) = shellman_core::config::try_load::<RunHistory>(shellman_core::settings::launcher::RUN_NAME) {
+            if history != self.run_history {
+                self.run_history = history;
                 changed = true;
             }
         }

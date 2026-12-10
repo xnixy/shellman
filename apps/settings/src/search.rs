@@ -102,6 +102,8 @@ const ENTRIES: &[Entry] = &[
     e(Section::Clipboard, "Clipboard history", "copy paste keep win+v on off"),
     e(Section::Clipboard, "Keep after restarting", "save disk remember restart sign in"),
     e(Section::Clipboard, "Clear clipboard history", "delete erase forget clear all"),
+    e(Section::Launcher, "Run history", "win+r run box command history clear"),
+    e(Section::Launcher, "Search", "files folders find index documents win+s"),
     e(Section::Terminal, "", "console shell command prompt powershell cmd wsl"),
     e(Section::Terminal, "Default profile", "shell powershell cmd command prompt wsl bash tab"),
     e(Section::Terminal, "Font", "font family size cascadia consolas monospace zoom text"),

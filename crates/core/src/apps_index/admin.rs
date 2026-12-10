@@ -24,9 +24,9 @@ use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_N
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 /// The user said no at the UAC prompt.
-const ERROR_CANCELLED: u32 = 1223;
+pub const ERROR_CANCELLED: u32 = 1223;
 /// The shell has no `runas` for this kind of thing (a document, a link to a web page).
-const ERROR_NO_ASSOCIATION: u32 = 1155;
+pub const ERROR_NO_ASSOCIATION: u32 = 1155;
 
 /// What can be run as administrator when it is not a Store app: programs, scripts, consoles and
 /// shortcuts. Decided from the name alone, so asking never touches the disk.
@@ -123,7 +123,8 @@ pub fn run_text(text: &str) -> bool {
 }
 
 /// The shell's `runas` on `file`; Err carries the Win32 error. No error box: the caller decides.
-fn runas(file: &str, args: Option<&str>) -> Result<(), u32> {
+/// Blocks until the UAC prompt is answered (the launcher's run mode, on a worker).
+pub fn runas(file: &str, args: Option<&str>) -> Result<(), u32> {
     let file = HSTRING::from(file);
     let args = args.filter(|a| !a.is_empty()).map(HSTRING::from);
     let mut info = SHELLEXECUTEINFOW {
