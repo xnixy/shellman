@@ -4491,6 +4491,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "shellman-clipboard"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "image",
+ "png 0.18.1",
+ "serde",
+ "shellman-buildinfo",
+ "shellman-core",
+ "shellman-gpui",
+ "shellman-ui",
+ "windows 0.61.3",
+ "winresource",
+]
+
+[[package]]
 name = "shellman-control"
 version = "0.1.0"
 dependencies = [
@@ -4612,6 +4628,24 @@ dependencies = [
  "shellman-core",
  "shellman-gpui",
  "shellman-ui",
+ "windows 0.61.3",
+ "winresource",
+]
+
+[[package]]
+name = "shellman-notepad"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "regex",
+ "serde",
+ "serde_json",
+ "shellman-buildinfo",
+ "shellman-core",
+ "shellman-gpui",
+ "shellman-ui",
+ "unicode-segmentation",
+ "unicode-width",
  "windows 0.61.3",
  "winresource",
 ]

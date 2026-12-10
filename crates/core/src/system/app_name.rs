@@ -70,6 +70,7 @@ fn own_app_name(exe: &Path) -> Option<&'static str> {
     let stem = exe.file_stem()?.to_str()?.to_ascii_lowercase();
     Some(match stem.strip_prefix("shellman-")? {
         "files" => "Files",
+        "notepad" => "Notepad",
         "settings" => "Settings",
         "launcher" => "Launcher",
         "switcher" => "Switcher",
@@ -80,6 +81,7 @@ fn own_app_name(exe: &Path) -> Option<&'static str> {
         "taskview" => "Task View",
         "terminal" => "Terminal",
         "control" => "Control Centre",
+        "clipboard" => "Clipboard history",
         "shelf" => "Shelf",
         "snip" => "Snip",
         _ => return None,

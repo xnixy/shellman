@@ -24,6 +24,11 @@ impl Usage {
         }
     }
 
+    /// What the search looks through besides apps (Settings sets it).
+    pub fn search(&self) -> &shellman_core::settings::launcher::SearchSettings {
+        &self.data.search
+    }
+
     pub fn count(&self, id: &str) -> u32 {
         self.data.count(id)
     }

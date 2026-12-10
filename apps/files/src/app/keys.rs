@@ -204,7 +204,8 @@ impl super::FileMan {
             _ => {}
         }
 
-        let grid = self.settings.view == ViewMode::Grid;
+        // The bin is always a list, whatever the view is set to.
+        let grid = !self.listed();
         let (line, line_h) = if grid {
             (self.grid_cols.max(1), self.grid_line_h)
         } else {
@@ -228,8 +229,8 @@ impl super::FileMan {
         };
 
         let target = match key {
-            "down" => Some(cur.map_or(0, |c| (c + line).min(n - 1))),
-            "up" => Some(cur.map_or(0, |c| c.saturating_sub(line))),
+            "down" => Some(cur.map_or(0, |c| line_down(c, line, n))),
+            "up" => Some(cur.map_or(0, |c| line_up(c, line))),
             "right" if grid => Some(cur.map_or(0, |c| (c + 1).min(n - 1))),
             "left" if grid => Some(cur.map_or(0, |c| c.saturating_sub(1))),
             "pagedown" => Some(cur.map_or(0, |c| (c + page).min(n - 1))),
@@ -255,9 +256,41 @@ impl super::FileMan {
     }
 }
 
+/// The item under `c` on the next line of `line` items, out of `n`: the last item when the next
+/// line is short of this column, and `c` itself on the last line.
+fn line_down(c: usize, line: usize, n: usize) -> usize {
+    if c + line < n {
+        c + line
+    } else if c / line < (n - 1) / line {
+        n - 1
+    } else {
+        c.min(n - 1)
+    }
+}
+
+/// The item over `c` on the line before; `c` itself on the first line.
+fn line_up(c: usize, line: usize) -> usize {
+    if c >= line { c - line } else { c }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn up_and_down_move_by_a_line_and_stop_at_the_edges() {
+        // Cards four to a line, ten of them: lines 0-3, 4-7, 8-9.
+        assert_eq!(line_down(1, 4, 10), 5);
+        assert_eq!(line_down(6, 4, 10), 9, "the short last line: its last card");
+        assert_eq!(line_down(9, 4, 10), 9, "the last line: no move");
+        assert_eq!(line_down(8, 4, 10), 8);
+        assert_eq!(line_up(5, 4), 1);
+        assert_eq!(line_up(2, 4), 2, "the first line: no move sideways");
+        // A list: one to a line.
+        assert_eq!(line_down(3, 1, 10), 4);
+        assert_eq!(line_down(9, 1, 10), 9);
+        assert_eq!(line_up(0, 1), 0);
+    }
 
     #[test]
     fn clipboard_events_are_the_clipboard_keys() {

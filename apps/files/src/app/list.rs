@@ -11,7 +11,7 @@ use super::tab::{Loc, SortKey};
 use super::text;
 use super::ROW_H;
 use gpui::{
-    canvas, div, point, px, AnyElement, Context, InteractiveElement, IntoElement, MouseButton,
+    canvas, div, px, AnyElement, Context, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Rgba, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use shellman_core::fsops;
@@ -99,6 +99,47 @@ pub(super) fn click_sort(sort: SortKey, ascending: bool, clicked: SortKey) -> (S
 }
 
 impl super::FilesView {
+    /// A left press on item `r` (in the list or the grid). A plain or Ctrl press on an item that
+    /// is already selected waits for the release to change the selection, so dragging it drags
+    /// everything selected; a release after a drag has begun changes nothing.
+    pub(super) fn press_row(
+        &mut self,
+        r: usize,
+        ev: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        window.focus(&self.focus_handle, cx);
+        let pt = pos2(f32::from(ev.position.x), f32::from(ev.position.y));
+        let mods = interact::click_mods(ev.modifiers);
+        let tab = &mut self.app.tabs[self.app.active];
+        let there = r < tab.view.len();
+        let picked = there && tab.selected.contains(&tab.entry(r).path);
+        let later = select::waits_for_release(picked, mods) && ev.click_count < 2;
+        self.press_item = Some((r, pt, later.then_some(mods)));
+        if ev.click_count >= 2 {
+            self.queue_action(Action::OpenRow(r));
+        } else if there && !later {
+            let sel = select::click(&tab.sel(), r, mods);
+            tab.set_sel(sel);
+            self.app.want_tag_check();
+        }
+        cx.notify();
+    }
+
+    /// The left button let go: a click held back by [`Self::press_row`] takes effect now.
+    pub(super) fn release_row(&mut self) {
+        if let Some((r, _, Some(mods))) = self.press_item.take() {
+            let tab = &mut self.app.tabs[self.app.active];
+            if r < tab.view.len() {
+                let sel = select::click(&tab.sel(), r, mods);
+                tab.set_sel(sel);
+                self.app.want_tag_check();
+            }
+        }
+    }
+
     pub(super) fn render_list(
         &mut self,
         width: f32,
@@ -127,16 +168,16 @@ impl super::FilesView {
                 .into_any_element();
         }
 
-        let view_h = f32::from(self.list_scroll.bounds().size.height).max(200.0);
-        if let Some(off) = interact::next_scroll_offset(&mut self.app.tabs[self.app.active], ROW_H, 1) {
-            self.list_scroll.set_offset(point(px(0.0), px(-off)));
-        }
-        let scroll_y = (-f32::from(self.list_scroll.offset().y)).max(0.0);
-        let tab = &mut self.app.tabs[self.app.active];
-        tab.list_offset = scroll_y;
-        tab.list_height = view_h;
-
-        let n = tab.view.len();
+        let guess_h = self.viewport_h();
+        let n = self.app.tabs[self.app.active].view.len();
+        let (scroll_y, view_h) = interact::settle_scroll(
+            &self.list_scroll,
+            &mut self.app.tabs[self.app.active],
+            (ROW_H, 1),
+            n as f32 * ROW_H,
+            guess_h,
+        );
+        let tab = &self.app.tabs[self.app.active];
         let first = (scroll_y / ROW_H).floor().max(0.0) as usize;
         let visible = (view_h / ROW_H).ceil() as usize + 3;
         let last = (first + visible).min(n);
@@ -147,7 +188,11 @@ impl super::FilesView {
         let selected_set = tab.selected.clone();
 
         self.app.row_rects.clear();
-        let mut rows_col = div().w_full().flex().flex_col();
+        let mut rows_col = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(interact::scroll_watch(self.list_scroll.clone(), scroll_y, cx.entity()));
         if first > 0 {
             rows_col = rows_col.child(div().h(px(first as f32 * ROW_H)));
         }
@@ -161,7 +206,7 @@ impl super::FilesView {
             let thumb = (!e.is_dir && thumbs::wants_thumb(&e.name))
                 .then(|| self.app.thumbs.get(&e.path, false))
                 .flatten();
-            let icon_el = list_icon(&e, thumb, p, cut);
+            let icon_el = list_icon(&e, thumb, &mut self.app.file_icons, self.app.scale, cut);
             let mask = self.app.tags.mask(&e.path);
             let dots_el = super::tag_ui::render_dots(mask);
 
@@ -250,13 +295,14 @@ impl super::FilesView {
                 .child({
                     let ent = cx.entity().clone();
                     canvas(
-                        move |bounds, _, cx| {
+                        move |bounds, window, cx| {
                             let r_box = Rect::from_min_size(
                                 pos2(f32::from(bounds.origin.x), f32::from(bounds.origin.y)),
                                 vec2(f32::from(bounds.size.width), f32::from(bounds.size.height)),
                             );
                             if !bin && is_dir {
-                                dnd::zone(r_box, Dest::Dir(row_path.clone()), shape::MENU_ROW);
+                                let shown = dnd::shown_part(r_box, window);
+                                dnd::zone(shown, Dest::Dir(row_path.clone()), shape::MENU_ROW);
                             }
                             ent.update(cx, |this, _| {
                                 this.app.row_rects.insert(r, r_box);
@@ -316,22 +362,7 @@ impl super::FilesView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        window.focus(&this.focus_handle, cx);
-                        let pt = pos2(f32::from(ev.position.x), f32::from(ev.position.y));
-                        this.press_item = Some((r, pt));
-                        if ev.click_count >= 2 {
-                            this.queue_action(Action::OpenRow(r));
-                        } else {
-                            let mods = interact::click_mods(ev.modifiers);
-                            if r < this.app.tabs[this.app.active].view.len() {
-                                let tab = &mut this.app.tabs[this.app.active];
-                                let sel = select::click(&tab.sel(), r, mods);
-                                tab.set_sel(sel);
-                                this.app.want_tag_check();
-                            }
-                        }
-                        cx.notify();
+                        this.press_row(r, ev, window, cx);
                     }),
                 )
                 .on_mouse_down(

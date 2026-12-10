@@ -13,13 +13,14 @@ pub struct Stats {
     prepare_sum: f32,
     prepare_max: f32,
     rows: usize,
+    shaped: usize,
 }
 
 impl Stats {
     pub fn from_env() -> Self {
         let file = std::env::var_os("SHELLMAN_TERMINAL_STATS")
             .and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
-        Self { file, since: Instant::now(), frames: 0, cpu_sum: 0.0, cpu_max: 0.0, prepare_sum: 0.0, prepare_max: 0.0, rows: 0 }
+        Self { file, since: Instant::now(), frames: 0, cpu_sum: 0.0, cpu_max: 0.0, prepare_sum: 0.0, prepare_max: 0.0, rows: 0, shaped: 0 }
     }
 
     #[allow(dead_code)]
@@ -27,16 +28,18 @@ impl Stats {
         self.file.is_some()
     }
 
-    /// One frame: the previous frame's CPU time (when the caller knows it), this one's snapshot
-    /// and prepare time, and the rows it sent.
-    pub fn frame(&mut self, cpu: Option<f32>, prepare: Duration, rows: usize) {
+    /// One frame: the previous frame's paint time and rows shaped again (when the caller knows
+    /// them), this one's snapshot and prepare time, and the rows that changed.
+    pub fn frame(&mut self, paint: Option<(Duration, usize)>, prepare: Duration, rows: usize) {
         let Some(file) = self.file.as_mut() else { return };
         let now = Instant::now();
         if self.frames == 0 {
             self.since = now;
         }
         self.frames += 1;
-        let cpu = cpu.unwrap_or(0.0) * 1000.0;
+        let (paint, shaped) = paint.unwrap_or_default();
+        self.shaped += shaped;
+        let cpu = paint.as_secs_f32() * 1000.0;
         self.cpu_sum += cpu;
         self.cpu_max = self.cpu_max.max(cpu);
         let p = prepare.as_secs_f32() * 1000.0;
@@ -48,7 +51,7 @@ impl Stats {
             let n = self.frames as f32;
             let _ = writeln!(
                 file,
-                "{:.1}s frames={} fps={:.0} frame_cpu_ms avg={:.2} max={:.2} prepare_ms avg={:.2} max={:.2} rows={}",
+                "{:.1}s frames={} fps={:.0} paint_ms avg={:.2} max={:.2} prepare_ms avg={:.2} max={:.2} rows={} shaped={}",
                 span.as_secs_f32(),
                 self.frames,
                 n / span.as_secs_f32(),
@@ -56,13 +59,14 @@ impl Stats {
                 self.cpu_max,
                 self.prepare_sum / n,
                 self.prepare_max,
-                self.rows
+                self.rows,
+                self.shaped
             );
             *self = Self { file: self.file.take(), ..Self::from_env_empty() };
         }
     }
 
     fn from_env_empty() -> Self {
-        Self { file: None, since: Instant::now(), frames: 0, cpu_sum: 0.0, cpu_max: 0.0, prepare_sum: 0.0, prepare_max: 0.0, rows: 0 }
+        Self { file: None, since: Instant::now(), frames: 0, cpu_sum: 0.0, cpu_max: 0.0, prepare_sum: 0.0, prepare_max: 0.0, rows: 0, shaped: 0 }
     }
 }

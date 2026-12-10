@@ -1,14 +1,17 @@
 //! The launcher window: a search box on top, the app grid below while it is empty, ranked
-//! results while it is not.
+//! results (apps, then files and folders) while it is not. In run mode (Win+R) the box takes a
+//! command, and the rows under it are what it can be completed to.
 
 use crate::fade::Fade;
+use crate::files::{self, worker::FileIndex};
 use crate::grid::{self, Dir, Grid, Pos};
 use crate::icon::Look;
 use crate::menu::{self, Facts, Pick};
 use crate::rank;
 use crate::results::{self, Item, FONT};
-use crate::summon::{self, Instance, Shared};
-use crate::usage::Usage;
+use crate::run::{self, Completer, Kind};
+use crate::summon::{self, Ask, Instance, Mode, Shared};
+use crate::usage::{Saver, Usage};
 use gpui::{
     div, px, AnyElement, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
@@ -16,6 +19,7 @@ use gpui::{
     Subscription, Window,
 };
 use shellman_core::apps_index::{self, App, AppIndex};
+use shellman_core::settings::launcher::{RunHistory, SearchSettings};
 use shellman_core::watch::Watcher;
 use shellman_gpui::access::{id_of, Access, Item as AccessItem, Role};
 use shellman_gpui::icons::GpuiIcons;
@@ -26,6 +30,7 @@ use shellman_gpui::{Palette, TextField};
 use shellman_ui::appearance::{self, Appearance};
 use shellman_ui::glass::Island;
 use shellman_ui::theme::{glyph, shape};
+use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -49,6 +54,9 @@ const GRID_PAD_TOP: f32 = 6.0;
 /// The search text's size.
 const QUERY_SIZE: f32 = 20.0;
 const PLACEHOLDER: &str = "Search apps, files, settings";
+const RUN_PLACEHOLDER: &str = "Run a program, folder, document or website";
+/// File results shown at most, after the apps.
+const MAX_FILES: usize = 12;
 /// How long the content takes to fade in.
 const APPEAR: Duration = Duration::from_millis(120);
 /// If the window has no keyboard focus this long after appearing, ask for it again.
@@ -163,6 +171,30 @@ pub struct Launcher {
     /// focus is the focus on its way back from the menu rather than a click elsewhere.
     menu_seen: bool,
     quiet_until: Option<Instant>,
+    /// What the panel is for, and the last mode request it took in.
+    mode: Mode,
+    seen_mode: u32,
+    /// The run mode: its rows, the history they come from (and its writer), the path
+    /// completions' worker, why the line did not run (for that line), and a run under way.
+    lines: Vec<run::Row>,
+    history: RunHistory,
+    history_saver: Saver<RunHistory>,
+    completer: Completer,
+    run_error: Option<(String, String)>,
+    running: Option<Receiver<(String, Result<(), String>)>>,
+    /// Files and folders by name: the index (None when switched off in Settings), the options
+    /// it was started with, this query's hits, and the user's folder their places are shown from.
+    file_index: Option<FileIndex>,
+    file_options: SearchSettings,
+    file_hits: Vec<files::Hit>,
+    /// The file index's state the results were ranked from (`Snapshot::generation`).
+    file_seen: u64,
+    home: PathBuf,
+    /// What the menu is for when it is a file or a run-mode line (rows change under it).
+    menu_file: Option<files::Hit>,
+    menu_line: Option<String>,
+    /// What started this process asked for (`--run`, `--search`).
+    start_ask: Ask,
     /// Holds the single-instance mutex for as long as the process runs.
     instance: Instance,
     _subscriptions: Vec<Subscription>,
@@ -180,6 +212,7 @@ impl Launcher {
         background: bool,
         preview: bool,
         query: Option<String>,
+        start_ask: Ask,
     ) -> Self {
         let palette = Palette::current();
         // Rounded glass under the islands; without it, the islands paint their own surface.
@@ -212,6 +245,9 @@ impl Launcher {
                 let text = field.read(cx).text().to_owned();
                 if text != this.query {
                     this.query = text;
+                    if this.mode == Mode::Run {
+                        this.completer.ask(&this.query);
+                    }
                     this.rank();
                     cx.notify();
                 }
@@ -226,6 +262,10 @@ impl Launcher {
         let access = Access::attach(hwnd, "shellman launcher", waker.clone());
         // The icon cache wakes the window when an icon it was asked for is ready.
         let icons = GpuiIcons::with_waker(waker.as_fn());
+        let usage = Usage::load();
+        let file_options = usage.search().clone();
+        let file_index = file_options.files.then(|| FileIndex::start(file_options.folders.clone(), waker.as_fn()));
+        let completer = Completer::new(waker.clone());
         let mut me = Self {
             hwnd,
             preview,
@@ -239,7 +279,7 @@ impl Launcher {
             shared,
             index,
             apps: Arc::default(),
-            usage: Usage::load(),
+            usage,
             icons,
             field,
             query,
@@ -264,6 +304,22 @@ impl Launcher {
             facts: None,
             menu_seen: false,
             quiet_until: None,
+            mode: Mode::Apps,
+            seen_mode: 0,
+            lines: Vec::new(),
+            history: RunHistory::load(),
+            history_saver: Saver::new(|h: &RunHistory| h.save()),
+            completer,
+            run_error: None,
+            running: None,
+            file_index,
+            file_options,
+            file_hits: Vec::new(),
+            file_seen: 0,
+            home: run::launch::home(),
+            menu_file: None,
+            menu_line: None,
+            start_ask,
             instance,
             _subscriptions: subscriptions,
         };
@@ -276,6 +332,18 @@ impl Launcher {
     fn start(&mut self, background: bool, cx: &mut Context<Self>) {
         let (hwnd, preview) = (self.hwnd, self.preview);
         if preview {
+            // Taken in here, not as a summon would be, so `--query` text stays in the box.
+            let mode = if self.start_ask == Ask::Run { Mode::Run } else { Mode::Apps };
+            self.shared.set_mode(mode);
+            self.seen_mode = self.shared.mode_set_count();
+            self.mode = mode;
+            if mode == Mode::Run {
+                self.field.update(cx, |f, _| f.set_placeholder(RUN_PLACEHOLDER));
+                self.completer.ask(&self.query);
+            }
+            if self.listing() {
+                self.rank();
+            }
             self.shared.mark_preview_shown();
         }
         // Window calls wait until GPUI is out of this update (`surface::later`), and run after
@@ -291,7 +359,7 @@ impl Launcher {
         // The summon thread places and shows the window from its own thread.
         self.instance.serve(hwnd, self.waker.clone(), self.shared.clone());
         if !preview && !background {
-            self.instance.summon();
+            self.instance.summon(self.start_ask);
         }
     }
 
@@ -313,10 +381,75 @@ impl Launcher {
             }
             self.facts = Some(facts);
         }
+        if self.completer.poll() && self.mode == Mode::Run {
+            self.rank_lines(false);
+        }
+        self.take_run_result(cx);
+        // The file index published a new state: the results may differ. Only then, as the
+        // window is woken for much else too (each icon that arrives).
+        let published = self.file_index.as_ref().is_some_and(|i| i.snapshot().generation != self.file_seen);
+        if self.mode == Mode::Apps && self.typing() && published {
+            self.rank_keeping_selection();
+        }
         if self.shared.take_hide_request() {
             self.hide(cx);
         }
         cx.notify();
+    }
+
+    /// A run that was under way finished: remember the command, and go; or say what went wrong.
+    fn take_run_result(&mut self, cx: &mut Context<Self>) {
+        let Some((text, result)) = self.running.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
+        self.running = None;
+        shellman_core::timing::mark_with("run result", || format!("{:?}", result.as_ref().map_err(|e| e.as_str())));
+        match result {
+            Ok(()) => {
+                self.history.record(&text);
+                self.history_saver.save(self.history.clone());
+                if self.shared.is_showing() {
+                    self.hide(cx);
+                }
+            }
+            // Gone already (the UAC prompt took the focus): nothing to show it in.
+            Err(_) if !self.shared.is_showing() => {}
+            Err(why) => {
+                // Said in run mode, under the line that did not run (also for the search's
+                // "Run" row).
+                if self.mode != Mode::Run {
+                    self.set_mode(Mode::Run, cx);
+                    self.query = text.clone();
+                    self.field.update(cx, |f, cx| f.set_text_caret_end(text.clone(), cx));
+                    self.completer.ask(&text);
+                }
+                self.run_error = Some((text, why));
+                self.rank_lines(true);
+            }
+        }
+    }
+
+    /// Change what the panel is for: the box starts empty, with the mode's placeholder.
+    fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        self.mode = mode;
+        self.query.clear();
+        self.run_error = None;
+        self.field.update(cx, |f, cx| {
+            f.set_placeholder(if mode == Mode::Run { RUN_PLACEHOLDER } else { PLACEHOLDER });
+            f.set_text("", cx);
+        });
+        if mode == Mode::Run {
+            self.completer.ask("");
+        }
+        self.rank();
+        self.results_scroll = 0.0;
+    }
+
+    /// Take in a mode a summon asked for.
+    fn follow_mode(&mut self, cx: &mut Context<Self>) {
+        let asked = self.shared.mode_set_count();
+        if asked != self.seen_mode {
+            self.seen_mode = asked;
+            self.set_mode(self.shared.mode(), cx);
+        }
     }
 
     /// Take in the shared look (theme, accent, glass) and Windows' light or dark mode.
@@ -345,25 +478,117 @@ impl Launcher {
     fn reload_usage(&mut self) {
         if self.usage.reload() {
             self.rebuild_grid();
+            self.apply_file_options();
             if self.typing() {
                 self.rank();
             }
         }
+        // Settings can clear the run history too.
+        if !self.history_saver.busy() {
+            let history = RunHistory::load();
+            if history != self.history {
+                self.history = history;
+                if self.mode == Mode::Run {
+                    self.rank_lines(false);
+                }
+            }
+        }
+    }
+
+    /// Settings switched file results on or off, or chose other folders.
+    fn apply_file_options(&mut self) {
+        let options = self.usage.search().clone();
+        if options == self.file_options {
+            return;
+        }
+        match (&self.file_index, options.files) {
+            (_, false) => {
+                self.file_index = None;
+                self.file_hits.clear();
+            }
+            (None, true) => self.file_index = Some(FileIndex::start(options.folders.clone(), self.waker.as_fn())),
+            (Some(index), true) => {
+                if options.folders != self.file_options.folders {
+                    index.set_folders(options.folders.clone());
+                }
+            }
+        }
+        self.file_options = options;
     }
 
     fn rank(&mut self) {
+        if self.mode == Mode::Run {
+            self.rank_lines(true);
+            return;
+        }
+        let started = std::time::Instant::now();
         let names: Vec<&str> = self.apps.iter().map(|a| a.name.as_str()).collect();
         let aliases: Vec<String> = self.apps.iter().map(|a| a.alias().unwrap_or_default()).collect();
         let uses = |i: usize| self.usage.count(&self.apps[i].id);
         let own = |i: usize| self.apps[i].own;
         let hits = rank::rank_apps(&names, &aliases, &own, &uses, &self.query, MAX_RESULTS);
-        self.items = results::items(hits.into_iter().map(|h| h.index), self.query.trim().is_empty());
+        // Files after the apps, in what room is left.
+        let room = MAX_FILES.min(MAX_RESULTS.saturating_sub(hits.len() + 1));
+        self.file_hits = match &self.file_index {
+            Some(index) => {
+                let snapshot = index.snapshot();
+                self.file_seen = snapshot.generation;
+                files::search(&snapshot, &self.query, room)
+            }
+            None => Vec::new(),
+        };
+        self.items = results::items(hits.into_iter().map(|h| h.index), self.file_hits.len(), self.query.trim().is_empty());
         self.result_sel = 0;
         self.reveal = true;
+        let (apps, files) = (self.items.len(), self.file_hits.len());
+        shellman_core::timing::mark_with("search ranked", || {
+            format!("{} rows ({files} files) in {} us", apps, started.elapsed().as_micros())
+        });
+    }
+
+    /// `rank` when the file index changed under the same query: the selection stays on the
+    /// same row if it is still there.
+    fn rank_keeping_selection(&mut self) {
+        let was = self.items.get(self.result_sel).copied();
+        let was_file = match was {
+            Some(Item::File(i)) => self.file_hits.get(i).map(|h| h.path.clone()),
+            _ => None,
+        };
+        self.rank();
+        let again = self.items.iter().position(|&it| match (it, was, &was_file) {
+            (Item::File(i), _, Some(path)) => self.file_hits.get(i).is_some_and(|h| &h.path == path),
+            (it, Some(was), None) => it == was,
+            _ => false,
+        });
+        self.result_sel = again.unwrap_or(0);
+    }
+
+    /// The run mode's rows for the line. `reset`: the selection goes back to the line (it was
+    /// typed in); otherwise it stays where it was, as far as there are rows (completions came).
+    fn rank_lines(&mut self, reset: bool) {
+        let (asked, paths) = &self.completer.last;
+        // Completions found for an earlier line still apply while they start with this one.
+        let paths = if run::parse::path_split(&self.query).is_some() || asked == &self.query { paths.as_slice() } else { &[] };
+        self.lines = run::rows(&self.query, &self.history.commands, paths);
+        self.items = (0..self.lines.len()).map(Item::Line).collect();
+        if reset {
+            self.result_sel = 0;
+            self.reveal = true;
+        } else {
+            self.result_sel = self.result_sel.min(self.items.len().saturating_sub(1));
+        }
+        if self.run_error.as_ref().is_some_and(|(text, _)| text.trim() != self.query.trim()) {
+            self.run_error = None;
+        }
     }
 
     fn typing(&self) -> bool {
         !self.query.trim().is_empty()
+    }
+
+    /// Whether rows are listed rather than the app grid: while typing, and always in run mode.
+    fn listing(&self) -> bool {
+        self.mode == Mode::Run || self.typing()
     }
 
     /// Back to a clean state and out of sight. The preview just ends.
@@ -376,13 +601,19 @@ impl Launcher {
             menu.close(cx);
         }
         self.menu_for = None;
+        self.menu_file = None;
+        self.menu_line = None;
         self.facts_rx = None;
         self.shared.mark_hidden();
+        shellman_core::timing::mark("hidden");
         let hwnd = self.hwnd;
         surface::later(cx, move || summon::hide(hwnd));
         self.query.clear();
         self.field.update(cx, |f, cx| f.set_text("", cx));
         self.items.clear();
+        self.lines.clear();
+        self.file_hits.clear();
+        self.run_error = None;
         self.result_sel = 0;
         self.results_scroll = 0.0;
         self.rebuild_grid();
@@ -414,19 +645,52 @@ impl Launcher {
                     }
                 });
             }
+            Item::File(i) => {
+                let Some(hit) = self.file_hits.get(i).cloned() else { return };
+                open_file(&hit, admin);
+            }
+            // The panel stays until the run says how it went: an error is shown in it.
             Item::Run => {
                 let text = self.query.clone();
-                std::thread::spawn(move || {
-                    com_init();
-                    if admin {
-                        apps_index::admin::run_text(&text);
-                    } else {
-                        apps_index::run_text(&text);
-                    }
-                });
+                self.start_run(text, admin);
+                return;
+            }
+            Item::Line(i) => {
+                let Some(line) = self.lines.get(i) else { return };
+                let text = line.text.clone();
+                self.start_run(text, admin);
+                return;
             }
         }
         self.hide(cx);
+    }
+
+    /// Run a command on a worker; `take_run_result` hears how it went.
+    fn start_run(&mut self, text: String, admin: bool) {
+        if text.trim().is_empty() || self.running.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let wake = self.waker.clone();
+        std::thread::spawn(move || {
+            com_init();
+            let result = run::launch::run(&text, admin);
+            let _ = tx.send((text, result));
+            wake.wake();
+        });
+        self.running = Some(rx);
+    }
+
+    /// Tab in run mode: the selected completion (or the first, from the line) goes into the box,
+    /// so a path can be typed on from it.
+    fn complete(&mut self, cx: &mut Context<Self>) {
+        let pick = match self.lines.get(self.result_sel) {
+            Some(line) if line.kind != Kind::Typed => Some(line.text.clone()),
+            _ => self.lines.iter().find(|l| l.kind != Kind::Typed).map(|l| l.text.clone()),
+        };
+        if let Some(text) = pick {
+            self.field.update(cx, |f, cx| f.set_text_caret_end(text, cx));
+        }
     }
 
     /// Keyboard: arrows, Enter, Esc. Taken before the search box sees them, so the box does not
@@ -435,10 +699,15 @@ impl Launcher {
         let m = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
         let plain = !m.control && !m.platform;
-        let typing = self.typing();
+        let typing = self.listing();
         if key == "escape" && plain {
             cx.stop_propagation();
             self.hide(cx);
+            return;
+        }
+        if key == "tab" && plain && !m.shift && self.mode == Mode::Run {
+            cx.stop_propagation();
+            self.complete(cx);
             return;
         }
         // Ctrl+Shift+Enter starts as administrator; a plain Enter (Shift allowed) normally.
@@ -495,6 +764,7 @@ impl Launcher {
 
     /// Notice a new showing, and hide when focus is lost after having had it.
     fn follow_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.follow_mode(cx);
         let shown = self.shared.shown_count();
         if shown != self.seen_shown {
             self.seen_shown = shown;
@@ -535,6 +805,7 @@ impl Launcher {
         } else if self.quiet_until.is_some_and(|t| Instant::now() < t) {
             // Still on its way back.
         } else if self.had_focus && self.shown_at.elapsed() > FOCUS_GRACE {
+            shellman_core::timing::mark("focus lost: hiding");
             self.hide(cx);
         } else if self.had_focus {
             // Focus flickered while the window was settling in: not a click elsewhere.
@@ -556,7 +827,7 @@ impl Launcher {
         let pill = Rect { x: left, y: 0.0, w: (right - left).max(0.0), h: PILL_H };
         let top = PILL_H + GAP;
         let room = (height - top).max(0.0);
-        let (pad_top, content) = if self.typing() {
+        let (pad_top, content) = if self.listing() {
             (RESULTS_PAD_TOP, results::ROW_H * self.items.len() as f32 + RESULTS_END)
         } else {
             (GRID_PAD_TOP, self.grid.height())
@@ -574,7 +845,7 @@ impl Launcher {
             return None;
         }
         let x = f32::from(at.x) - inner.x;
-        if self.typing() {
+        if self.listing() {
             let y = f32::from(at.y) - inner.y + self.results_scroll;
             results::row_at(y, self.items.len()).map(Hit::Row)
         } else {
@@ -656,7 +927,7 @@ impl Launcher {
         let dy = f32::from(event.delta.pixel_delta(px(14.0)).y);
         let content = self.content_height();
         let max = (content - inner.h).max(0.0);
-        let scroll = if self.typing() { &mut self.results_scroll } else { &mut self.grid_scroll };
+        let scroll = if self.listing() { &mut self.results_scroll } else { &mut self.grid_scroll };
         *scroll = (*scroll - dy).clamp(0.0, max);
         cx.stop_propagation();
         cx.notify();
@@ -664,7 +935,7 @@ impl Launcher {
 
     /// The list's full height, as it scrolls.
     fn content_height(&self) -> f32 {
-        if self.typing() {
+        if self.listing() {
             results::height(self.items.len())
         } else {
             self.grid.height()
@@ -674,10 +945,23 @@ impl Launcher {
     /// Open the menu for a right-clicked row, at the pointer (`at`, in the window's logical px).
     fn open_menu(&mut self, item: Item, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         self.menu_for = Some(item);
+        self.menu_file = None;
+        self.menu_line = None;
         self.facts = None;
         self.facts_rx = None;
         let entries = match item {
             Item::Run => menu::run_entries(),
+            Item::Line(i) => {
+                let Some(line) = self.lines.get(i) else { return };
+                self.menu_line = Some(line.text.clone());
+                menu::run_entries()
+            }
+            Item::File(i) => {
+                let Some(hit) = self.file_hits.get(i).cloned() else { return };
+                let entries = menu::file_entries(&hit.path, hit.folder);
+                self.menu_file = Some(hit);
+                entries
+            }
             Item::App(i) => {
                 let Some(app) = self.apps.get(i).cloned() else { return };
                 let (tx, rx) = channel();
@@ -701,6 +985,19 @@ impl Launcher {
     /// Do what was picked in the menu.
     fn picked(&mut self, pick: Pick, cx: &mut Context<Self>) {
         let Some(item) = self.menu_for.take() else { return };
+        // A file or a run-mode line: what it was when the menu opened, whatever the rows are now.
+        if let Some(hit) = self.menu_file.take() {
+            self.picked_file(pick, hit, cx);
+            cx.notify();
+            return;
+        }
+        if let Some(text) = self.menu_line.take() {
+            if matches!(pick, Pick::Open | Pick::Admin) && !self.preview {
+                self.start_run(text, pick == Pick::Admin);
+            }
+            cx.notify();
+            return;
+        }
         let facts = self.facts.take().unwrap_or_default();
         match pick {
             Pick::Open => self.activate(item, false, cx),
@@ -717,8 +1014,30 @@ impl Launcher {
                 }
                 self.hide(cx);
             }
+            Pick::CopyPath => {}
         }
         cx.notify();
+    }
+
+    /// Do what was picked in a file's menu.
+    fn picked_file(&mut self, pick: Pick, hit: files::Hit, cx: &mut Context<Self>) {
+        match pick {
+            Pick::Open | Pick::Admin => {
+                if !self.preview {
+                    open_file(&hit, pick == Pick::Admin);
+                    self.hide(cx);
+                }
+            }
+            Pick::Location => {
+                if !self.preview {
+                    shellman_core::sibling::start_with("files", &["--select", &hit.path.to_string_lossy()]);
+                    self.hide(cx);
+                }
+            }
+            // The launcher stays: the path is on the clipboard to paste somewhere else.
+            Pick::CopyPath => cx.write_to_clipboard(gpui::ClipboardItem::new_string(hit.path.to_string_lossy().into_owned())),
+            Pick::Pin | Pick::Unpin => {}
+        }
     }
 
     /// The search field inside the pill: a glyph, the text at 20 px, and an "esc" chip once
@@ -726,6 +1045,10 @@ impl Launcher {
     fn search_box(&mut self, pill: Rect, window: &mut Window) -> AnyElement {
         let p = self.palette;
         let chip_w = if self.typing() { 48.0 } else { 0.0 };
+        let (icon, placeholder) = match self.mode {
+            Mode::Apps => (glyph::SEARCH, PLACEHOLDER),
+            Mode::Run => (glyph::APP, RUN_PLACEHOLDER),
+        };
         let glyph = div()
             .absolute()
             .left(px(PILL_PAD))
@@ -738,7 +1061,7 @@ impl Launcher {
             .font_family("Segoe Fluent Icons")
             .text_size(px(18.0))
             .text_color(p.muted)
-            .child(glyph::SEARCH.to_string());
+            .child(icon.to_string());
         let edit = Rect {
             x: PILL_PAD + 32.0,
             y: 0.0,
@@ -756,7 +1079,7 @@ impl Launcher {
             id_of("query"),
             [pill.x + edit.x, pill.y, edit.w, PILL_H],
             Role::TextInput,
-            PLACEHOLDER,
+            placeholder,
         )
         .focused(window.is_window_active());
         text_item.text = Some(self.query.clone());
@@ -808,7 +1131,7 @@ impl Launcher {
         let hovered = self.pointer.filter(|_| window.is_window_hovered()).and_then(|at| self.hit_at(at));
         let content = self.content_height();
         let max = (content - inner.h).max(0.0);
-        if self.typing() {
+        if self.listing() {
             if std::mem::take(&mut self.reveal) {
                 let top = self.result_sel as f32 * results::ROW_H;
                 self.results_scroll = reveal(self.results_scroll, top, results::ROW_H, inner.h);
@@ -825,7 +1148,14 @@ impl Launcher {
                 admin: window.modifiers().control && window.modifiers().shift,
                 fade,
             };
-            results::show(&self.items, &self.apps, &view, &mut self.icons, &look, &mut self.access)
+            let src = results::Sources {
+                apps: &self.apps,
+                files: &self.file_hits,
+                lines: &self.lines,
+                error: self.run_error.as_ref().map(|(_, why)| why.as_str()),
+                home: &self.home,
+            };
+            results::show(&self.items, &src, &view, &mut self.icons, &look, &mut self.access)
         } else {
             if std::mem::take(&mut self.reveal) {
                 let [_, top, _, h] = self.grid.cell_rect(self.grid_sel, inner.w);
@@ -987,6 +1317,24 @@ fn content_timing(generation: u32) {
     }
     shellman_core::timing::mark_with("content frame built", || "launcher".to_owned());
     shellman_core::timing::mark_presented("launcher");
+}
+
+/// Open a file with its default app (a folder in Files), or as administrator, behind the UAC
+/// prompt, which a worker waits for.
+fn open_file(hit: &files::Hit, admin: bool) {
+    let path = hit.path.clone();
+    if hit.folder {
+        if !shellman_core::sibling::start_with("files", &[&path.to_string_lossy()]) {
+            shellman_core::fsops::open(&path);
+        }
+    } else if admin {
+        std::thread::spawn(move || {
+            com_init();
+            apps_index::admin::launch(&path.to_string_lossy());
+        });
+    } else {
+        shellman_core::fsops::open(&path);
+    }
 }
 
 /// Shell launches want COM on the thread that makes them.

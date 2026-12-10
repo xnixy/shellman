@@ -4,6 +4,7 @@
 
 mod app;
 mod args;
+mod net;
 mod pick;
 mod placement;
 mod settings;

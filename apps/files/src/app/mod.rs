@@ -76,8 +76,9 @@ enum Msg {
     BinState(Option<BinState>),
     /// A restore, delete or empty finished: the message to show, or why it failed.
     BinDone(Result<String, String>),
-    /// The drives, and WSL's Linux distributions.
-    Drives(Vec<Drive>, Vec<Distro>),
+    /// The drives (mapped ones named as Explorer names them, remembered ones added), WSL's Linux
+    /// distributions, the mapped drives, and the network locations.
+    Drives(Vec<Drive>, Vec<Distro>, Vec<crate::net::Mapped>, Vec<crate::net::Location>),
     /// A tag place's items, and what checking the tagged items found.
     Tagged {
         tab: u64,
@@ -203,6 +204,13 @@ pub(crate) struct FileMan {
     rx: Receiver<Msg>,
     drives: Vec<Drive>,
     linux: Vec<Distro>,
+    /// The mapped drives, connected or only remembered.
+    mapped: Vec<crate::net::Mapped>,
+    /// The network locations ("Add a network location").
+    net_places: Vec<crate::net::Location>,
+    /// The drive letters there were when the drives were last listed, to list them again when a
+    /// drive comes or goes (a USB stick, a share mapped from a terminal).
+    drive_mask: u32,
     clip: clip::Clip,
     dnd: dnd::Dnd,
     tag_check: tag_ui::Checking,
@@ -221,6 +229,8 @@ pub(crate) struct FileMan {
     watcher: shellman_core::watch::Watcher,
     watched: Vec<PathBuf>,
     thumbs: GpuiIcons,
+    /// The colour icons of items with no picture of their own.
+    file_icons: rows::FileIcons,
     grid_cols: usize,
     grid_line_h: f32,
     bin_dirs: Vec<PathBuf>,
@@ -302,6 +312,9 @@ impl FileMan {
             rx,
             drives: Vec::new(),
             linux: Vec::new(),
+            mapped: Vec::new(),
+            net_places: Vec::new(),
+            drive_mask: crate::net::drive_mask(),
             clip: clip::Clip::new(),
             dnd: dnd::Dnd::new(hwnd, picking),
             tag_check: tag_ui::Checking::default(),
@@ -318,6 +331,7 @@ impl FileMan {
             save_pending: false,
             title: String::new(),
             thumbs,
+            file_icons: rows::FileIcons::default(),
             grid_cols: 1,
             grid_line_h: 200.0,
             bin_dirs: Vec::new(),
@@ -368,10 +382,10 @@ impl FileMan {
         i
     }
 
-    fn load_drives(&self) {
+    pub(super) fn load_drives(&self) {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Drives(fsops::drives(), shellman_core::wsl::distros()));
+            let _ = tx.send(drives_msg());
         });
     }
 
@@ -406,6 +420,30 @@ impl FileMan {
             });
             return;
         }
+        if tab.loc == Loc::Net {
+            let mut known: Vec<String> = self
+                .mapped
+                .iter()
+                .map(|m| PathBuf::from(&m.remote))
+                .chain(self.net_places.iter().map(|l| l.target.clone()))
+                .filter_map(|p| crate::net::server_of(&p).map(|(server, _)| server))
+                .collect();
+            known.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+            let (tx, id, gen) = (self.tx.clone(), tab.id, tab.gen);
+            std::thread::spawn(move || {
+                let result = Ok(crate::net::computers(&known));
+                let _ = tx.send(Msg::Loaded { tab: id, gen, result });
+            });
+            return;
+        }
+        if let Some(server) = tab.loc.dir().and_then(crate::net::server_root) {
+            let (tx, id, gen) = (self.tx.clone(), tab.id, tab.gen);
+            std::thread::spawn(move || {
+                let result = crate::net::shares(&server);
+                let _ = tx.send(Msg::Loaded { tab: id, gen, result });
+            });
+            return;
+        }
         if let Some(dir) = tab.loc.dir() {
             self.counts.forget_in(dir);
         }
@@ -418,7 +456,18 @@ impl FileMan {
             return;
         };
         let (tx, id, gen) = (self.tx.clone(), tab.id, tab.gen);
+        // A drive remembered from an earlier sign-in is connected when it is opened.
+        let offline = self.mapped.iter().find(|m| !m.connected && dir.starts_with(&m.root)).cloned();
+        let owner = (self.hwnd != 0).then_some(self.hwnd);
         std::thread::spawn(move || {
+            if let Some(drive) = offline {
+                if let Err(e) = crate::net::reconnect(&drive, owner) {
+                    let result = Err(format!("Couldn't connect {}: {e}", drive.label()));
+                    let _ = tx.send(Msg::Loaded { tab: id, gen, result });
+                    return;
+                }
+                let _ = tx.send(drives_msg());
+            }
             let result = fsops::list_dir(&dir).map_err(|e| e.to_string());
             let _ = tx.send(Msg::Loaded { tab: id, gen, result });
         });
@@ -541,6 +590,7 @@ impl FileMan {
                     self.want_tag_check();
                     let show_hidden = self.settings.show_hidden;
                     let now = self.now_secs();
+                    let front = self.tabs[self.active].id == tab;
                     let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab && t.gen == gen) else {
                         continue;
                     };
@@ -554,6 +604,11 @@ impl FileMan {
                             t.error = Some(e);
                             t.entries.clear();
                             t.view.clear();
+                            // Nothing is listed, so nothing can be selected (F2 or the menu key
+                            // would reach for an item that is not there).
+                            t.selected.clear();
+                            t.cursor = None;
+                            t.anchor = None;
                         }
                     }
                     if let Some((before, until)) = t.expect_new.take() {
@@ -567,7 +622,8 @@ impl FileMan {
                         if let Some(r) = t.row_of(&path) {
                             t.select_only(r);
                             t.scroll_to_cursor = true;
-                            if rename {
+                            // A rename box is only drawn in the tab in front.
+                            if rename && front {
                                 let text = t.entry(r).name.clone();
                                 self.rename = Some(Rename {
                                     path,
@@ -590,9 +646,11 @@ impl FileMan {
                     }
                     self.reload_bins();
                 }
-                Msg::Drives(d, linux) => {
+                Msg::Drives(d, linux, mapped, places) => {
                     self.drives = d;
                     self.linux = linux;
+                    self.mapped = mapped;
+                    self.net_places = places;
                 }
                 Msg::Tagged { tab, gen, found, results } => {
                     let show_hidden = self.settings.show_hidden;
@@ -655,7 +713,8 @@ impl FileMan {
         let mut dirs: Vec<PathBuf> = Vec::new();
         for t in &self.tabs {
             if let Loc::Dir(p) = &t.loc {
-                if !dirs.contains(p) {
+                // A server is not a folder: there is nothing to watch.
+                if !dirs.contains(p) && crate::net::server_root(p).is_none() {
                     dirs.push(p.clone());
                 }
             }
@@ -734,7 +793,9 @@ pub(crate) struct FilesView {
     pub(super) path_was_focused: bool,
     pub(super) rename_was_focused: bool,
     pub(super) rename_focus_path: Option<PathBuf>,
-    press_item: Option<(usize, Pos2)>,
+    /// The item a left press landed on, where, and the keys of a click held back until the
+    /// release (see `press_row`).
+    press_item: Option<(usize, Pos2, Option<select::Mods>)>,
     active_layout: Option<select::Layout>,
     active_band_rect: Option<Rect>,
     pub(super) hover_drop_zone: Option<(Rect, f32)>,
@@ -928,6 +989,11 @@ impl FilesView {
         self.app.clip.poll();
         self.app.run_tag_check(now);
         dirty |= self.app.track_system();
+        let mask = crate::net::drive_mask();
+        if mask != self.app.drive_mask {
+            self.app.drive_mask = mask;
+            self.app.load_drives();
+        }
 
         let show_hidden = self.app.settings.show_hidden;
         for t in &mut self.app.tabs {
@@ -1129,6 +1195,7 @@ impl Render for FilesView {
 
         let focused = window.is_window_active();
         if focused && !self.app.had_focus {
+            self.app.load_drives();
             self.app.reload_bins();
             self.app.want_tag_check();
         }
@@ -1171,7 +1238,7 @@ impl Render for FilesView {
                 let pt = pos2(f32::from(ev.position.x), f32::from(ev.position.y));
                 this.app.last_pointer = Some(pt);
                 if ev.pressed_button == Some(MouseButton::Left) {
-                    if let Some((r, from)) = this.press_item {
+                    if let Some((r, from, _)) = this.press_item {
                         if dnd::past_threshold(from, pt, this.app.scale) {
                             this.press_item = None;
                             this.app.drag_out(r, this.app.scale);
@@ -1193,7 +1260,7 @@ impl Render for FilesView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.press_item = None;
+                    this.release_row();
                     this.app.tabs[this.app.active].band = None;
                     if this.active_band_rect.take().is_some() {
                         cx.notify();
@@ -1310,4 +1377,22 @@ mod tests {
         assert!(arrivals(&dup, &[]).is_empty(), "no name from the shell: nothing to tag");
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+/// The drives as the rail and This PC show them: a mapped drive named as Explorer names it
+/// (`share (\\server) (Z:)`), and one remembered from an earlier sign-in listed though it is not
+/// connected.
+fn drives_msg() -> Msg {
+    let mapped = crate::net::mapped();
+    let mut drives = fsops::drives();
+    for d in &mut drives {
+        if let Some(m) = mapped.iter().find(|m| m.root == d.root && !m.remote.is_empty()) {
+            d.label = m.label();
+        }
+    }
+    for m in mapped.iter().filter(|m| !m.connected) {
+        drives.push(Drive { root: m.root.clone(), label: m.label(), total: 0, free: 0 });
+    }
+    drives.sort_by(|a, b| a.root.cmp(&b.root));
+    Msg::Drives(drives, shellman_core::wsl::distros(), mapped, crate::net::locations())
 }

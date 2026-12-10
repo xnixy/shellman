@@ -98,6 +98,18 @@ pub fn element(app: &App, image: Option<Arc<Image>>, size: f32, look: &Look) -> 
     }
 }
 
+/// A file's or folder's icon from the shell (`image`), fitted into a box `size` across; a plate
+/// with the file or folder glyph until it comes.
+pub fn file_element(image: Option<Arc<Image>>, folder: bool, size: f32, look: &Look) -> AnyElement {
+    let Some(image) = image else {
+        let g = if folder { shellman_ui::theme::glyph::FOLDER } else { shellman_ui::theme::glyph::FILE };
+        return glyph_plate(size, g, &look.palette);
+    };
+    let (w, h) = png_size(image.bytes()).map_or((size, size), |(w, h)| (w as f32, h as f32));
+    let k = size / w.max(h).max(1.0);
+    div().size_full().flex().items_center().justify_center().child(img(image).w(px(w * k)).h(px(h * k))).into_any_element()
+}
+
 /// The plate with the app's first letter, while the shell's image is on its way.
 fn placeholder(app: &App, size: f32, p: &Palette) -> AnyElement {
     let letter = app.name.chars().next().unwrap_or('?').to_uppercase().to_string();

@@ -120,6 +120,10 @@ pub fn set(hwnd: HWND, surface: Surface) {
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // Never left minimized ("minimize all" included).
+    if let Some(result) = shellman_core::stay_shown::message(hwnd.0 as isize, msg, wparam.0) {
+        return LRESULT(result);
+    }
     match msg {
         // The whole window is drawn in WM_PAINT; erasing first would flicker.
         WM_ERASEBKGND => LRESULT(1),

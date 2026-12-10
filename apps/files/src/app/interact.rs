@@ -102,7 +102,20 @@ pub(super) fn empty_state(tab: &Tab, p: &Palette) -> Option<AnyElement> {
         return None;
     }
     let bin = tab.loc == super::tab::Loc::Bin;
+    let server = tab.loc.dir().is_some_and(|d| crate::net::server_root(d).is_some());
     let el = match (bin, tab.filter.is_empty()) {
+        (_, true) if tab.loc == super::tab::Loc::Net => state_message(
+            super::rail::net_glyph::NETWORK,
+            "No computers found",
+            "Network discovery finds them on a private network. To go to one, type \\\\ and its name in the address bar.",
+            p,
+        ),
+        (_, true) if server => state_message(
+            super::rail::net_glyph::COMPUTER,
+            "No shared folders",
+            "This computer shares no folders you can see.",
+            p,
+        ),
         (true, true) => state_message(
             glyph::DELETE,
             "Recycle Bin is empty",
@@ -185,6 +198,81 @@ pub(super) fn update_band(
     Some(screen)
 }
 
+/// Where the folder's scrolled view is to be drawn, and how tall it is: `(offset, height)`. The
+/// offset is clamped to `content_h` and written back to `handle`, the tab's `list_offset` and
+/// `list_height` are brought up to date, and a scroll the tab asked for (`step`: line height and
+/// items per line) is applied. `guess_h` stands in for the height before the view is laid out.
+///
+/// GPUI 0.3 adds each wheel or touchpad step to the offset as it comes and only clamps it while
+/// laying the view out, which is after the list and the grid have picked the rows to build from
+/// it. Built from the unclamped offset, a step down in a folder that fits, or past the end of one
+/// that does not, leaves the rows at the top unbuilt, and they show as a blank gap.
+pub(super) fn settle_scroll(
+    handle: &gpui::ScrollHandle,
+    tab: &mut Tab,
+    step: (f32, usize),
+    content_h: f32,
+    guess_h: f32,
+) -> (f32, f32) {
+    let bounds = handle.bounds();
+    let laid_out = f32::from(bounds.size.height);
+    let view_h = if laid_out > 0.0 { laid_out } else { guess_h };
+    if laid_out > 0.0 {
+        // The rubber band and the menu key measure from where the items start: the scrolled
+        // view itself, inside the folder's margins and under the list's column titles.
+        tab.view_rect = Rect::from_min_size(
+            pos2(f32::from(bounds.origin.x), f32::from(bounds.origin.y)),
+            super::geom::vec2(f32::from(bounds.size.width), laid_out),
+        );
+    }
+    tab.list_height = view_h;
+    if let Some(off) = next_scroll_offset(tab, step.0, step.1) {
+        handle.set_offset(gpui::point(gpui::px(0.0), gpui::px(-off)));
+    }
+    let asked = -f32::from(handle.offset().y);
+    let offset = clamp_scroll(asked, content_h, (laid_out > 0.0).then_some(view_h));
+    if offset != asked {
+        handle.set_offset(gpui::point(gpui::px(0.0), gpui::px(-offset)));
+    }
+    tab.list_offset = offset;
+    (offset, view_h)
+}
+
+/// A scroll offset held between the top and the end of `content_h` in a view `view_h` tall
+/// (unknown before the view is laid out, when only the top is certain).
+pub(super) fn clamp_scroll(offset: f32, content_h: f32, view_h: Option<f32>) -> f32 {
+    if offset.is_nan() {
+        return 0.0;
+    }
+    let max = view_h.map_or(f32::MAX, |h| (content_h - h).max(0.0));
+    offset.clamp(0.0, max)
+}
+
+/// An empty element, put first among the scrolled rows, that asks for one more frame when the
+/// offset GPUI ends up drawing at is not `drawn_at`, the one the rows were picked for. That
+/// happens when the view's height changes (a resize) and GPUI clamps the offset to the new end.
+///
+/// The frame is asked for through `on_next_frame`: GPUI does not redraw for a view notified while
+/// a frame is being laid out.
+pub(super) fn scroll_watch(
+    handle: gpui::ScrollHandle,
+    drawn_at: f32,
+    view: gpui::Entity<super::FilesView>,
+) -> impl IntoElement {
+    gpui::canvas(
+        move |_, window, _| {
+            let now = -f32::from(handle.offset().y);
+            if (now - drawn_at).abs() > 0.5 {
+                let view = view.clone();
+                window.on_next_frame(move |_, cx| view.update(cx, |_, cx| cx.notify()));
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_0()
+}
+
 /// Scroll offset that brings the cursor's line into view when requested.
 pub(super) fn next_scroll_offset(tab: &mut Tab, line_h: f32, per_line: usize) -> Option<f32> {
     if let Some(off) = tab.scroll_to.take() {
@@ -220,6 +308,21 @@ pub(super) fn fade_opacity(hidden: bool, cut: bool) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_scroll_offset_stays_between_the_top_and_the_end() {
+        // A folder that fits: a step down stays at the top.
+        assert_eq!(clamp_scroll(40.0, 300.0, Some(500.0)), 0.0);
+        // A step up at the top.
+        assert_eq!(clamp_scroll(-40.0, 3000.0, Some(500.0)), 0.0);
+        // Past the end.
+        assert_eq!(clamp_scroll(2600.0, 3000.0, Some(500.0)), 2500.0);
+        assert_eq!(clamp_scroll(1200.0, 3000.0, Some(500.0)), 1200.0);
+        // Before the first layout only the top is known.
+        assert_eq!(clamp_scroll(1200.0, 3000.0, None), 1200.0);
+        assert_eq!(clamp_scroll(-5.0, 3000.0, None), 0.0);
+        assert_eq!(clamp_scroll(f32::NAN, 3000.0, Some(500.0)), 0.0);
+    }
 
     #[test]
     fn a_key_held_counts_from_either_source() {

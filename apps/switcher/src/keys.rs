@@ -6,7 +6,8 @@
 //! Alt+Shift+Tab are taken; while the switcher is open, also Esc, Enter and the arrow keys; and
 //! the release of a lone Win tap, which opens the launcher (`winkey`); and, while shellman is the
 //! shell, Ctrl+Shift+Esc (`taskkey`), Win+N (`notifykey`), Win+Tab (`taskviewkey`), Win+Shift+S
-//! and Print Screen (`snipkey`) and Win+1 ... 9 (`dockkey`). Every other key passes untouched. The hook belongs to this process: if it ends, Windows' own Alt+Tab
+//! and Print Screen (`snipkey`), Win+R (`runkey`), Win+S (`searchkey`) and Win+1 ... 9 (`dockkey`).
+//! Every other key passes untouched. The hook belongs to this process: if it ends, Windows' own Alt+Tab
 //! is back.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -204,6 +205,18 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
         }
         // Win+Shift+S and Print Screen: Windows' snip overlay (`snipkey`).
         if crate::snipkey::on_key(vk, down, mods) {
+            return LRESULT(1);
+        }
+        // Win+V: shellman's clipboard history (`clipkey`).
+        if crate::clipkey::on_key(vk, down, mods) {
+            return LRESULT(1);
+        }
+        // Win+R: the launcher's run mode (`runkey`).
+        if crate::runkey::on_key(vk, down, mods) {
+            return LRESULT(1);
+        }
+        // Win+S: the launcher's search (`searchkey`).
+        if crate::searchkey::on_key(vk, down, mods) {
             return LRESULT(1);
         }
         // Win+1 ... Win+9: the dock's pinned apps (`dockkey`).

@@ -380,7 +380,6 @@ impl super::TerminalApp {
         let session = &tab.session;
         let mode = session.mode();
         let app_cursor = mode.contains(TermMode::APP_CURSOR);
-        let bracketed = mode.contains(TermMode::BRACKETED_PASTE);
         let whole_keys = self.win32_keys.as_ref().is_some_and(|g| g.active());
         let has_selection = session.with_term(select::has);
 
@@ -418,15 +417,7 @@ impl super::TerminalApp {
                 | (Some(KeyCode::Insert), false, true, false)
         );
         if is_paste_chord {
-            let text = cx
-                .read_from_clipboard()
-                .and_then(|item| item.text())
-                .or_else(crate::clip::text);
-            if let Some(text) = text {
-                let mut out = keys::paste_bytes(&text.replace("\r\n", "\n"), bracketed);
-                let mut typed = true;
-                self.flush(&mut out, &mut typed, target);
-            }
+            self.paste(cx);
             return true;
         }
 
@@ -528,6 +519,29 @@ impl super::TerminalApp {
         s.write(bytes);
         if was_typed && target == self.tabs.current().pane().id {
             self.view.restart_blink();
+        }
+    }
+
+    /// Paste the clipboard's text into the focused pane, as typed (bracketed when the program
+    /// asked for that).
+    pub(super) fn paste(&mut self, cx: &mut Context<super::TerminalView>) {
+        let text = cx.read_from_clipboard().and_then(|item| item.text()).or_else(crate::clip::text);
+        let Some(text) = text else { return };
+        let pane = self.tabs.current().pane();
+        let bracketed = pane.session.mode().contains(TermMode::BRACKETED_PASTE);
+        let target = pane.id;
+        let mut out = keys::paste_bytes(&text.replace("\r\n", "\n"), bracketed);
+        let mut typed = true;
+        self.flush(&mut out, &mut typed, target);
+    }
+
+    /// Copy the focused pane's selection to the clipboard. With `clear`, the selection goes.
+    pub(super) fn copy(&mut self, clear: bool, cx: &mut Context<super::TerminalView>) {
+        if let Some(text) = self.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        if clear {
+            self.tabs.current().pane().session.with_term_mut(|t| t.selection = None);
         }
     }
 

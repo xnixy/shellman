@@ -335,6 +335,8 @@ pub(super) struct Facts {
     /// The one item, when it is something that can run as administrator (a program, a script,
     /// a shortcut: told by its name alone).
     pub admin: Option<PathBuf>,
+    /// The one item, when it is a plain-text file and shellman's Notepad is installed beside Files.
+    pub notepad: Option<PathBuf>,
 }
 
 /// Files' own entries.
@@ -345,8 +347,13 @@ fn native_entries(open: &Open, pinned: &[PathBuf], tags: &[(String, bool)]) -> V
             .filter(|p| shellman_core::apps_index::admin::by_name(&p.to_string_lossy()) == Some(true)),
         _ => None,
     };
+    let notepad = match open.target.items.as_slice() {
+        [one] if !open.background && !open.is_dir && is_text(one) && notepad_installed() => Some(one.clone()),
+        _ => None,
+    };
     let facts = Facts {
         admin,
+        notepad,
         background: open.background,
         is_dir: open.is_dir,
         can_paste: open.has_clip.0,
@@ -376,6 +383,9 @@ pub(super) fn own_entries(f: &Facts) -> Vec<Entry<Action>> {
         if let Some(program) = &f.admin {
             e.push(item(Action::RunAsAdmin(program.clone()), glyph::ADMIN, "Run as administrator"));
         }
+        if let Some(file) = &f.notepad {
+            e.push(item(Action::OpenInNotepad(file.clone()), glyph::DOC, "Open in Notepad"));
+        }
         if f.is_dir {
             e.push(item(Action::NewTab(Loc::Dir(f.dir.clone())), glyph::ADD, "Open in new tab"));
             e.push(item(Action::OpenTerminal(f.dir.clone()), glyph::APP, "Open Terminal here"));
@@ -393,6 +403,25 @@ pub(super) fn own_entries(f: &Facts) -> Vec<Entry<Action>> {
     e.push(Entry::separator());
     e.push(item(Action::Properties, glyph::INFO, "Properties").hint("Alt+Enter"));
     e
+}
+
+/// Kinds of file that are plain text, by extension: the ones "Open in Notepad" is offered for.
+const TEXT: [&str; 40] = [
+    "txt", "log", "ini", "inf", "cfg", "conf", "config", "csv", "tsv", "md", "markdown", "json", "jsonc", "xml", "yaml", "yml",
+    "toml", "properties", "env", "reg", "bat", "cmd", "ps1", "psm1", "sh", "py", "rs", "js", "ts", "css", "html", "htm",
+    "sql", "srt", "nfo", "diz", "gitignore", "gitattributes", "editorconfig", "manifest",
+];
+
+/// Whether `path` names a plain-text file (by its extension, or a dotfile such as `.gitignore`).
+pub(super) fn is_text(path: &std::path::Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let ext = path.extension().and_then(|e| e.to_str()).or_else(|| name.strip_prefix('.'));
+    ext.is_some_and(|e| TEXT.iter().any(|t| t.eq_ignore_ascii_case(e)))
+}
+
+/// Whether shellman's Notepad sits beside Files.
+fn notepad_installed() -> bool {
+    std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("shellman-notepad.exe").is_file())).unwrap_or(false)
 }
 
 /// "Tags", a submenu of the six tags, each ticked when the whole selection has it, and a way to
@@ -623,6 +652,16 @@ mod tests {
         assert!(matches!(&item_of(&e, "Run as administrator").id, Action::RunAsAdmin(p) if *p == exe));
         // A document, a folder, several items: not offered.
         assert!(!labels(&own_entries(&Facts::default())).iter().any(|l| l == "Run as administrator"));
+    }
+
+    #[test]
+    fn a_text_file_opens_in_notepad() {
+        let file = PathBuf::from(r"C:\x\notes.txt");
+        let e = own_entries(&Facts { notepad: Some(file.clone()), ..Default::default() });
+        assert_eq!(labels(&e)[..3], ["Open".to_string(), "Open in Notepad".into(), "-".into()]);
+        assert!(matches!(&item_of(&e, "Open in Notepad").id, Action::OpenInNotepad(p) if *p == file));
+        assert!(is_text(&file) && is_text(std::path::Path::new("a.LOG")) && is_text(std::path::Path::new(".gitignore")));
+        assert!(!is_text(std::path::Path::new("a.exe")) && !is_text(std::path::Path::new("README")));
     }
 
     #[test]

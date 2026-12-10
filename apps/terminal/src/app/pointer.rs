@@ -43,6 +43,11 @@ pub struct Pointer {
     pub last_pos: Option<Pos2>,
     /// Divider axis currently hovered/dragged.
     divider_hover: Option<Axis>,
+    /// Where a drag last moved the selection's free end (cell and side), so a move within the
+    /// same half cell neither takes the emulator's lock nor asks for a frame.
+    dragged_to: Option<(usize, usize, Side)>,
+    /// A right-click asked for the context menu here (logical window points); the view opens it.
+    pub menu_at: Option<Pos2>,
 }
 
 impl Pointer {
@@ -53,6 +58,13 @@ impl Pointer {
         self.link = None;
         self.link_tip = None;
         self.divider_hover = None;
+        self.dragged_to = None;
+        self.menu_at = None;
+    }
+
+    /// A button went down on the grid and has not come up yet.
+    pub fn pressed(&self) -> bool {
+        self.down.is_some()
     }
 
     pub fn is_selecting(&self) -> bool {
@@ -136,12 +148,7 @@ impl super::TerminalApp {
         }
     }
 
-    pub(super) fn on_mouse_down(
-        &mut self,
-        event: &MouseDownEvent,
-        ppp: f32,
-        cx: &mut Context<super::TerminalView>,
-    ) -> bool {
+    pub(super) fn on_mouse_down(&mut self, event: &MouseDownEvent, ppp: f32) -> bool {
         if self.strip.menu_open || self.grid.width() <= 0.0 {
             return false;
         }
@@ -240,25 +247,17 @@ impl super::TerminalApp {
                     reported: false,
                     selecting: true,
                 });
+                self.pointer.dragged_to = Some((spot.col, spot.row, spot.side));
                 true
             }
+            // The context menu opens when the button comes up, as Windows' own do, so the
+            // release does not land on the menu and pick its first row.
             Button::Right => {
-                if let Some(text) = self.selected_text() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    session.with_term_mut(|t| t.selection = None);
-                } else {
-                    let text = cx
-                        .read_from_clipboard()
-                        .and_then(|item| item.text())
-                        .or_else(crate::clip::text);
-                    if let Some(text) = text {
-                        let bracketed = session.mode().contains(TermMode::BRACKETED_PASTE);
-                        session.write(crate::keys::paste_bytes(
-                            &text.replace("\r\n", "\n"),
-                            bracketed,
-                        ));
-                    }
-                }
+                self.pointer.down = Some(Down {
+                    button,
+                    reported: false,
+                    selecting: false,
+                });
                 true
             }
             Button::Middle => false,
@@ -293,6 +292,8 @@ impl super::TerminalApp {
         let spot = self.spot(ppp, pos);
         if down.reported {
             self.send_report(button, Action::Release, mods, &spot);
+        } else if button == Button::Right {
+            self.pointer.menu_at = Some(pos);
         } else if down.selecting {
             let s = &self.tabs.current().pane().session;
             if s.with_term(select::has) {
@@ -346,6 +347,10 @@ impl super::TerminalApp {
         let mods = to_mods(event.modifiers);
         let modes = self.modes();
         let spot = self.spot(ppp, pos);
+        // The selection moved: a frame is wanted now. Nothing else asks for one during a drag
+        // (the cursor does not blink unless a program asks), so without this the selection
+        // showed only when the button came up.
+        let mut moved = false;
 
         match self.pointer.down {
             Some(Down {
@@ -359,11 +364,15 @@ impl super::TerminalApp {
                 }
             }
             Some(Down { selecting: true, .. }) => {
-                if spot.beyond == 0 {
+                // Past the grid's top or bottom, the autoscroll moves the selection instead.
+                let to = (spot.col, spot.row, spot.side);
+                if spot.beyond == 0 && self.pointer.dragged_to != Some(to) {
+                    self.pointer.dragged_to = Some(to);
                     self.tabs.current().pane().session.with_term_mut(|t| {
                         let p = select::point_at(t, spot.col, spot.row);
                         select::extend(t, p, spot.side);
                     });
+                    moved = true;
                 }
             }
             _ => {
@@ -378,7 +387,8 @@ impl super::TerminalApp {
             }
         }
 
-        self.update_hover(pos, mods, ppp)
+        let hover = self.update_hover(pos, mods, ppp);
+        hover || moved
     }
 
     pub(super) fn on_scroll_wheel(&mut self, event: &ScrollEvent, ppp: f32) -> bool {
@@ -451,6 +461,7 @@ impl super::TerminalApp {
             session.report(&bytes.repeat(whole.unsigned_abs() as usize));
         } else {
             session.scroll(whole);
+            self.pointer.dragged_to = None;
         }
         true
     }
@@ -467,6 +478,8 @@ impl super::TerminalApp {
             return false;
         }
         let lines = -spot.beyond.signum() * (spot.beyond.abs().min(10));
+        // The view moved under the pointer, so its cell is another point of the text now.
+        self.pointer.dragged_to = None;
         let s = &self.tabs.current().pane().session;
         s.with_term_mut(|t| {
             t.scroll_display(alacritty_terminal::grid::Scroll::Delta(lines));

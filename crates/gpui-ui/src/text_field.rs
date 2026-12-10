@@ -86,6 +86,15 @@ impl TextField {
         cx.notify();
     }
 
+    /// Replaces the text and puts the caret at its end, as when a completion is taken.
+    pub fn set_text_caret_end(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.edit.set_text(text.into());
+        let end = self.edit.text.len();
+        self.edit.selection = end..end;
+        self.edit.reversed = false;
+        cx.notify();
+    }
+
     pub fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
         if self.disabled != disabled {
             self.disabled = disabled;

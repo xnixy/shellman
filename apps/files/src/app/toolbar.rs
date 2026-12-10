@@ -441,9 +441,20 @@ impl super::FileMan {
     pub(super) fn crumbs(&self, loc: &Loc) -> Vec<(String, Loc)> {
         let mut crumbs: Vec<(String, Loc)> = match loc {
             Loc::Bin => vec![(loc.title(), Loc::Bin)],
+            Loc::Net => vec![(loc.title(), Loc::Net)],
             _ => vec![("This PC".into(), Loc::Pc)],
         };
         if let Some(dir) = loc.dir() {
+            // On the network the path starts from the Network and the server, as Explorer's does.
+            if let Some((server, _)) = crate::net::server_of(dir) {
+                crumbs = vec![
+                    ("Network".into(), Loc::Net),
+                    (server.clone(), Loc::Dir(crate::net::server_path(&server))),
+                ];
+                if crate::net::server_root(dir).is_some() {
+                    return crumbs;
+                }
+            }
             let mut parts: Vec<&Path> = dir.ancestors().collect();
             parts.reverse();
             for p in parts {
@@ -455,6 +466,7 @@ impl super::FileMan {
                         .find(|d| d.root.as_path() == p)
                         .map(Drive::title)
                         .or_else(|| shellman_core::wsl::distro_of(p).map(|name| format!("{name} (Linux)")))
+                        .or_else(|| crate::net::share_root(p).map(|(_, share)| share))
                         .unwrap_or_else(|| p.display().to_string()),
                 };
                 crumbs.push((name, Loc::Dir(p.to_path_buf())));
@@ -468,6 +480,11 @@ impl super::FileMan {
         let p = PathBuf::from(expand_env(typed));
         if typed.eq_ignore_ascii_case("this pc") || typed.is_empty() {
             actions.push(Action::Navigate(Loc::Pc));
+        } else if typed.eq_ignore_ascii_case("network") || typed == r"\\" {
+            actions.push(Action::Navigate(Loc::Net));
+        } else if crate::net::server_root(&p).is_some() {
+            // A server is not a folder Windows can look at: its shares are listed in its place.
+            actions.push(Action::Navigate(Loc::Dir(p)));
         } else {
             self.probe(super::Probed::Typed(typed.to_owned(), p));
         }

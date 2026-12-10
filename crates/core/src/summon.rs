@@ -21,6 +21,12 @@ fn launcher_event(instance: &str) -> String {
     format!("Local\\shellman-launcher-summon{instance}")
 }
 
+/// The launcher's event for one of its modes (`run`, `search`):
+/// `Local\shellman-launcher-<mode><instance>`.
+fn launcher_mode_event(mode: &str, instance: &str) -> String {
+    format!("Local\\shellman-launcher-{mode}{instance}")
+}
+
 /// The control centre's event: `Local\shellman-control-summon[-<instance>]`.
 fn control_event(i: &str) -> String {
     if i.is_empty() {
@@ -52,6 +58,20 @@ pub fn launcher() -> bool {
     signal(&launcher_event(&instance())) || crate::sibling::start("launcher")
 }
 
+/// Show the launcher in run mode (Win+R), or hide it when it is showing in run mode; starts it
+/// in run mode when it is not running.
+pub fn launcher_run() -> bool {
+    crate::timing::mark("summon: launcher run asked");
+    signal(&launcher_mode_event("run", &instance())) || crate::sibling::start_with("launcher", &["--run"])
+}
+
+/// Show the launcher with its search field (Win+S), or hide it when it is showing that; starts
+/// it when it is not running.
+pub fn launcher_search() -> bool {
+    crate::timing::mark("summon: launcher search asked");
+    signal(&launcher_mode_event("search", &instance())) || crate::sibling::start_with("launcher", &["--search"])
+}
+
 /// Show the control centre, or hide it when it is showing; starts it when it is not running.
 pub fn control() -> bool {
     crate::timing::mark("summon: control centre asked");
@@ -68,6 +88,8 @@ mod tests {
         assert_eq!(launcher_event(""), "Local\\shellman-launcher-summon");
         assert_eq!(control_event(""), "Local\\shellman-control-summon");
         assert_eq!(launcher_event("t"), "Local\\shellman-launcher-summont");
+        assert_eq!(launcher_mode_event("run", ""), "Local\\shellman-launcher-run");
+        assert_eq!(launcher_mode_event("search", "t"), "Local\\shellman-launcher-searcht");
         assert_eq!(control_event("t"), "Local\\shellman-control-summon-t");
     }
 

@@ -2,7 +2,9 @@
 //! A comma-separated list of steps, run one a frame once the window is laid out: shortcut names
 //! (`split-across`, `split-down`, `split-auto`, `focus-left|right|up|down`,
 //! `resize-left|right|up|down`, `close-pane`, `new-tab`, `next-tab`, `find`, `focus-chrome`), `type:<text>`
-//! (written to the focused pane, `\n` for Enter) and `find:<text>` (opens find with that query).
+//! (written to the focused pane, `\n` for Enter), `find:<text>` (opens find with that query),
+//! `select-all` and `select-none`, and `menu` (the context menu, as a right-click in the middle
+//! of the focused pane opens it).
 //! Synthetic keys would go to whichever window has the foreground; this goes only to this one.
 
 use super::input::Shortcut;
@@ -13,6 +15,9 @@ pub enum Step {
     Key(Shortcut),
     Type(String),
     Find(String),
+    /// Select everything (true) or nothing (false).
+    Select(bool),
+    Menu,
 }
 
 /// The steps in `spec`; unknown ones are skipped (and said on stderr).
@@ -36,6 +41,12 @@ fn step(s: &str) -> Option<Step> {
     }
     if let Some(t) = s.strip_prefix("find:") {
         return Some(Step::Find(t.to_owned()));
+    }
+    match s {
+        "select-all" => return Some(Step::Select(true)),
+        "select-none" => return Some(Step::Select(false)),
+        "menu" => return Some(Step::Menu),
+        _ => {}
     }
     let dir = |d: &str| match d {
         "left" => Some(Dir::Left),
@@ -72,13 +83,15 @@ mod tests {
     #[test]
     fn steps_parse() {
         assert_eq!(
-            parse("split-across, focus-left,type:dir\\n,find:hello,bogus,resize-up"),
+            parse("split-across, focus-left,type:dir\\n,find:hello,bogus,resize-up,select-all,menu"),
             vec![
                 Step::Key(Shortcut::SplitAcross),
                 Step::Key(Shortcut::FocusPane(Dir::Left)),
                 Step::Type("dir\r".into()),
                 Step::Find("hello".into()),
                 Step::Key(Shortcut::ResizePane(Dir::Up)),
+                Step::Select(true),
+                Step::Menu,
             ]
         );
         assert!(parse("").is_empty());

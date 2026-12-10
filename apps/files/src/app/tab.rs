@@ -14,6 +14,9 @@ pub(super) enum Loc {
     Bin,
     /// Every item with this tag (from 0), wherever it is: a list, like search results.
     Tag(u8),
+    /// The computers on the network. Each is a `Dir` of its own (`\\server`), which lists the
+    /// folders it shares.
+    Net,
 }
 
 impl Loc {
@@ -22,24 +25,33 @@ impl Loc {
             Loc::Pc => "This PC".into(),
             Loc::Bin => "Recycle Bin".into(),
             Loc::Tag(i) => super::tag_ui::name_of(*i as usize),
+            Loc::Net => "Network".into(),
             Loc::Dir(p) => p
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
+                .or_else(|| crate::net::share_root(p).map(|(_, share)| share))
+                .or_else(|| crate::net::server_root(p))
                 .unwrap_or_else(|| p.display().to_string()),
         }
     }
 
     pub(super) fn dir(&self) -> Option<&Path> {
         match self {
-            Loc::Pc | Loc::Bin | Loc::Tag(_) => None,
+            Loc::Pc | Loc::Bin | Loc::Tag(_) | Loc::Net => None,
             Loc::Dir(p) => Some(p),
         }
     }
 
     pub(super) fn parent(&self) -> Option<Loc> {
         match self {
-            Loc::Pc | Loc::Bin | Loc::Tag(_) => None,
-            Loc::Dir(p) => Some(p.parent().map_or(Loc::Pc, |q| Loc::Dir(q.to_path_buf()))),
+            Loc::Pc | Loc::Bin | Loc::Tag(_) | Loc::Net => None,
+            // On the network, a shared folder's top leads up to its server, and a server to the
+            // Network.
+            Loc::Dir(p) if crate::net::server_root(p).is_some() => Some(Loc::Net),
+            Loc::Dir(p) => match crate::net::share_root(p) {
+                Some((server, _)) => Some(Loc::Dir(crate::net::server_path(&server))),
+                None => Some(p.parent().map_or(Loc::Pc, |q| Loc::Dir(q.to_path_buf()))),
+            },
         }
     }
 }
@@ -73,6 +85,43 @@ pub(super) enum SortKey {
     Modified,
     Kind,
     Size,
+}
+
+/// The order of two items under a sort, the way Explorer has it: folders first whichever way the
+/// list runs, then the sort's own key, then the name. Names are compared naturally ("2" before
+/// "10") and without regard to case, a file's stem before its extension, so "Notes.txt" comes
+/// before "Notes (2).txt". Ties of the key are broken by name A to Z even when the key runs the
+/// other way, so items of one size or type stay in name order. `kinds` are the two items' types,
+/// lowercased, when sorting by type.
+pub(super) fn compare(a: &Entry, b: &Entry, key: SortKey, ascending: bool, kinds: (&str, &str)) -> Ordering {
+    let way = |ord: Ordering| if ascending { ord } else { ord.reverse() };
+    let by_name = || name_cmp(a, b);
+    b.is_dir.cmp(&a.is_dir).then_with(|| match key {
+        SortKey::Name => way(by_name()),
+        SortKey::Modified => way(a.modified.cmp(&b.modified)).then_with(by_name),
+        SortKey::Kind => way(fsops::natural_cmp(kinds.0, kinds.1)).then_with(by_name),
+        SortKey::Size => way(a.size.cmp(&b.size)).then_with(by_name),
+    })
+}
+
+/// Names compared for sorting (see [`compare`]). The same name in two places (in a tag's list)
+/// falls back to the exact name and then the path, so the order is the same every time.
+fn name_cmp(a: &Entry, b: &Entry) -> Ordering {
+    let (sa, ea) = split_ext(&a.key, a.is_dir);
+    let (sb, eb) = split_ext(&b.key, b.is_dir);
+    fsops::natural_cmp(sa, sb)
+        .then_with(|| fsops::natural_cmp(ea, eb))
+        .then_with(|| a.name.cmp(&b.name))
+        .then_with(|| a.path.cmp(&b.path))
+}
+
+/// A file's name as (stem, extension). A folder's name, or one whose only dot is its first
+/// character, is all stem.
+fn split_ext(key: &str, is_dir: bool) -> (&str, &str) {
+    match key.rfind('.') {
+        Some(i) if i > 0 && !is_dir => (&key[..i], &key[i + 1..]),
+        _ => (key, ""),
+    }
 }
 
 pub(super) struct Tab {
@@ -127,6 +176,8 @@ pub(super) struct Tab {
     index: HashMap<PathBuf, usize>,
     /// Row in `view` for each entry index, `u32::MAX` when filtered out.
     rows: Vec<u32>,
+    /// The cursor's and the anchor's items, kept by `set_entries` for the next `rebuild_view`.
+    marks: Option<(Option<PathBuf>, Option<PathBuf>)>,
 }
 
 impl Tab {
@@ -164,12 +215,16 @@ impl Tab {
             entries_sig: (0, 0),
             index: HashMap::new(),
             rows: Vec::new(),
+            marks: None,
         }
     }
 
     /// Replace the entries (a fresh listing). Forces one re-sort and a new path index on the
     /// next `rebuild_view`.
     pub(super) fn set_entries(&mut self, entries: Vec<Entry>) {
+        if self.view_is_current() {
+            self.marks = Some(self.mark_paths());
+        }
         self.entries = entries;
         self.sorted_for = None;
         self.entries_sig = (usize::MAX, 0);
@@ -178,6 +233,14 @@ impl Tab {
     /// Re-sorts only when the entries or the sort changed; otherwise just re-filters the cached
     /// order, which is a linear scan with no comparisons.
     pub(super) fn rebuild_view(&mut self, show_hidden: bool) {
+        // The cursor and the anchor are rows. A re-sort, a new filter or a new listing moves the
+        // items under them, so they are carried across by the item's path.
+        let marks = if self.view_is_current() {
+            self.marks = None;
+            Some(self.mark_paths())
+        } else {
+            self.marks.take()
+        };
         let sig = (self.entries.len(), self.entries.as_ptr() as usize);
         if sig != self.entries_sig {
             self.entries_sig = sig;
@@ -192,7 +255,8 @@ impl Tab {
                 .map(|(i, e)| (e.path.clone(), i))
                 .collect();
         }
-        if self.sorted_for != Some((self.sort, self.ascending)) {
+        let resorted = self.sorted_for != Some((self.sort, self.ascending));
+        if resorted {
             self.resort();
         }
         let needle = self.filter.trim().to_lowercase();
@@ -219,34 +283,59 @@ impl Tab {
                 })
             });
         }
-        self.cursor = self.cursor.filter(|&c| c < self.view.len());
-        self.anchor = self.anchor.filter(|&c| c < self.view.len());
+        let n = self.view.len();
+        let row_now = |path: Option<PathBuf>, was: Option<usize>| match (&marks, path) {
+            (Some(_), Some(path)) => self
+                .index
+                .get(&path)
+                .and_then(|&i| self.rows.get(i))
+                .filter(|&&r| r != u32::MAX)
+                .map(|&r| r as usize),
+            (Some(_), None) => None,
+            // Entries replaced without `set_entries`: the rows are all there is to go on.
+            (None, _) => was.filter(|&c| c < n),
+        };
+        let (cursor_path, anchor_path) = marks.clone().unwrap_or_default();
+        let cursor = row_now(cursor_path, self.cursor);
+        let anchor = row_now(anchor_path, self.anchor);
+        // A new order moves the cursor's item: keep it in sight.
+        if resorted && cursor.is_some() && cursor != self.cursor {
+            self.scroll_to_cursor = true;
+        }
+        self.cursor = cursor;
+        self.anchor = anchor;
     }
 
     fn resort(&mut self) {
         let entries = &self.entries;
         let (key, asc) = (self.sort, self.ascending);
+        // Types are compared without regard to case: lowered once here rather than in every
+        // comparison.
+        let kinds: Vec<String> = if key == SortKey::Kind {
+            entries.iter().map(|e| e.kind.to_lowercase()).collect()
+        } else {
+            Vec::new()
+        };
+        let kind = |i: usize| kinds.get(i).map_or("", String::as_str);
         let mut order: Vec<usize> = (0..entries.len()).collect();
-        order.sort_by(|&a, &b| {
-            let (a, b) = (&entries[a], &entries[b]);
-            // Folders always come first, whichever way the list is sorted.
-            b.is_dir.cmp(&a.is_dir).then_with(|| {
-                let ord = match key {
-                    SortKey::Name => Ordering::Equal,
-                    SortKey::Modified => a.modified.cmp(&b.modified),
-                    SortKey::Kind => a.kind.cmp(&b.kind),
-                    SortKey::Size => a.size.cmp(&b.size),
-                }
-                .then_with(|| fsops::natural_cmp(&a.key, &b.key));
-                if asc {
-                    ord
-                } else {
-                    ord.reverse()
-                }
-            })
-        });
+        order.sort_by(|&a, &b| compare(&entries[a], &entries[b], key, asc, (kind(a), kind(b))));
         self.order = order;
         self.sorted_for = Some((key, asc));
+    }
+
+    /// Whether `view` was built from the entries there are now.
+    fn view_is_current(&self) -> bool {
+        self.entries_sig == (self.entries.len(), self.entries.as_ptr() as usize)
+    }
+
+    /// The paths of the items under the cursor and the anchor.
+    fn mark_paths(&self) -> (Option<PathBuf>, Option<PathBuf>) {
+        let path_at = |row: Option<usize>| {
+            row.and_then(|r| self.view.get(r))
+                .and_then(|&i| self.entries.get(i))
+                .map(|e| e.path.clone())
+        };
+        (path_at(self.cursor), path_at(self.anchor))
     }
 
     pub(super) fn entry(&self, row: usize) -> &Entry {
@@ -430,5 +519,179 @@ mod tests {
         t.rebuild_view(false);
         assert_eq!(t.index.get(Path::new(r"C:\d\x")), Some(&1));
         assert!(!t.index.contains_key(Path::new(r"C:\d\b")));
+    }
+
+    /// An item for the sort tests: a folder when the name ends in a slash; `age` in seconds
+    /// since an arbitrary start.
+    fn item(name: &str, size: u64, age: u64) -> Entry {
+        let (name, is_dir) = match name.strip_suffix('/') {
+            Some(n) => (n, true),
+            None => (name, false),
+        };
+        let kind = if is_dir {
+            "Folder".to_owned()
+        } else {
+            match name.rsplit_once('.') {
+                Some((_, ext)) => format!("{} file", ext.to_uppercase()),
+                None => "File".to_owned(),
+            }
+        };
+        Entry {
+            kind,
+            is_dir,
+            size,
+            modified: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(age)),
+            ..entry(r"C:\d", name, size)
+        }
+    }
+
+    fn sorted(items: &[Entry], key: SortKey, ascending: bool) -> Vec<String> {
+        let mut t = Tab::new(1, Loc::Dir(PathBuf::from(r"C:\d")));
+        t.set_entries(items.to_vec());
+        t.sort = key;
+        t.ascending = ascending;
+        t.rebuild_view(true);
+        (0..t.view.len()).map(|r| t.entry(r).name.clone()).collect()
+    }
+
+    fn folder() -> Vec<Entry> {
+        vec![
+            item("file10.txt", 300, 5),
+            item("File2.txt", 100, 9),
+            item("b.png", 100, 1),
+            item("Notes (2).txt", 50, 3),
+            item("Zeta/", 0, 2),
+            item("alpha/", 0, 8),
+            item("notes.txt", 50, 4),
+            item("Archive.ZIP", 900, 7),
+            item("readme", 10, 6),
+        ]
+    }
+
+    #[test]
+    fn names_sort_naturally_without_regard_to_case_folders_first() {
+        assert_eq!(
+            sorted(&folder(), SortKey::Name, true),
+            ["alpha", "Zeta", "Archive.ZIP", "b.png", "File2.txt", "file10.txt", "notes.txt", "Notes (2).txt", "readme"]
+        );
+        assert_eq!(
+            sorted(&folder(), SortKey::Name, false),
+            ["Zeta", "alpha", "readme", "Notes (2).txt", "notes.txt", "file10.txt", "File2.txt", "b.png", "Archive.ZIP"],
+            "the whole order runs backwards, folders still first"
+        );
+    }
+
+    #[test]
+    fn sizes_sort_by_size_and_ties_stay_a_to_z() {
+        assert_eq!(
+            sorted(&folder(), SortKey::Size, true),
+            ["alpha", "Zeta", "readme", "notes.txt", "Notes (2).txt", "b.png", "File2.txt", "file10.txt", "Archive.ZIP"]
+        );
+        assert_eq!(
+            sorted(&folder(), SortKey::Size, false),
+            ["alpha", "Zeta", "Archive.ZIP", "file10.txt", "b.png", "File2.txt", "notes.txt", "Notes (2).txt", "readme"]
+        );
+    }
+
+    #[test]
+    fn dates_sort_by_date_folders_too() {
+        assert_eq!(
+            sorted(&folder(), SortKey::Modified, true),
+            ["Zeta", "alpha", "b.png", "Notes (2).txt", "notes.txt", "file10.txt", "readme", "Archive.ZIP", "File2.txt"]
+        );
+        assert_eq!(
+            sorted(&folder(), SortKey::Modified, false),
+            ["alpha", "Zeta", "File2.txt", "Archive.ZIP", "readme", "file10.txt", "notes.txt", "Notes (2).txt", "b.png"]
+        );
+    }
+
+    #[test]
+    fn types_sort_without_regard_to_case_then_by_name() {
+        let mut items = folder();
+        items.push(Entry {
+            kind: "png File".into(),
+            ..item("a.png", 1, 1)
+        });
+        assert_eq!(
+            sorted(&items, SortKey::Kind, true),
+            ["alpha", "Zeta", "readme", "a.png", "b.png", "File2.txt", "file10.txt", "notes.txt", "Notes (2).txt", "Archive.ZIP"]
+        );
+        assert_eq!(
+            sorted(&items, SortKey::Kind, false),
+            ["alpha", "Zeta", "Archive.ZIP", "File2.txt", "file10.txt", "notes.txt", "Notes (2).txt", "a.png", "b.png", "readme"],
+            "within a type, names stay A to Z"
+        );
+    }
+
+    #[test]
+    fn numbers_in_names_compare_as_numbers() {
+        let items: Vec<Entry> = ["v10", "v9", "v009b", "v1.10", "v1.9", "v1", "x 2", "x 10"]
+            .iter()
+            .map(|n| item(&format!("{n}/"), 0, 0))
+            .collect();
+        assert_eq!(
+            sorted(&items, SortKey::Name, true),
+            ["v1", "v1.9", "v1.10", "v9", "v009b", "v10", "x 2", "x 10"]
+        );
+    }
+
+    #[test]
+    fn the_same_name_in_two_places_has_one_order() {
+        let a = Entry { path: PathBuf::from(r"C:\a\x.txt"), ..item("x.txt", 1, 1) };
+        let b = Entry { path: PathBuf::from(r"C:\b\x.txt"), ..item("x.txt", 1, 1) };
+        for key in [SortKey::Name, SortKey::Size, SortKey::Modified, SortKey::Kind] {
+            assert_eq!(compare(&a, &b, key, true, ("", "")), Ordering::Less);
+            assert_eq!(compare(&b, &a, key, true, ("", "")), Ordering::Greater);
+        }
+    }
+
+    #[test]
+    fn the_cursor_and_anchor_stay_on_their_items_through_a_sort() {
+        let mut t = Tab::new(1, Loc::Dir(PathBuf::from(r"C:\d")));
+        t.set_entries(folder());
+        t.rebuild_view(true);
+        let row = |t: &Tab, name: &str| (0..t.view.len()).find(|&r| t.entry(r).name == name);
+        let readme = row(&t, "readme").unwrap();
+        let b = row(&t, "b.png").unwrap();
+        t.select_only(readme);
+        t.anchor = Some(b);
+        t.sort = SortKey::Size;
+        t.dirty = true;
+        t.rebuild_view(true);
+        assert_eq!(t.cursor, row(&t, "readme"));
+        assert_eq!(t.anchor, row(&t, "b.png"));
+        assert!(t.scroll_to_cursor, "the cursor's item moved, so it is brought into view");
+        // A filter that hides the cursor's item drops the cursor instead of moving it to another.
+        t.filter = "png".into();
+        t.rebuild_view(true);
+        assert_eq!(t.cursor, None);
+        assert_eq!(t.anchor, row(&t, "b.png"));
+    }
+
+    #[test]
+    fn a_share_leads_up_to_its_server_and_the_server_to_the_network() {
+        let dir = |s: &str| Loc::Dir(PathBuf::from(s));
+        assert_eq!(dir(r"\\nas\media\films").parent(), Some(dir(r"\\nas\media")));
+        assert_eq!(dir(r"\\nas\media").parent(), Some(dir(r"\\nas")));
+        assert_eq!(dir(r"\\nas").parent(), Some(Loc::Net));
+        assert_eq!(Loc::Net.parent(), None);
+        assert_eq!(dir(r"\\nas").title(), "nas");
+        assert_eq!(dir(r"\\nas\media").title(), "media");
+        assert_eq!(Loc::Net.title(), "Network");
+        // WSL's distributions are not on the network.
+        assert_eq!(dir(r"\\wsl.localhost\Debian").parent(), Some(Loc::Pc));
+    }
+
+    #[test]
+    fn the_cursor_follows_its_item_into_a_new_listing() {
+        let mut t = Tab::new(1, Loc::Dir(PathBuf::from(r"C:\d")));
+        t.set_entries(listing(&[("a", 1), ("b", 1), ("c", 1)]));
+        t.rebuild_view(false);
+        t.select_only(2);
+        // A new item sorts in before the cursor's.
+        t.set_entries(listing(&[("a", 1), ("aa", 1), ("b", 1), ("c", 1)]));
+        t.rebuild_view(false);
+        assert_eq!(t.cursor, Some(3));
+        assert_eq!(t.entry(3).name, "c");
     }
 }

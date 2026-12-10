@@ -67,6 +67,8 @@ pub(super) enum Action {
     OpenTerminal(PathBuf),
     /// Start this program as administrator, behind the UAC prompt.
     RunAsAdmin(PathBuf),
+    /// Open this file in shellman's Notepad, which sits beside Files.
+    OpenInNotepad(PathBuf),
     /// Sort by this key; the key it is sorted by already turns the order around.
     SortBy(super::tab::SortKey),
     /// Sort ascending (true) or descending.
@@ -129,24 +131,27 @@ impl super::FileMan {
             Action::CopyPath if self.tabs[self.active].loc == Loc::Bin => self.bin_copy_paths(),
             Action::Navigate(loc) => self.navigate(loc),
             Action::NewTab(loc) => {
+                self.commit_rename();
                 self.active = self.push_tab(loc);
+                self.shown_tab();
                 self.save_pending = true;
             }
             Action::CloseTab(i) => {
                 if self.tabs.len() > 1 && i < self.tabs.len() {
+                    self.commit_rename();
                     self.tabs.remove(i);
                     if self.active > i || self.active >= self.tabs.len() {
                         self.active = self.active.saturating_sub(1);
                     }
-                    self.rename = None;
+                    self.shown_tab();
                     self.save_pending = true;
                 }
             }
             Action::SwitchTab(i) => {
-                if i < self.tabs.len() {
+                if i < self.tabs.len() && i != self.active {
+                    self.commit_rename();
                     self.active = i;
-                    self.rename = None;
-                    self.editing_path = None;
+                    self.shown_tab();
                 }
             }
             Action::Back => {
@@ -180,8 +185,11 @@ impl super::FileMan {
             }
             Action::Refresh => self.load(self.active),
             Action::OpenRow(r) => {
-                let e = self.tabs[self.active].entry(r).clone();
-                self.open_entry(&e, false);
+                // The row is from the frame that was clicked; a listing that came in since may
+                // have fewer.
+                if let Some(e) = self.tabs[self.active].view.get(r).map(|&i| self.tabs[self.active].entries[i].clone()) {
+                    self.open_entry(&e, false);
+                }
             }
             Action::OpenSelected => {
                 let sel = self.tabs[self.active].selection();
@@ -191,16 +199,14 @@ impl super::FileMan {
                 }
             }
             Action::Rename => {
-                let tab = &self.tabs[self.active];
-                let row = tab
-                    .cursor
-                    .filter(|&c| tab.selected.contains(&tab.entry(c).path));
-                let entry = row.map(|r| tab.entry(r)).or_else(|| {
-                    tab.selection()
-                        .first()
-                        .and_then(|e| tab.row_of(&e.path).map(|r| tab.entry(r)))
-                });
-                if let Some(e) = entry {
+                let tab = &mut self.tabs[self.active];
+                let row = tab.cursor.filter(|&c| c < tab.view.len() && tab.selected.contains(&tab.entry(c).path));
+                let row = row.or_else(|| tab.selection().first().and_then(|e| tab.row_of(&e.path)));
+                if let Some(r) = row {
+                    // The box is drawn in the item's row, so the row is brought into view.
+                    tab.cursor = Some(r);
+                    tab.scroll_to_cursor = true;
+                    let e = tab.entry(r);
                     self.rename = Some(Rename {
                         path: e.path.clone(),
                         text: e.name.clone(),
@@ -264,6 +270,11 @@ impl super::FileMan {
                     .iter()
                     .map(|&i| tab.entries[i].path.clone())
                     .collect();
+                // Shift+arrows go on from the first item, as in Explorer.
+                if !tab.view.is_empty() {
+                    tab.anchor = Some(0);
+                    tab.cursor = tab.cursor.or(Some(0));
+                }
             }
             Action::MenuPress(row) => {
                 if let Some(t) = self.menu_target(row, false) {
@@ -273,7 +284,7 @@ impl super::FileMan {
             Action::MenuOpen(row, pos, extended) => self.open_menu(row, pos, extended),
             Action::MenuKey => {
                 let tab = &self.tabs[self.active];
-                let row = tab.cursor.filter(|&c| tab.selected.contains(&tab.entry(c).path));
+                let row = tab.cursor.filter(|&c| c < tab.view.len() && tab.selected.contains(&tab.entry(c).path));
                 let at = row
                     .and_then(|r| self.row_rects.get(&r).copied())
                     .filter(|r| r.intersects(tab.view_rect));
@@ -286,6 +297,14 @@ impl super::FileMan {
                         eprintln!("files: {e}");
                     }
                 });
+            }
+            Action::OpenInNotepad(file) => {
+                let notepad = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("shellman-notepad.exe")));
+                if let Some(notepad) = notepad {
+                    if let Err(e) = std::process::Command::new(notepad).arg(&file).spawn() {
+                        eprintln!("files: could not start Notepad: {e}");
+                    }
+                }
             }
             Action::RunAsAdmin(program) => {
                 // The worker waits for the prompt; the shell's `runas` wants COM on its thread.
@@ -368,6 +387,16 @@ impl super::FileMan {
         self.arrive();
     }
 
+    /// After another tab is brought to the front: it scrolls back to where it was left (the
+    /// scrolled view is shared by every tab), and nothing of the last tab's is still being edited.
+    fn shown_tab(&mut self) {
+        let tab = &mut self.tabs[self.active];
+        tab.scroll_to = Some(tab.list_offset);
+        tab.band = None;
+        self.rename = None;
+        self.editing_path = None;
+    }
+
     /// Reset the active tab for the folder it now shows, and list it.
     pub(super) fn arrive(&mut self) {
         let tab = &mut self.tabs[self.active];
@@ -379,7 +408,10 @@ impl super::FileMan {
         tab.anchor = None;
         tab.filter.clear();
         tab.expect_new = None;
+        // Every tab shares the one scrolled view: a new folder starts at its top, not where the
+        // last one was left.
         tab.list_offset = 0.0;
+        tab.scroll_to = Some(0.0);
         self.thumbs.cancel_pending();
         self.counts.cancel();
         self.bin_sort(self.active);
