@@ -14,8 +14,9 @@ accent color, fast.
 | `apps/files` | File Explorer windows | working: tabs, list/grid, thumbnails, shell menu, auto-refresh, Ctrl+H hides or shows hidden files, the Recycle Bin as a place (`--recycle-bin`). No settings UI |
 | `apps/bar` | taskbar, tray, clock, Start button (as a top bar and a dock) | working: a top bar and a dock on every monitor, tray, pins (helper-process apps such as Steam included), Win+1-9, fullscreen step-aside, hover previews |
 | `apps/launcher` | Start menu and search | working: Spotlight-style panel, app grid, ranked search, most used, the Win key (through the switcher's hook) |
-| `apps/switcher` | Alt+Tab; its hook also takes Win, Win+Tab, Win+N, Ctrl+Shift+Esc | working: Alt+Tab with live previews |
+| `apps/switcher` | Alt+Tab; its hook also takes Win, Win+Tab, Win+N, Win+V, Ctrl+Shift+Esc | working: Alt+Tab with live previews |
 | `apps/taskview` | Task View (Win+Tab) | working: every window as a live preview over the monitor in front, keyboard and mouse, close from the tile |
+| `apps/clipboard` | clipboard history (Win+V) | working: text (with its HTML and RTF), pictures and file lists, pins, search, paste into the app in front, Settings › Clipboard |
 | `apps/desktop` | wallpaper window | working: wallpaper per monitor; keeps Windows' modern-app host running; hands a right-click to the shelf |
 | `apps/shelf` | desktop icons, the desktop's right-click menu | stage 1 working: the shelf on every monitor or the primary only (drop zone, Desktop / Downloads / Recent stacks that fan open, drag out, drop in), the right-click menu on every monitor, Settings › Desktop; stage 2 working: the Today and Now playing widgets top right (primary or every monitor); arrange mode (Edit desktop…: drag the shelf and each widget, snapping, saved per monitor) |
 | `apps/tasks` | Task Manager (Ctrl+Shift+Esc, through the switcher's hook) | working: Processes (apps and background, grouped, sort, search, End task / End process tree / details), Performance (CPU, memory, GPUs, disks, network), Services (read-only: status, startup type, PID, description, sort, search, go to process; read through the SCM in `crates/core/src/services`, off the UI thread, only while the page shows). End task / tree try unelevated first and, only when Windows refuses, go through `shellman-elevate`'s `end-processes <pid>:<start time>...` behind the UAC prompt (the helper rechecks start time and refuses critical processes); critical processes stay un-endable. Reads through `crates/core/src/procs` |
@@ -656,6 +657,60 @@ running the exe again does the same. Each signal toggles it. The session starts 
   in points and does not follow it yet).
 - Known limits: elevated windows can't be closed from it; no virtual desktops.
 
+## Clipboard history (10 Dec)
+
+`apps/clipboard` (`shellman-clipboard.exe`), a resident process like Task View: Win+V (the
+switcher's hook, `clipkey`: Win+V with no other modifier, only while shellman is the shell and the
+exe is there; the V, its repeats and its release are swallowed and the mask key keeps Win's
+release from opening Start) signals `Local\shellman-clipboard-summon<instance>`, or starts it.
+The session starts it with `--background`.
+
+- **Where it lives, and why its own process**: the watcher and the panel share one process. The
+  panel has to be warm (a cold GPUI start is 0.7 to 1.4 s to a window), the history with its
+  pictures has to live where it is drawn (no copying it between processes), and reading other
+  apps' clipboard data is the riskiest parsing the shell does: a bad DIB or a hung owner can only
+  take this process down, never Alt+Tab, the bar or the launcher, and the session restarts it
+  alone. The watcher is a message-only window on its own thread (`AddClipboardFormatListener`),
+  asleep in `GetMessageW` until something is copied; the panel is a glass surface, cloaked and
+  shrunk until summoned.
+- **What it keeps**: text (with its HTML Format and Rich Text Format, so a paste keeps the
+  formatting; HTML copied without text gets its text from the HTML; Shift+Enter or Shift+click pastes plain text), pictures (kept as PNG, drawn from a
+  240 by 144 thumbnail; a picture over 40 million pixels is not kept) and file lists (with the
+  copy or move effect). Text over 4 MiB is not kept. Copying the same thing again moves it to the
+  top. 50 unpinned items, and unpinned pictures together under 96 MiB; pinned items are not
+  counted.
+- **What it never keeps**: anything marked `ExcludeClipboardContentFromMonitorProcessing` or
+  `Clipboard Viewer Ignore`, or with `CanIncludeInClipboardHistory` set to 0 (password managers
+  mark their copies so). Its own pastes are not recorded again.
+- **Saved**: pinned items always, in `%APPDATA%\shellman\clipboard\history.json` with pictures as
+  PNGs beside it (written atomically by a saver thread, the newest snapshot winning); unpinned
+  ones only with Settings › Clipboard › Keep after restarting.
+- **Settings › Clipboard**: history on or off (off clears the unpinned items and records
+  nothing), keep after restarting, Clear. Clear is a count in `clipboard.json`; the history clears
+  its unpinned items when it differs from the count it last acted on (kept in `history.json`), so
+  Clear works whether the history is running or not.
+- **The panel**: below the caret of the app in front (`GetGUIThreadInfo`), else above it, else at
+  the pointer, on that monitor at its scale. Search, Up and Down, Ctrl+Home and Ctrl+End, Enter
+  pastes, Delete removes, Ctrl+P pins, Esc closes; the mouse selects on hover, pastes on a click
+  and has pin and delete buttons on each card and Clear all. A paste puts the item on the
+  clipboard, gives the foreground back to the window that was in front, waits for Win, Shift,
+  Ctrl and Alt to be released and sends Ctrl+V. Every card, button and the search field is named
+  for screen readers.
+- **Checked**: unit tests for the history (cap, picture budget, de-duplication keeping pins,
+  restore), reading and writing every format, HTML without text, exclusion marks, the saved store
+  and the clear protocol, `clipkey`'s decisions; the panel in a `--gpui-preview` copy; the real
+  watcher (release build, its own config folder) recording text, HTML, a picture and three files
+  copied by other processes and leaving out copies marked private, 12 copies in a row with no
+  copy failing, the history kept across a restart with Keep after restarting on, Settings ›
+  Clipboard; pastes into Notepad and into Edge on a third monitor (HTML kept its bold, italic and
+  link, Shift+Enter gave plain text, a picture found by searching "picture" arrived as a PNG), the
+  panel opening on that monitor. Idle: 52 MB working set, 100 MB private (13 MB before the
+  panel's GPUI starts), CPU like the other residents (0.1 to 0.3 s of CPU each 30 s idle). Not checked: Win+V
+  through the real hook (a test copy installs none, and the installed switcher was left alone),
+  Remote Desktop.
+- **Known limits**: no sync between PCs, no emoji or GIF tabs as in Windows' own; pictures are
+  matched by their pixels only, so the same picture copied from two apps is one item.
+
 ## Desktop
 
 - Plain Win32 window per monitor (class `ShellmanDesktop`) at the bottom of the z-order. One kept
@@ -1145,7 +1200,7 @@ the longest lived and first started app). Measured on 26300 (build 10.0.26100.98
   hidden, and when the host ends the role is empty, so the supervisor gives it back to the bar.
 - It starts StartMenuExperienceHost, SearchHost and TextInputHost (~116 MB); Win alone would open
   Windows' Start (see the switcher's `winkey`). Win+A opens Quick settings; Win+R, Win+V, Win+S,
-  Win+N, Win+Shift+S open nothing; Win+Tab only focuses an empty staging window.
+  Win+N, Win+Shift+S open nothing (shellman's own Win+V is the clipboard history); Win+Tab only focuses an empty staging window.
 - `IDesktopWallpaper` is still unavailable with it running.
 - Blur does not need it: DWM only needs the transparency state its immersive shell publishes,
   and the session publishes that itself (see "Transparency" under the session). With the host

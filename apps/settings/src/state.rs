@@ -6,6 +6,7 @@ use crate::sections::{AboutView, AccessView, AppsView, DateTimeView, DefaultApps
 use gpui::{Entity};
 use shellman_core::frames::FramesSettings;
 use shellman_core::settings::bar::BarSettings;
+use shellman_core::settings::clipboard::ClipboardSettings;
 use shellman_core::settings::desktop::DesktopSettings;
 use shellman_core::settings::dock::DockSettings;
 use shellman_core::settings::launcher::LauncherSettings;
@@ -31,6 +32,7 @@ pub struct State {
     pub dock_names: Vec<String>,
     pub bar: BarSettings,
     pub launcher: LauncherSettings,
+    pub clipboard: ClipboardSettings,
     pub shell: ShellSettings,
     pub saver: Saver,
     pub thumbs: GpuiIcons,
@@ -87,6 +89,7 @@ impl State {
             dock_names: Vec::new(),
             bar: BarSettings::load(),
             launcher: LauncherSettings::load(),
+            clipboard: ClipboardSettings::load(),
             shell: ShellSettings::load(),
             saver: Saver::new(),
             thumbs: GpuiIcons::new(),
@@ -166,6 +169,11 @@ impl State {
         self.saver.run(move || launcher.save());
     }
 
+    pub fn save_clipboard(&self) {
+        let clipboard = self.clipboard.clone();
+        self.saver.run(move || clipboard.save());
+    }
+
     pub fn save_shell(&self) {
         let shell = self.shell;
         self.saver.run(move || shell.save());
@@ -205,6 +213,12 @@ impl State {
         if let Ok(launcher) = LauncherSettings::try_load() {
             if launcher != self.launcher {
                 self.launcher = launcher;
+                changed = true;
+            }
+        }
+        if let Ok(clipboard) = ClipboardSettings::try_load() {
+            if clipboard != self.clipboard {
+                self.clipboard = clipboard;
                 changed = true;
             }
         }
