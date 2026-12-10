@@ -238,16 +238,20 @@ pub(super) fn clamp_scroll(offset: f32, content_h: f32, view_h: Option<f32>) -> 
 /// An empty element, put first among the scrolled rows, that asks for one more frame when the
 /// offset GPUI ends up drawing at is not `drawn_at`, the one the rows were picked for. That
 /// happens when the view's height changes (a resize) and GPUI clamps the offset to the new end.
+///
+/// The frame is asked for through `on_next_frame`: GPUI does not redraw for a view notified while
+/// a frame is being laid out.
 pub(super) fn scroll_watch(
     handle: gpui::ScrollHandle,
     drawn_at: f32,
     view: gpui::Entity<super::FilesView>,
 ) -> impl IntoElement {
     gpui::canvas(
-        move |_, _, cx| {
+        move |_, window, _| {
             let now = -f32::from(handle.offset().y);
             if (now - drawn_at).abs() > 0.5 {
-                view.update(cx, |_, cx| cx.notify());
+                let view = view.clone();
+                window.on_next_frame(move |_, cx| view.update(cx, |_, cx| cx.notify()));
             }
         },
         |_, _, _, _| {},
