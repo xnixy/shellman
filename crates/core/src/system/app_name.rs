@@ -79,6 +79,7 @@ fn own_app_name(exe: &Path) -> Option<&'static str> {
         "tasks" => "Task Manager",
         "taskview" => "Task View",
         "terminal" => "Terminal",
+        "photos" => "Photos",
         "control" => "Control Centre",
         "shelf" => "Shelf",
         _ => return None,

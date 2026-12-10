@@ -1,4 +1,4 @@
-//! The nine icons ("Neon"): a graphite plate tinted by the app's hue, a vivid two-hue glyph with a
+//! The ten icons ("Neon"): a graphite plate tinted by the app's hue, a vivid two-hue glyph with a
 //! soft glow. Each is an SVG template (`svg/<app>.svg`, and `svg/<app>-small.svg` redrawn chunkier
 //! for 16-24 px) whose colours are tokens `@L C H A@`; `render` fills them in from the accent
 //! (see `color::token`) and rasterises the result with resvg.
@@ -18,10 +18,11 @@ pub enum Kind {
     Launcher,
     Control,
     Updater,
+    Photos,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 9] = [
+    pub const ALL: [Kind; 10] = [
         Kind::Shellman,
         Kind::Files,
         Kind::Settings,
@@ -31,6 +32,7 @@ impl Kind {
         Kind::Launcher,
         Kind::Control,
         Kind::Updater,
+        Kind::Photos,
     ];
 
     /// The icon's file name stem (`assets/icons/<name>.ico`).
@@ -45,6 +47,7 @@ impl Kind {
             Kind::Launcher => "launcher",
             Kind::Control => "control",
             Kind::Updater => "updater",
+            Kind::Photos => "photos",
         }
     }
 
@@ -69,7 +72,8 @@ impl Kind {
             Installer => "installer",
             Launcher => "launcher",
             Control => "control",
-            Updater => "updater"
+            Updater => "updater",
+            Photos => "photos"
         )
     }
 }

@@ -2,7 +2,7 @@
 
 I wanted Windows 11 to look and feel the way I want, so I'm replacing the shell. shellman takes
 the place of `explorer.exe`: its own top bar, dock, desktop, launcher, Alt+Tab, Task View,
-control centre, file manager, terminal, settings and task manager, written in Rust.
+control centre, file manager, terminal, photo viewer, settings and task manager, written in Rust.
 
 Everything is drawn with [GPUI](https://www.gpui.rs/), the UI framework from the Zed editor, and
 follows one accent colour and light or dark mode. The bits of the shell that sit on the desktop
@@ -36,6 +36,13 @@ want it. It runs on its own copy of ConPTY, so it doesn't depend on the one your
 Processes grouped by app (with their icons), live graphs, services and startup apps.
 
 ![Task Manager, Performance page](docs/screenshots/task-manager.png)
+
+### Photos
+
+A picture viewer (zoom, pan, rotate, full screen, animated GIFs and WebPs, HEIC and AVIF when
+Windows has their codecs) and a library of your Pictures folder, and any others you add, sorted
+by the month each photo was taken. The installer puts it in pictures' "Open with"; making it the
+app pictures open in is up to you, in Settings > Default apps.
 
 ### Settings
 
@@ -182,6 +189,7 @@ The Neon icon pack is generated: edit `tools/neon/make.py` and run `python tools
 | `apps/files`, `apps/pickhook` | Files, and the hook that gives other apps its Open and Save dialogs |
 | `apps/terminal` | Terminal, with its bundled ConPTY |
 | `apps/settings`, `apps/tasks` | Settings and Task Manager |
+| `apps/photos` | Photos: the picture viewer and the library of your photos |
 | `apps/elevate` | The administrator helper: anything that needs admin rights, behind a UAC prompt |
 | `apps/setup`, `apps/installer` | The command-line setup tool (`shellman-setup`) and the one-file installer |
 | `apps/update`, `crates/update` | Automatic updates: finding, checking and installing a new release |
