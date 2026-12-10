@@ -84,6 +84,7 @@ fn own_app_name(exe: &Path) -> Option<&'static str> {
         "control" => "Control Centre",
         "clipboard" => "Clipboard history",
         "shelf" => "Shelf",
+        "snip" => "Snip",
         _ => return None,
     })
 }

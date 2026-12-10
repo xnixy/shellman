@@ -1,0 +1,33 @@
+[package]
+name = "shellman-snip"
+version = "0.1.0"
+edition.workspace = true
+description = "Shellman's snipping tool: a frozen screen to snip from, the clipboard, and a small editor"
+license.workspace = true
+publish = false
+
+[dependencies]
+gpui.workspace = true
+# GPUI's own image frames (the captures are handed to it in these), and PNG and JPEG for saving;
+# the version and the formats GPUI already builds.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# Draws the editor's marks (and their text) onto the snip; the version GPUI builds, with text.
+resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts"] }
+shellman-core.workspace = true
+shellman-gpui.workspace = true
+shellman-icons.workspace = true
+# Save as: the Files picker.
+shellman-pick.workspace = true
+shellman-ui.workspace = true
+# Desktop duplication (DXGI) captures what the compositor shows: HDR, and DirectComposition
+# content such as shellman's own glass.
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[build-dependencies]
+shellman-buildinfo.workspace = true
+winresource.workspace = true

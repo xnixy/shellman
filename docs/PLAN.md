@@ -16,12 +16,13 @@ accent color, fast.
 | `apps/launcher` | Start menu and search | working: Spotlight-style panel, app grid, ranked search, most used, the Win key (through the switcher's hook), a run box (Win+R), files and folders in the search (Win+S) |
 | `apps/switcher` | Alt+Tab; its hook also takes Win, Win+Tab, Win+N, Win+V, Win+R, Win+S, Ctrl+Shift+Esc | working: Alt+Tab with live previews |
 | `apps/taskview` | Task View (Win+Tab) | working: every window as a live preview over the monitor in front, keyboard and mouse, close from the tile |
+| `apps/snip` | Snipping Tool (Win+Shift+S, Print Screen) | first cut: a frozen overlay on every monitor (rectangle, window, full screen, free-form), the clipboard, a toast, an editor (pen, highlighter, arrow, rectangle, text, crop, undo, copy, save, save as, Files), delayed snips; Windows' tool stays a choice in Settings › Screenshots. Tried by hand on one monitor of three (10 Dec) |
 | `apps/clipboard` | clipboard history (Win+V) | working: text (with its HTML and RTF), pictures and file lists, pins, search, paste into the app in front, Settings › Clipboard |
 | `apps/desktop` | wallpaper window | working: wallpaper per monitor; keeps Windows' modern-app host running; hands a right-click to the shelf |
 | `apps/shelf` | desktop icons, the desktop's right-click menu | stage 1 working: the shelf on every monitor or the primary only (drop zone, Desktop / Downloads / Recent stacks that fan open, drag out, drop in), the right-click menu on every monitor, Settings › Desktop; stage 2 working: the Today and Now playing widgets top right (primary or every monitor); arrange mode (Edit desktop…: drag the shelf and each widget, snapping, saved per monitor) |
 | `apps/tasks` | Task Manager (Ctrl+Shift+Esc, through the switcher's hook) | working: Processes (apps and background, grouped, sort, search, End task / End process tree / details), Performance (CPU, memory, GPUs, disks, network), Services (read-only: status, startup type, PID, description, sort, search, go to process; read through the SCM in `crates/core/src/services`, off the UI thread, only while the page shows). End task / tree try unelevated first and, only when Windows refuses, go through `shellman-elevate`'s `end-processes <pid>:<start time>...` behind the UAC prompt (the helper rechecks start time and refuses critical processes); critical processes stay un-endable. Reads through `crates/core/src/procs` |
 | `apps/terminal` | Windows Terminal | stage 2: tabs, selection, mouse, profiles; `-d`/`-p`/`-e`/`--hold`; shellman's "Open Terminal here" opens it; can be Windows' default terminal (`--register-default-terminal`). Stage 3: find, split panes, colour schemes, Settings › Terminal, the UI language's names and focus. Next: the warning before a large paste, the wheel over an unfocused pane, splits kept across restarts |
-| `apps/settings` | Settings pages for the shell | working: Appearance, Desktop, Dock, Top bar, Launcher, About; rebuilt Windows pages: Sound, Display, Apps, Startup, Fonts, Mouse & keyboard, Power, Date, time & region, Storage, Default apps (changes through Windows Settings), Accessibility, Privacy & security, Windows Update |
+| `apps/settings` | Settings pages for the shell | working: Appearance, Desktop, Dock, Top bar, Launcher, About; rebuilt Windows pages: Sound, Display, Apps, Startup, Fonts, Mouse & keyboard, Power, Date, time & region, Storage, Default apps (changes through Windows Settings), Accessibility, Privacy & security, Windows Update; Screenshots (the snipping tool) |
 | `apps/session` | the shell process itself | the shell: the per-user Winlogon `Shell` value points at it (in daily use since 2026-11-12). Starts and supervises the apps, runs startup items, safety net, `--install`/`--uninstall` |
 | `apps/setup` | the install engine | `shellman-setup`: `install`, `update [--restart]`, `status`, `uninstall [--revert]`; a library plus a console tool that also works from a release folder (see Install and update) |
 | `apps/installer` | the installer and uninstaller | `shellman-installer`: one packed exe with a glass wizard; Apps & features runs its `--uninstall` (see Install and update) |
@@ -711,6 +712,56 @@ running the exe again does the same. Each signal toggles it. The session starts 
   point stood in), "N of M" (more windows than fit), Remote Desktop, the text size (geometry is
   in points and does not follow it yet).
 - Known limits: elevated windows can't be closed from it; no virtual desktops.
+
+## Snipping tool (10 Dec)
+
+`apps/snip` (`shellman-snip.exe`), resident like Task View: the session starts it with
+`--background`; Win+Shift+S and Print Screen (the switcher's hook, `snipkey`, under the same rules
+as before: Print Screen only while Windows' `PrintScreenKeyForSnippingEnabled` is on) set
+`Local\shellman-snip-summon<instance>`, or start the exe, whose first run snips. Settings ›
+Screenshots has "Use Windows' Snipping Tool": on, the keys go to `ms-screenclip:` as before. When
+the chosen tool is missing the other is used.
+
+- **Why resident**: a new GPUI process takes 200 to 250 ms to show anything (see Opening speed),
+  and a snip should freeze the screen at once.
+- **Capture**: DXGI desktop duplication per output (`capture/dxgi.rs`), so HDR and
+  DirectComposition content (shellman's own glass) come out as the compositor shows them; GDI
+  would not. HDR outputs are duplicated as half floats (`DuplicateOutput1`, R16G16B16A16) and
+  mapped to sRGB by the monitor's SDR white level, with a soft roll-off above 0.9 of white
+  (`capture/hdr.rs`). Rotated outputs are turned back (`capture/rotate.rs`). The D3D devices are
+  made at start (170 ms) and kept; a duplication is made per snip. A new duplication's first
+  frame is the pointer's alone (`LastPresentTime` 0, a black picture, on every monitor here), and
+  the desktop's picture follows 5 to 10 ms later, so frames are taken until one has it (at most
+  10). Measured in a release build on three 4K monitors at 115% (two HDR): all three captured in
+  50 to 60 ms.
+- **The overlay**: one window per monitor, so each draws at its own scale; they stay open and
+  cloaked between snips, and each is uncloaked once it has drawn its picture (`on_next_frame`).
+  The capture is done on the summon thread and handed to GPUI as its own BGRA frame, without
+  another copy. The toolbar (rectangle, window, full screen, free-form, close) sits at the top of
+  the monitor the pointer was on, with a line saying what to do; Esc, the close button or the
+  foreground going elsewhere gives up. Keys: Tab and Shift+Tab move over the toolbar, Left and
+  Right or 1 to 4 change the mode, Enter snips the window in front (Window) or the screen
+  (Full screen). The last mode is kept.
+- **After a snip**: it goes to the clipboard as CF_DIBV5 and PNG, is saved too when "Save every
+  snip" is on (`Pictures\Screenshots` by default, `Screenshot 2026-12-10 093015.png`, PNG or JPEG),
+  and a glass toast at the top right of its monitor shows the thumbnail; clicking opens the
+  editor, its buttons snip again after 3, 5 or 10 s.
+- **The editor**: the steps (marks and crops) are kept on the snip and the picture is drawn again
+  by resvg off the UI thread after each one (one SVG for screen, clipboard and file), so undo is
+  only taking the last step off. Copy, Save (a new file in the folder), Save as (the Files
+  picker), Show in Files, New snip and delayed ones.
+- **Tried by hand** (10 Dec, release build, a `SHELLMAN_INSTANCE=-dev` copy on the third monitor,
+  driven by synthetic input): rectangle, window, full screen and free-form snips, Esc, the
+  clipboard, saving, the toast with its thumbnail and file name, and the editor (pen, highlighter,
+  arrow, rectangle, text, undo, crop, copy, save, Show in Files, a snip in 3 s, which
+  minimises the editor first) all work.
+  Summon to overlay on screen: 97 to 112 ms with the tool resident, 125 to 215 ms with the editor
+  open (`SHELLMAN_TIMING=1`: the switcher logs `snip key`, the tool `summoned`, `captured`,
+  `revealed … ms after the summon` and `overlay presented`). The real keys were not pressed: the
+  test summoned through the same event the switcher's hook sets (`Local\shellman-snip-summon-dev`),
+  which leaves out only the hook itself.
+- **Not done yet**: Window mode picks top-level windows only; a free-form snip's outline is not
+  smoothed.
 
 ## Clipboard history (10 Dec)
 

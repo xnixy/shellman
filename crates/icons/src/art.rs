@@ -1,4 +1,4 @@
-//! The ten icons ("Neon"): a graphite plate tinted by the app's hue, a vivid two-hue glyph with a
+//! The eleven icons ("Neon"): a graphite plate tinted by the app's hue, a vivid two-hue glyph with a
 //! soft glow. Each is an SVG template (`svg/<app>.svg`, and `svg/<app>-small.svg` redrawn chunkier
 //! for 16-24 px) whose colours are tokens `@L C H A@`; `render` fills them in from the accent
 //! (see `color::token`) and rasterises the result with resvg.
@@ -18,12 +18,14 @@ pub enum Kind {
     Launcher,
     Control,
     Updater,
+    /// The snipping tool: a picture inside crop marks.
+    Snip,
     Notepad,
     Photos,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 11] = [
+    pub const ALL: [Kind; 12] = [
         Kind::Shellman,
         Kind::Files,
         Kind::Settings,
@@ -33,6 +35,7 @@ impl Kind {
         Kind::Launcher,
         Kind::Control,
         Kind::Updater,
+        Kind::Snip,
         Kind::Notepad,
         Kind::Photos,
     ];
@@ -49,6 +52,7 @@ impl Kind {
             Kind::Launcher => "launcher",
             Kind::Control => "control",
             Kind::Updater => "updater",
+            Kind::Snip => "snip",
             Kind::Notepad => "notepad",
             Kind::Photos => "photos",
         }
@@ -76,6 +80,7 @@ impl Kind {
             Launcher => "launcher",
             Control => "control",
             Updater => "updater",
+            Snip => "snip",
             Notepad => "notepad",
             Photos => "photos"
         )

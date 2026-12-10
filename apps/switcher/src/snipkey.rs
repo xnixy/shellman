@@ -1,18 +1,22 @@
-//! Win+Shift+S and Print Screen open Windows' snip overlay instead of nothing.
+//! Win+Shift+S and Print Screen open a snip: shellman's own snipping tool, or Windows' when the
+//! user chose it ("Use Windows' Snipping Tool" in Settings, `SnipSettings::use_windows_tool`).
 //!
 //! Explorer handles both keys. With shellman as the shell nothing does (for Win+Shift+S, not even
 //! Windows' host for modern apps: seen on 26300). The switcher's hook (`keys`) asks here on each
 //! key: S pressed while a Win key and Shift are held (and no Ctrl or Alt), and Print Screen pressed
-//! alone, are swallowed, their repeats and releases too, and the overlay is opened. Print Screen is
+//! alone, are swallowed, their repeats and releases too, and a snip is started. Print Screen is
 //! taken only while Windows' "Use the Print screen key to open screen capture" is on
 //! (`HKCU\Control Panel\Keyboard`, `PrintScreenKeyForSnippingEnabled`; on when the value is absent,
 //! as in Windows 11). Off, the key passes, and Windows copies the screen to the clipboard as
 //! before. Alt+Print Screen, Win+Print Screen and the others pass too. For Win+Shift+S, one press
 //! of the unused mask key goes in place of the S, so that Win's release is not taken for a lone
-//! tap. Only while shellman is the shell and Snipping Tool is installed (its alias
-//! `SnippingTool.exe` is there).
+//! tap. Only while shellman is the shell, and the chosen tool (or, failing it, the other) is there.
 //!
-//! The overlay is Snipping Tool's, opened by its link `ms-screenclip:`. Snipping Tool is a
+//! Shellman's tool (`shellman-snip.exe`) stays resident: its named event
+//! `Local\shellman-snip-summon<instance>` is set, and it freezes the screen at once. When it is not
+//! running it is started, and its first run snips.
+//!
+//! Windows' overlay is Snipping Tool's, opened by its link `ms-screenclip:`. Snipping Tool is a
 //! packaged app, and the link reaches it only while something hosts the immersive shell: Explorer,
 //! or the host shellman runs without it (`app_host`). Without one, ShellExecute answers yes and
 //! nothing opens. So the link is opened when the host is up; else the host is asked for, as Windows
@@ -35,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Pass,
-    /// Swallow it and open the snip overlay.
+    /// Swallow it and start a snip.
     Open,
     /// Swallow it (a repeat, or the release of a key that opened the overlay).
     Swallow,
@@ -101,6 +105,24 @@ pub fn route(available: bool, reachable: bool, start_host: impl FnOnce() -> bool
     }
 }
 
+/// Which snipping tool a key starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Shellman,
+    Windows,
+}
+
+/// The tool for a key: the one the user chose when it is there, else the other, else none (the
+/// key passes). `own`: `shellman-snip.exe` is beside the switcher; `windows`: Snipping Tool is
+/// installed.
+pub fn pick(use_windows: bool, own: bool, windows: bool) -> Option<Tool> {
+    match (use_windows, own, windows) {
+        (false, true, _) | (true, true, false) => Some(Tool::Shellman),
+        (_, _, true) => Some(Tool::Windows),
+        _ => None,
+    }
+}
+
 /// The key taken (its code), 0 for none.
 static HELD: AtomicU16 = AtomicU16::new(0);
 
@@ -131,14 +153,22 @@ pub fn on_key(vk: VIRTUAL_KEY, down: bool, mods: impl FnOnce() -> crate::taskkey
             true
         }
         Verdict::Open => {
-            if !ours() {
+            let Some(tool) = chosen() else {
                 return false;
-            }
+            };
             HELD.store(vk.0, Ordering::Release);
             // With Win down, Windows must see a key, or Win's release opens Start. For both keys,
             // it makes this process the last input's sender, so it may hand on the foreground.
             crate::keys::send_mask();
-            std::thread::spawn(open);
+            shellman_core::timing::mark("snip key");
+            match tool {
+                Tool::Shellman => {
+                    std::thread::spawn(summon_own);
+                }
+                Tool::Windows => {
+                    std::thread::spawn(open);
+                }
+            }
             true
         }
     }
@@ -159,18 +189,49 @@ fn alias() -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(local).join(r"Microsoft\WindowsApps\SnippingTool.exe"))
 }
 
-/// Whether the keys are shellman's: it is the shell, and Snipping Tool is there to open.
-fn ours() -> bool {
+/// The tool the keys start, or none when they are not shellman's: it is not the shell, or no tool
+/// is there to start.
+fn chosen() -> Option<Tool> {
     static SNIPPING_TOOL: OnceLock<bool> = OnceLock::new();
+    if !crate::winkey::shellman_is_shell() {
+        return None;
+    }
     // The alias is a reparse point (an app execution link): look at the link itself.
-    let installed = *SNIPPING_TOOL.get_or_init(|| alias().is_some_and(|a| std::fs::symlink_metadata(a).is_ok()));
-    installed && crate::winkey::shellman_is_shell()
+    let windows = *SNIPPING_TOOL.get_or_init(|| alias().is_some_and(|a| std::fs::symlink_metadata(a).is_ok()));
+    let own = own_exe().is_some_and(|p| p.exists());
+    // Read at each press, so a change in Settings counts at once (a small file, read in well
+    // under a millisecond).
+    let use_windows = shellman_core::settings::snip::SnipSettings::load().use_windows_tool;
+    pick(use_windows, own, windows)
+}
+
+/// `shellman-snip.exe`, beside this program.
+fn own_exe() -> Option<std::path::PathBuf> {
+    std::env::current_exe().ok()?.parent().map(|d| d.join("shellman-snip.exe"))
+}
+
+/// Shellman's snipping tool: signal the resident one, or start it (its first run snips).
+fn summon_own() {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+    let instance = std::env::var("SHELLMAN_INSTANCE").unwrap_or_default();
+    let name = HSTRING::from(format!("Local\\shellman-snip-summon{instance}"));
+    // SAFETY: the handle is closed once set.
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, &name) {
+            let _ = SetEvent(event);
+            let _ = CloseHandle(event);
+            return;
+        }
+    }
+    shellman_core::sibling::start("snip");
 }
 
 /// How long a press waits for the host to come up; it took half a second when measured.
 const HOST_WAIT: Duration = Duration::from_secs(5);
 
-/// Open the overlay, or Snipping Tool's window: see the module's note. Blocks while the host
+/// Open Windows' overlay, or Snipping Tool's window: see the module's note. Blocks while the host
 /// starts, so it runs on a thread of its own; a press meanwhile is dropped.
 fn open() {
     static BUSY: AtomicBool = AtomicBool::new(false);
@@ -300,6 +361,19 @@ mod tests {
         assert_eq!(route(false, false, never), Route::Alias, "the user said Never, or no host here");
         assert_eq!(route(false, true, || true), Route::Link, "started on demand");
         assert_eq!(route(false, true, || false), Route::Alias, "it did not come up in time");
+    }
+
+    #[test]
+    fn the_chosen_tool_is_used_when_it_is_there_else_the_other() {
+        assert_eq!(pick(false, true, true), Some(Tool::Shellman));
+        assert_eq!(pick(false, true, false), Some(Tool::Shellman));
+        assert_eq!(pick(true, true, true), Some(Tool::Windows));
+        assert_eq!(pick(true, false, true), Some(Tool::Windows));
+        // The chosen one missing: the other.
+        assert_eq!(pick(true, true, false), Some(Tool::Shellman));
+        assert_eq!(pick(false, false, true), Some(Tool::Windows));
+        assert_eq!(pick(false, false, false), None);
+        assert_eq!(pick(true, false, false), None);
     }
 
     #[test]

@@ -11,6 +11,7 @@ use shellman_core::settings::desktop::DesktopSettings;
 use shellman_core::settings::dock::DockSettings;
 use shellman_core::settings::launcher::{LauncherSettings, RunHistory};
 use shellman_core::settings::shell::ShellSettings;
+use shellman_core::settings::snip::SnipSettings;
 use shellman_core::system::app_name;
 use shellman_gpui::icons::GpuiIcons;
 use shellman_gpui::theme::Palette;
@@ -38,6 +39,10 @@ pub struct State {
     /// The Launcher page's folder picker for a folder to search, while it is open.
     pub launcher_pick: Option<crate::pick::Pick>,
     pub shell: ShellSettings,
+    /// The snipping tool's settings (the Screenshots page).
+    pub snip: SnipSettings,
+    /// The Screenshots page's folder picker, while it is open.
+    pub snip_pick: Option<crate::pick::Pick>,
     pub saver: Saver,
     pub thumbs: GpuiIcons,
     /// Currently open floating dropdown menu id, if any.
@@ -97,6 +102,8 @@ impl State {
             run_history: RunHistory::load(),
             launcher_pick: None,
             shell: ShellSettings::load(),
+            snip: SnipSettings::load(),
+            snip_pick: None,
             saver: Saver::new(),
             thumbs: GpuiIcons::new(),
             open_dropdown: None,
@@ -190,6 +197,11 @@ impl State {
         self.saver.run(move || shell.save());
     }
 
+    pub fn save_snip(&self) {
+        let snip = self.snip.clone();
+        self.saver.run(move || snip.save());
+    }
+
     /// Read every file again, after something else changed one (the dock pinning an app, say).
     /// True when anything differs. A file that cannot be read (caught half written, or broken)
     /// keeps what is held: it is never replaced by defaults, which the next edit would save.
@@ -242,6 +254,12 @@ impl State {
         if let Ok(shell) = ShellSettings::try_load() {
             if shell != self.shell {
                 self.shell = shell;
+                changed = true;
+            }
+        }
+        if let Ok(snip) = SnipSettings::try_load() {
+            if snip != self.snip {
+                self.snip = snip;
                 changed = true;
             }
         }

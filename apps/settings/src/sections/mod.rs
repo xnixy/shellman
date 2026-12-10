@@ -30,6 +30,7 @@ mod privacy;
 mod live;
 mod winlink;
 mod mouse;
+mod screenshots;
 mod slider_row;
 mod sound;
 mod sound_mixer;
@@ -79,13 +80,14 @@ pub enum Section {
     Dock,
     TopBar,
     Launcher,
+    Screenshots,
     Clipboard,
     Terminal,
     About,
 }
 
 impl Section {
-    pub const ALL: [Section; 21] = [
+    pub const ALL: [Section; 22] = [
         Section::Appearance,
         Section::Desktop,
         Section::Sound,
@@ -104,6 +106,7 @@ impl Section {
         Section::Dock,
         Section::TopBar,
         Section::Launcher,
+        Section::Screenshots,
         Section::Clipboard,
         Section::Terminal,
         Section::About,
@@ -129,6 +132,7 @@ impl Section {
             Section::Dock => "Dock",
             Section::TopBar => "Top bar",
             Section::Launcher => "Launcher",
+            Section::Screenshots => "Screenshots",
             Section::Clipboard => "Clipboard",
             Section::Terminal => "Terminal",
             Section::About => "About",
@@ -160,6 +164,8 @@ impl Section {
             Section::Dock => glyph::APP,
             Section::TopBar => glyph::DESKTOP,
             Section::Launcher => glyph::SEARCH,
+            // Segoe Fluent Icons' ScreenClipping.
+            Section::Screenshots => '\u{F407}',
             Section::Clipboard => glyph::PASTE,
             // Segoe Fluent Icons' command prompt, as the terminal's own tabs show.
             Section::Terminal => '\u{E756}',
@@ -193,6 +199,7 @@ impl Section {
             Section::Dock => dock::show(state, view, window, cx),
             Section::TopBar => bar::show(state, view, window, cx),
             Section::Launcher => launcher::show(state, view, window, cx),
+            Section::Screenshots => screenshots::show(state, view, window, cx),
             Section::Clipboard => clipboard::show(state, view, window, cx),
             Section::Terminal => terminal::show(state, view, window, cx),
             Section::About => about::show(state, view, window, cx),
@@ -225,6 +232,7 @@ impl Section {
                 | Section::Dock
                 | Section::TopBar
                 | Section::Launcher
+                | Section::Screenshots
                 | Section::Clipboard
                 | Section::Terminal
                 | Section::About
@@ -252,6 +260,7 @@ impl Section {
             Section::Dock => "dock",
             Section::TopBar => "top-bar",
             Section::Launcher => "launcher",
+            Section::Screenshots => "screenshots",
             Section::Clipboard => "clipboard",
             Section::Terminal => "terminal",
             Section::About => "about",

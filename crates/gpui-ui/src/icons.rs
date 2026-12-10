@@ -250,6 +250,7 @@ pub fn kind_for_exe(path: &Path) -> Option<Kind> {
         "control" => Some(Kind::Control),
         "photos" => Some(Kind::Photos),
         "update" | "updater" => Some(Kind::Updater),
+        "snip" => Some(Kind::Snip),
         "notepad" => Some(Kind::Notepad),
         _ => Some(Kind::Shellman),
     }

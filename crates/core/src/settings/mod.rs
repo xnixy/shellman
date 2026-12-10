@@ -13,3 +13,4 @@ pub mod dock_resolve;
 pub mod dock_world;
 pub mod launcher;
 pub mod shell;
+pub mod snip;
