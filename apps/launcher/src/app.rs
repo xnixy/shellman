@@ -24,6 +24,7 @@ use shellman_core::watch::Watcher;
 use shellman_gpui::access::{id_of, Access, Item as AccessItem, Role};
 use shellman_gpui::icons::GpuiIcons;
 use shellman_gpui::menu::{self as popup, Anchor, Menu};
+use shellman_gpui::motion;
 use shellman_gpui::surface::{self, glass_style, GlassPanel};
 use shellman_gpui::wake::{self, Waker};
 use shellman_gpui::{Palette, TextField};
@@ -57,8 +58,6 @@ const PLACEHOLDER: &str = "Search apps, files, settings";
 const RUN_PLACEHOLDER: &str = "Run a program, folder, document or website";
 /// File results shown at most, after the apps.
 const MAX_FILES: usize = 12;
-/// How long the content takes to fade in.
-const APPEAR: Duration = Duration::from_millis(120);
 /// If the window has no keyboard focus this long after appearing, ask for it again.
 const FOCUS_RETRY: Duration = Duration::from_millis(250);
 /// Losing focus this soon after appearing is the window settling, not the user clicking away.
@@ -162,6 +161,8 @@ pub struct Launcher {
     seen_shown: u32,
     had_focus: bool,
     shown_at: Instant,
+    /// Emptied after it faded away: parked once that frame is drawn (see `summon::park`).
+    park_after_frame: bool,
     /// The right-click menu, what it is for, and that row's facts: on their way, then here.
     menu: Option<Menu<Pick>>,
     menu_for: Option<Item>,
@@ -298,6 +299,7 @@ impl Launcher {
             seen_shown: 0,
             had_focus: false,
             shown_at: Instant::now(),
+            park_after_frame: false,
             menu: None,
             menu_for: None,
             facts_rx: None,
@@ -608,6 +610,22 @@ impl Launcher {
         shellman_core::timing::mark("hidden");
         let hwnd = self.hwnd;
         surface::later(cx, move || summon::hide(hwnd));
+        self.pointer = None;
+        self.pressed = None;
+        self.pressed_right = None;
+        self.icons.cancel_pending();
+        // The rest once it has faded away, unless it was summoned again meanwhile; parked once
+        // that is drawn.
+        motion::after_leave(cx, motion::PANEL, |this, cx| {
+            if !this.shared.is_showing() {
+                this.clear(cx);
+                this.park_after_frame = true;
+            }
+        });
+    }
+
+    /// The search and the scroll back to their start.
+    fn clear(&mut self, cx: &mut Context<Self>) {
         self.query.clear();
         self.field.update(cx, |f, cx| f.set_text("", cx));
         self.items.clear();
@@ -618,10 +636,6 @@ impl Launcher {
         self.results_scroll = 0.0;
         self.rebuild_grid();
         self.grid_scroll = 0.0;
-        self.pointer = None;
-        self.pressed = None;
-        self.pressed_right = None;
-        self.icons.cancel_pending();
         cx.notify();
     }
 
@@ -770,7 +784,7 @@ impl Launcher {
             self.seen_shown = shown;
             self.had_focus = false;
             self.shown_at = Instant::now();
-            // One wake-up to check that focus arrived, and one when the fade-in is done.
+            // One wake-up to check that focus arrived.
             self.wake_after(FOCUS_RETRY + Duration::from_millis(10), cx);
             self.index.refresh_if_older(REFRESH_AFTER, self.waker.as_fn());
             // The look may have changed while out of sight (a high contrast theme, say).
@@ -780,10 +794,14 @@ impl Launcher {
             self.hide(cx);
             return;
         }
-        // Out of sight, but somehow shown: put it back out of sight.
-        if !self.shared.is_showing() && summon::is_visible(self.hwnd) {
+        // Out of sight, but somehow shown: put it back out of sight (not while it fades away).
+        if !self.shared.is_showing() && summon::is_visible(self.hwnd) && !motion::moving(self.hwnd) {
             let hwnd = self.hwnd;
-            surface::later(cx, move || summon::hide(hwnd));
+            surface::later(cx, move || summon::park(hwnd));
+        }
+        // Out of sight, or on its way: nothing to follow.
+        if !self.shared.is_showing() {
+            return;
         }
         if self.preview {
             return;
@@ -1178,6 +1196,15 @@ impl Launcher {
 
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Out of sight and emptied: parked once this frame is drawn, unless summoned meanwhile.
+        if std::mem::take(&mut self.park_after_frame) && !self.shared.is_showing() {
+            let (hwnd, shared) = (self.hwnd, self.shared.clone());
+            surface::later(cx, move || {
+                if !shared.is_showing() {
+                    summon::park(hwnd);
+                }
+            });
+        }
         // Icons that arrived since the last frame are drawn in this one.
         self.icons.poll();
         let apps = self.index.apps();
@@ -1225,14 +1252,6 @@ impl Render for Launcher {
             self.glass = panel.composed();
         }
 
-        // On showing, the content fades in; nothing runs once it is done. (The glass is
-        // instant: it is a separate window, and cannot take part in a fade.)
-        let t = (self.shown_at.elapsed().as_secs_f32() / APPEAR.as_secs_f32()).min(1.0);
-        let ease = 1.0 - (1.0 - t) * (1.0 - t);
-        if t < 1.0 {
-            window.request_animation_frame();
-        }
-
         let mut root = div()
             .id("launcher")
             .size_full()
@@ -1270,7 +1289,8 @@ impl Render for Launcher {
             }
         }
 
-        let mut content = div().absolute().left_0().top_0().size_full().opacity(ease);
+        // The window itself fades and rises into place, glass and all (`motion`).
+        let mut content = div().absolute().left_0().top_0().size_full();
         content = content.child(self.search_box(layout.pill, window));
         if let Some(inner) = layout.inner() {
             let items = self.content(inner, layout.overflows, window);

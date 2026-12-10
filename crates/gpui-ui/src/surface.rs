@@ -127,6 +127,7 @@ pub fn open_surface<V: Render + 'static>(
         },
         ..Default::default()
     };
+    crate::motion::sync_gpui(cx);
     let made = std::rc::Rc::new(std::cell::Cell::new(0isize));
     let made_in = made.clone();
     let opening = cx.open_window(options, move |window, cx| {
@@ -145,6 +146,8 @@ pub fn open_surface<V: Render + 'static>(
         let hwnd = made.get();
         if result.is_ok() && hwnd != 0 {
             dress(hwnd, layer, no_activate);
+            // Layered, so it can fade (`motion`); showing and hiding it with motion is the app's.
+            crate::motion::prepare(hwnd, false);
             place(hwnd, rect);
             if shown {
                 show(hwnd, layer);
@@ -296,16 +299,20 @@ pub fn hide(hwnd: isize) {
 }
 
 /// Lets clicks pass through the whole window to what is under it (a fading notification, an
-/// overlay that is only showing), or takes them again.
+/// overlay that is only showing), or takes them again. A window that can move (`motion::prepare`)
+/// stays layered either way.
 pub fn set_click_through(hwnd: isize, through: bool) {
     if hwnd == 0 {
         return;
     }
     let h = HWND(hwnd as *mut _);
+    let keep_layered = crate::motion::is_prepared(hwnd);
     unsafe {
         let mut ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
         if through {
             ex |= WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0;
+        } else if keep_layered {
+            ex &= !WS_EX_TRANSPARENT.0;
         } else {
             ex &= !(WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0);
         }

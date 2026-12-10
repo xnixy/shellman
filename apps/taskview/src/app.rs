@@ -208,7 +208,8 @@ impl TaskView {
                 self.hide_later(Then::Nothing, cx);
             }
         }
-        if self.open.is_none() {
+        // Not there, or fading away with its previews as they were.
+        if self.open.is_none() || (!self.preview && !self.shared.is_showing()) {
             return;
         }
         // The list changed, or the screen did (moved to another monitor): read the windows
@@ -494,13 +495,18 @@ impl TaskView {
             cx.quit();
             return;
         }
-        self.open = None;
         self.hover = None;
         self.soon = None;
         self.icons.cancel_pending();
         self.shared.mark_hidden();
         self.hide_later(then, cx);
-        cx.notify();
+        // The previews go once it has faded away (they show until then), unless summoned again.
+        shellman_gpui::motion::after_leave(cx, shellman_gpui::motion::OVERLAY, |this, cx| {
+            if !this.shared.is_showing() {
+                this.open = None;
+                cx.notify();
+            }
+        });
     }
 
     /// Hide the window from a task of its own: hiding sends the window messages (a new size,
@@ -673,7 +679,7 @@ fn client_size(hwnd: isize) -> (i32, i32) {
 }
 
 /// The primary monitor's work area in pixels, for the preview.
-fn work_area() -> [i32; 4] {
+pub fn work_area() -> [i32; 4] {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
     unsafe {

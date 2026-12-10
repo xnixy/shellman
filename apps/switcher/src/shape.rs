@@ -152,9 +152,10 @@ pub fn place(hwnd: isize, r: RECT) {
     shellman_gpui::surface::keep_glass_under(hwnd.0 as isize);
 }
 
-/// Show the placed panel: uncloak it and its glass. Sends the window no message.
+/// Show the placed panel: uncloak it and its glass, rising into place (`motion`). Sends the
+/// window no message.
 pub fn reveal(hwnd: isize) {
-    glass::cloak(hwnd, false);
+    shellman_gpui::motion::reveal(hwnd, shellman_gpui::motion::SWITCHER);
 }
 
 /// Take the panel out of sight at once (sends the window no message). [`hide`] then frees its

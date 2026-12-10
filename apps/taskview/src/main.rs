@@ -40,8 +40,10 @@ fn main() {
         let opts = SurfaceOptions {
             title: "shellman task view",
             // Placed over a monitor at each showing; until then out of sight and one pixel big.
-            // The preview is placed for real by the view (see `TaskView::new`).
-            rect: [0, 0, 1, 1],
+            // The preview opens on the work area (and the view places it there again, see
+            // `TaskView::new`): opened at one pixel, it could be put back to that after the
+            // view's placing.
+            rect: if preview { app::work_area() } else { [0, 0, 1, 1] },
             layer: Layer::Top,
             no_activate: preview,
             show: preview,

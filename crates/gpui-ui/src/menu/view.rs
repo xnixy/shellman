@@ -12,6 +12,7 @@ use super::nav::{self, Key, Nav, Outcome};
 use super::place::Px;
 use super::{win, Anchor, Caller, OPEN_TOKEN};
 use crate::access::{self, Access, Role};
+use crate::motion;
 use crate::surface::{self, Backdrop, GlassPanel, Layer, SurfaceOptions};
 use crate::theme::Palette;
 use crate::wake::{self, Waker};
@@ -24,7 +25,7 @@ use gpui::{
 use shellman_core::outside;
 use shellman_ui::glass::{self, Island};
 use shellman_ui::theme::glyph;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -43,6 +44,8 @@ thread_local! {
     /// The menu window's glass, made once with the window. Outside the view, so the tasks that
     /// move the window can lay the glass out without touching the app.
     static PANEL: RefCell<Option<GlassPanel>> = const { RefCell::new(None) };
+    /// How the open menu leaves: back towards where it came from.
+    static LEAVE: Cell<motion::Motion> = const { Cell::new(motion::MENU) };
 }
 
 /// Opens the menu window, hidden and cloaked, with its glass; `then` gets it once GPUI has made it.
@@ -118,6 +121,8 @@ pub(super) struct MenuView {
     access: Access,
     waker: Waker,
     open: Option<Open>,
+    /// The menu just closed, still drawn while it fades away.
+    leaving: Option<Open>,
     measure: Measure,
     epoch: Instant,
     /// The wait for a resting pointer to open or close a submenu.
@@ -131,8 +136,8 @@ enum Op {
     Present { token: u64, laid: Laid, scale: f32 },
     /// Place and size it again (a submenu opened or closed), if `token` is still open.
     Move { token: u64, laid: Laid, scale: f32 },
-    /// Let it out from behind the cloak, if `token` is still open.
-    Uncloak { token: u64 },
+    /// Let it out from behind the cloak, if `token` is still open, coming `from` its anchor's side.
+    Uncloak { token: u64, from: motion::From },
     /// Out of sight, unless another menu is open by now; the focus back to `give_back`.
     Away { give_back: isize },
 }
@@ -164,9 +169,11 @@ fn apply(hwnd: isize, op: Op) -> bool {
             }
             false
         }
-        Op::Uncloak { token } => {
+        Op::Uncloak { token, from } => {
             if open_token() == token {
-                glass::cloak(hwnd, false);
+                let m = motion::MENU.from(from);
+                LEAVE.with(|l| l.set(m));
+                motion::reveal(hwnd, m);
             }
             false
         }
@@ -178,15 +185,21 @@ fn apply(hwnd: isize, op: Op) -> bool {
             if give_back != 0 && win::foreground() == hwnd {
                 win::set_foreground(give_back);
             }
-            // Cloaked with its glass and its glass pieces hidden, so nothing of it shows or
-            // takes clicks, then hidden; it keeps its size for the next menu.
-            glass::cloak(hwnd, true);
-            PANEL.with(|p| {
-                if let Some(panel) = p.borrow().as_ref() {
-                    panel.set_islands_only(&[], 1.0, None);
+            // Faded back towards its anchor; then cloaked with its glass and its glass pieces
+            // hidden, so nothing of it shows or takes clicks, then hidden; it keeps its size for
+            // the next menu. Unless another menu opened meanwhile.
+            motion::conceal(hwnd, LEAVE.with(Cell::get), move || {
+                if open_token() != 0 {
+                    return;
                 }
+                glass::cloak(hwnd, true);
+                PANEL.with(|p| {
+                    if let Some(panel) = p.borrow().as_ref() {
+                        panel.set_islands_only(&[], 1.0, None);
+                    }
+                });
+                win::hide(hwnd);
             });
-            win::hide(hwnd);
             false
         }
     }
@@ -240,6 +253,7 @@ impl MenuView {
             access,
             waker,
             open: None,
+            leaving: None,
             measure: Measure::default(),
             epoch: Instant::now(),
             dwell: None,
@@ -292,6 +306,8 @@ impl MenuView {
         };
         self.dwell = None;
         OPEN_TOKEN.store(0, Ordering::Release);
+        // A menu still fading away goes now: this one takes its place.
+        self.leaving = None;
         let ts = cx.text_system().clone();
         let placed = win::monitor_at(at.x, at.y).and_then(|(work, scale)| {
             let level = Self::measure_rows(&mut self.measure, &ts, &rows, layout::max_height(&work, scale));
@@ -385,7 +401,15 @@ impl MenuView {
             Some(i) => open.caller.pick(i, cx),
             None => open.caller.closed(),
         }
-        cx.notify();
+        // Drawn as it was until it has faded away, unless another menu opens meanwhile.
+        let token = open.token;
+        self.leaving = Some(open);
+        motion::after_leave(cx, motion::MENU, move |this, cx| {
+            if this.leaving.as_ref().is_some_and(|o| o.token == token) {
+                this.leaving = None;
+                cx.notify();
+            }
+        });
     }
 
     /// A wake from another thread: a click outside, or a screen reader.
@@ -567,8 +591,8 @@ impl Render for MenuView {
             .on_mouse_up(MouseButton::Right, cx.listener(|this, ev: &MouseUpEvent, window, cx| this.mouse_up(ev.position, window, cx)))
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| this.wheel(ev, window, cx)));
         let ppp = window.scale_factor();
-        let Self { open, access, .. } = self;
-        let Some(open) = open.as_mut() else {
+        let Self { open, leaving, access, .. } = self;
+        let Some(open) = open.as_mut().or(leaving.as_mut()) else {
             access.publish((0.0, 0.0), ppp);
             return root;
         };
@@ -581,7 +605,15 @@ impl Render for MenuView {
             let Some(rows) = nav::level_rows(&open.rows, &open.nav.chain, l) else { break };
             let lit = Lit { hot: open.nav.hot.get(l).copied().flatten(), open: open.nav.chain.get(l).copied() };
             let scroll = open.scroll.get(l).copied().unwrap_or(0.0);
-            root = root.child(draw_level(level, rows, lit, scroll, *piece, &p, composed));
+            let drawn = draw_level(level, rows, lit, scroll, *piece, &p, composed);
+            // A submenu's rows fade in on their glass; the menu itself comes with its window.
+            root = match open.nav.chain.get(l.wrapping_sub(1)) {
+                Some(&parent) if l > 0 => {
+                    let id = gpui::ElementId::from(gpui::SharedString::from(format!("level-{}-{l}-{parent}", open.token)));
+                    root.child(motion::fade_in(drawn, id))
+                }
+                _ => root.child(drawn),
+            };
             if access.listening() {
                 let focused = (l == open.nav.level).then_some(lit.hot).flatten();
                 speak(access, level, rows, focused, scroll, *piece, l);
@@ -602,7 +634,13 @@ impl Render for MenuView {
             }
         }
         if let Some(token) = uncloak {
-            self.run(Op::Uncloak { token }, cx);
+            // From the side of the point it hangs from: down from above it, up from below it.
+            let from = if open.anchor.up || open.laid.window.top < open.anchor.y - 1 {
+                motion::From::Below
+            } else {
+                motion::From::Above
+            };
+            self.run(Op::Uncloak { token, from }, cx);
         }
         root
     }

@@ -175,13 +175,16 @@ pub fn edge_to_edge(hwnd: isize) {
 /// not draw its empty page for the next showing). Hiding and showing again without activation
 /// hands the keyboard back. Called from outside GPUI's own updates, like `prepare`.
 pub fn hide(hwnd: isize) {
-    glass::cloak(hwnd, true);
-    shellman_ui::park::shrink(hwnd);
-    let hwnd = HWND(hwnd as *mut _);
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_HIDE);
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    }
+    // Faded away first (`motion`).
+    shellman_gpui::motion::conceal(hwnd, shellman_gpui::motion::OVERLAY, move || {
+        glass::cloak(hwnd, true);
+        shellman_ui::park::shrink(hwnd);
+        let hwnd = HWND(hwnd as *mut _);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    });
 }
 
 /// Cover the whole monitor (the top bar and the dock too) and take the keyboard.
@@ -209,7 +212,8 @@ fn show(hwnd: HWND) {
         if GetWindowRect(hwnd, &mut now).is_ok() && now != r {
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
         }
-        glass::cloak(hwnd.0 as isize, false);
+        // Out from behind the cloak, fading in.
+        shellman_gpui::motion::reveal(hwnd.0 as isize, shellman_gpui::motion::OVERLAY);
         take_foreground(hwnd);
     }
 }

@@ -161,8 +161,11 @@ impl CalPanel {
             } else if self.out {
                 self.out = false;
                 self.warm = None;
-                glass::cloak(hwnd, true);
-                surface::set_islands(hwnd, &[], 1.0, true, None);
+                // Back up into the top bar (`motion`, drawn as it was meanwhile), then cloaked.
+                shellman_gpui::motion::conceal(hwnd, shellman_gpui::motion::FLYOUT, move || {
+                    glass::cloak(hwnd, true);
+                    surface::set_islands(hwnd, &[], 1.0, true, None);
+                });
             }
         }
     }
@@ -211,7 +214,9 @@ impl CalPanel {
     /// The window's frame.
     pub fn frame(&mut self, ui: &mut Ui, data: &month::Data) {
         let Some(hwnd) = self.hwnd else { return };
-        if !self.open || !self.out {
+        // Closed and gone, unless still fading away.
+        let leaving = !self.open && shellman_gpui::motion::moving(hwnd);
+        if (!self.open || !self.out) && !leaving {
             surface::set_islands(hwnd, &[], ui.scale(), true, None);
             return;
         }
@@ -230,7 +235,8 @@ impl CalPanel {
         }
         if let Some(n) = self.warm {
             if n + 1 >= WARM_FRAMES {
-                glass::cloak(hwnd, false);
+                // Out from behind the cloak, dropping from the top bar.
+                shellman_gpui::motion::reveal(hwnd, shellman_gpui::motion::FLYOUT);
                 shellman_core::timing::mark("calendar: shown");
                 self.warm = None;
             } else {

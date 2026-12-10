@@ -105,6 +105,10 @@ pub struct Notify {
     warm: Option<u8>,
     /// Whether it is out (not parked) now.
     out: bool,
+    /// The last frame drew the open list.
+    list_drawn: bool,
+    /// The list closed with nothing else to show: it is drawn as it was while it fades away.
+    leaving_list: bool,
     /// The reply boxes, by toast.
     replies: Replies,
     /// Toasts whose long body shows in full.
@@ -161,6 +165,8 @@ impl Notify {
             ahead: false,
             warm: None,
             out: false,
+            list_drawn: false,
+            leaving_list: false,
             replies: Replies::default(),
             expanded: HashSet::new(),
             front_at_open: None,
@@ -369,8 +375,17 @@ impl Notify {
     fn park(&mut self, hwnd: isize) {
         self.out = false;
         self.warm = None;
-        glass::cloak(hwnd, true);
-        surface::set_islands(hwnd, &[], 1.0, true, None);
+        let away = move || {
+            glass::cloak(hwnd, true);
+            surface::set_islands(hwnd, &[], 1.0, true, None);
+        };
+        // The list goes back up into the top bar (`motion`); toasts have gone on their own.
+        if self.list_drawn {
+            self.leaving_list = true;
+            shellman_gpui::motion::conceal(hwnd, shellman_gpui::motion::FLYOUT, away);
+        } else {
+            away();
+        }
     }
 
     fn repaint(&self) {
@@ -429,15 +444,22 @@ impl Notify {
         if was_visible && !self.feed.visible() {
             host::request_frame();
         }
-        if !self.feed.visible() || !self.out {
+        // The closed list, while it fades away.
+        let leaving = self.leaving_list && !self.out && shellman_gpui::motion::moving(hwnd);
+        if !leaving {
+            self.leaving_list = false;
+        }
+        if (!self.feed.visible() || !self.out) && !leaving {
             // Parked: draw nothing (and so ask for no more frames).
+            self.list_drawn = false;
             surface::set_islands(hwnd, &[], ui.scale(), true, None);
             return;
         }
         surface::set_style(hwnd, style());
         let screen = ui.max_rect();
         let room = self.area().map_or(screen.height(), |(area, anchor)| layout::room_below(anchor, &area));
-        let list = self.feed.list_open();
+        let list = self.feed.list_open() || leaving;
+        self.list_drawn = list;
         let (cards, controls, content_h) = {
             let measure = draw::Fonts(std::cell::RefCell::new(&mut *ui));
             if list {
@@ -557,7 +579,14 @@ impl Notify {
     fn warm_up(&mut self, ui: &mut Ui, hwnd: isize) {
         let Some(n) = self.warm else { return };
         if n + 1 >= WARM_FRAMES {
-            glass::cloak(hwnd, false);
+            // The list drops from the top bar (`motion`); toasts slide in on their own.
+            if self.feed.list_open() {
+                shellman_gpui::motion::reveal(hwnd, shellman_gpui::motion::FLYOUT);
+            } else {
+                // A list still fading away stops where it is, and stays.
+                shellman_gpui::motion::cancel(hwnd);
+                glass::cloak(hwnd, false);
+            }
             shellman_core::timing::mark("notifications: shown");
             self.warm = None;
         } else {
