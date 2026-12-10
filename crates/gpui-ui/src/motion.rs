@@ -44,6 +44,7 @@ use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, 
 use windows::Win32::Graphics::Dwm::{
     DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_TRANSITIONS_FORCEDISABLED,
 };
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -51,7 +52,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, RegisterWindowMessageW, RemovePropW, SetLayeredWindowAttributes, SetPropW, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, LWA_ALPHA, SC_MINIMIZE,
     SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_NCDESTROY, WM_SYSCOMMAND, WS_EX_LAYERED,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_NCDESTROY, WM_PAINT, WM_SYSCOMMAND, WS_EX_LAYERED,
 };
 
 /// Where a window comes from as it arrives, and goes back to as it leaves.
@@ -656,6 +657,18 @@ unsafe extern "system" fn motion_proc(
 ) -> LRESULT {
     if msg == done_message() {
         left(hwnd.0 as isize, wparam.0 as u64);
+        return LRESULT(0);
+    }
+    if msg == WM_PAINT && !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        // A hidden layered window is painted again and again for as long as it is answered with
+        // `ValidateRect`, as GPUI does: invalidated once (GPUI invalidates every window on each
+        // vsync), it takes thousands of WM_PAINT a second, a busy main thread in every hidden
+        // panel. Hidden, there is nothing to draw: the paint ends here, properly.
+        let mut ps = PAINTSTRUCT::default();
+        unsafe {
+            BeginPaint(hwnd, &mut ps);
+            let _ = EndPaint(hwnd, &ps);
+        }
         return LRESULT(0);
     }
     if msg == WM_NCDESTROY {
