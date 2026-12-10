@@ -19,7 +19,7 @@ use shellman_ui::theme::shape;
 
 impl super::FileMan {
     /// Whether the folder shows as rows rather than cards.
-    fn listed(&self) -> bool {
+    pub(super) fn listed(&self) -> bool {
         let loc = &self.tabs[self.active].loc;
         *loc == Loc::Bin || (*loc != Loc::Pc && self.settings.view == ViewMode::List)
     }

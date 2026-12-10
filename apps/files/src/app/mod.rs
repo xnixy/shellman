@@ -221,6 +221,8 @@ pub(crate) struct FileMan {
     watcher: shellman_core::watch::Watcher,
     watched: Vec<PathBuf>,
     thumbs: GpuiIcons,
+    /// The colour icons of items with no picture of their own.
+    file_icons: rows::FileIcons,
     grid_cols: usize,
     grid_line_h: f32,
     bin_dirs: Vec<PathBuf>,
@@ -318,6 +320,7 @@ impl FileMan {
             save_pending: false,
             title: String::new(),
             thumbs,
+            file_icons: rows::FileIcons::default(),
             grid_cols: 1,
             grid_line_h: 200.0,
             bin_dirs: Vec::new(),
@@ -541,6 +544,7 @@ impl FileMan {
                     self.want_tag_check();
                     let show_hidden = self.settings.show_hidden;
                     let now = self.now_secs();
+                    let front = self.tabs[self.active].id == tab;
                     let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab && t.gen == gen) else {
                         continue;
                     };
@@ -554,6 +558,11 @@ impl FileMan {
                             t.error = Some(e);
                             t.entries.clear();
                             t.view.clear();
+                            // Nothing is listed, so nothing can be selected (F2 or the menu key
+                            // would reach for an item that is not there).
+                            t.selected.clear();
+                            t.cursor = None;
+                            t.anchor = None;
                         }
                     }
                     if let Some((before, until)) = t.expect_new.take() {
@@ -567,7 +576,8 @@ impl FileMan {
                         if let Some(r) = t.row_of(&path) {
                             t.select_only(r);
                             t.scroll_to_cursor = true;
-                            if rename {
+                            // A rename box is only drawn in the tab in front.
+                            if rename && front {
                                 let text = t.entry(r).name.clone();
                                 self.rename = Some(Rename {
                                     path,
@@ -734,7 +744,9 @@ pub(crate) struct FilesView {
     pub(super) path_was_focused: bool,
     pub(super) rename_was_focused: bool,
     pub(super) rename_focus_path: Option<PathBuf>,
-    press_item: Option<(usize, Pos2)>,
+    /// The item a left press landed on, where, and the keys of a click held back until the
+    /// release (see `press_row`).
+    press_item: Option<(usize, Pos2, Option<select::Mods>)>,
     active_layout: Option<select::Layout>,
     active_band_rect: Option<Rect>,
     pub(super) hover_drop_zone: Option<(Rect, f32)>,
@@ -1171,7 +1183,7 @@ impl Render for FilesView {
                 let pt = pos2(f32::from(ev.position.x), f32::from(ev.position.y));
                 this.app.last_pointer = Some(pt);
                 if ev.pressed_button == Some(MouseButton::Left) {
-                    if let Some((r, from)) = this.press_item {
+                    if let Some((r, from, _)) = this.press_item {
                         if dnd::past_threshold(from, pt, this.app.scale) {
                             this.press_item = None;
                             this.app.drag_out(r, this.app.scale);
@@ -1193,7 +1205,7 @@ impl Render for FilesView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.press_item = None;
+                    this.release_row();
                     this.app.tabs[this.app.active].band = None;
                     if this.active_band_rect.take().is_some() {
                         cx.notify();

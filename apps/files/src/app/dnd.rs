@@ -45,6 +45,18 @@ thread_local! {
 }
 
 /// Note that a drop on `rect` lands in `dest`. Later zones are on top of earlier ones.
+/// The part of `rect` that shows through the clipping it is drawn in. Rows built past either
+/// end of the scrolled view are laid out under the column titles and the command band; a drop
+/// there must not land in a folder that cannot be seen.
+pub(super) fn shown_part(rect: Rect, window: &gpui::Window) -> Rect {
+    let mask = window.content_mask().bounds;
+    let mask = Rect::from_min_size(
+        super::geom::pos2(f32::from(mask.origin.x), f32::from(mask.origin.y)),
+        super::geom::vec2(f32::from(mask.size.width), f32::from(mask.size.height)),
+    );
+    rect.intersect(mask)
+}
+
 pub(super) fn zone(rect: Rect, dest: Dest, radius: f32) {
     if rect.is_positive() {
         ZONES.with(|z| z.borrow_mut().push(Zone { rect, dest, radius }));

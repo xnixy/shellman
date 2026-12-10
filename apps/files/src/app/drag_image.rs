@@ -3,7 +3,8 @@
 //! card, and a count badge in the accent when there is more than one.
 //!
 //! It is drawn here pixel by pixel (shapes by their distance from the edge, for smooth corners),
-//! with Segoe UI and Segoe Fluent Icons via GDI so it renders cleanly offscreen at any scale.
+//! with Segoe UI via GDI so it renders cleanly offscreen at any scale; the icon is the Neon tile
+//! of the item's kind (see `rows`).
 
 use super::geom::{pos2, vec2, Pos2, Rect, Vec2};
 use shellman_core::fsops::Entry;
@@ -113,6 +114,28 @@ impl Canvas {
                     self.blend(x, y, line, cover - inner);
                 }
             }
+        }
+    }
+
+    /// A picture of straight RGBA, `size` pixels square, centred on `centre` (in points).
+    fn picture(&mut self, centre: Pos2, rgba: &[u8], size: usize) {
+        if rgba.len() != size * size * 4 {
+            return;
+        }
+        let half = size as f32 / 2.0;
+        let x0 = (centre.x * self.scale - half).round();
+        let y0 = (centre.y * self.scale - half).round();
+        for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
+            let a = px[3] as f32 / 255.0;
+            if a <= 0.0 {
+                continue;
+            }
+            let (x, y) = (x0 + (i % size) as f32, y0 + (i / size) as f32);
+            if x < 0.0 || y < 0.0 {
+                continue;
+            }
+            let pre = |v: u8| (v as f32 * a).round() as u8;
+            self.blend(x as usize, y as usize, Px([pre(px[0]), pre(px[1]), pre(px[2]), px[3]]), 1.0);
         }
     }
 
@@ -227,16 +250,19 @@ pub(super) fn render(items: &[Entry], scale: f32) -> Option<Image> {
     }
     cv.rounded(CARD, CARD_RADIUS, fill, line, 1.0);
     // The first item's icon and name.
-    let (g, gcol) = super::rows::file_icon(first, &p);
+    let kind = super::rows::kind_of(first);
     let well = Rect::from_min_max(CARD.min + Vec2::splat(9.0), pos2(CARD.max.x - 9.0, CARD.max.y - 28.0));
     cv.rounded(
         well,
         CARD_RADIUS - 6.0,
-        Px::from_rgba(gcol, if p.is_light { 34.0 / 255.0 } else { 44.0 / 255.0 }),
+        Px::from_rgba(p.surface0, 1.0),
         Px::TRANSPARENT,
         0.0,
     );
-    cv.text(well.center(), &g.to_string(), 26.0, false, "Segoe Fluent Icons", Px::from_rgba(gcol, 1.0), well.width());
+    let icon = super::rows::icon_px(38.0, scale);
+    if let Some(rgba) = super::rows::tile_rgba(kind, icon) {
+        cv.picture(well.center(), &rgba, icon as usize);
+    }
     cv.text(
         pos2(CARD.center().x, CARD.max.y - 15.0),
         &first.name,
@@ -291,6 +317,15 @@ mod tests {
         assert!(edge.iter().any(|&a| a > 0.05 && a < 0.95), "{edge:?}");
         let bytes = cv.bgra();
         assert_eq!(bytes.len(), 80 * 80 * 4);
+        // A picture lands centred, and keeps the canvas premultiplied.
+        let mut pic = Canvas::new(vec2(20.0, 20.0), 1.0);
+        let red = [255u8, 0, 0, 128].repeat(4 * 4);
+        pic.picture(pos2(10.0, 10.0), &red, 4);
+        assert!((pic.alpha_at(9, 9) - 128.0 / 255.0).abs() < 0.01);
+        assert_eq!(pic.alpha_at(7, 7), 0.0);
+        for px in pic.bgra().as_chunks::<4>().0 {
+            assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
+        }
         // Premultiplied: no channel above alpha.
         for px in bytes.as_chunks::<4>().0 {
             assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
