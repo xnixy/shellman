@@ -701,11 +701,13 @@ The session starts it with `--background`.
   and the clear protocol, `clipkey`'s decisions; the panel in a `--gpui-preview` copy; the real
   watcher (release build, its own config folder) recording text, HTML, a picture and three files
   copied by other processes and leaving out copies marked private, 12 copies in a row with no
-  copy failing, a paste into Notepad, the history kept across a restart with Keep after
-  restarting on, Settings › Clipboard. Idle: 52 MB working set, 100 MB private (13 MB before the
+  copy failing, the history kept across a restart with Keep after restarting on, Settings ›
+  Clipboard; pastes into Notepad and into Edge on a third monitor (HTML kept its bold, italic and
+  link, Shift+Enter gave plain text, a picture found by searching "picture" arrived as a PNG), the
+  panel opening on that monitor. Idle: 52 MB working set, 100 MB private (13 MB before the
   panel's GPUI starts), CPU like the other residents (0.1 to 0.3 s of CPU each 30 s idle). Not checked: Win+V
   through the real hook (a test copy installs none, and the installed switcher was left alone),
-  pasting into a browser (the desktop was in use), Remote Desktop.
+  Remote Desktop.
 - **Known limits**: no sync between PCs, no emoji or GIF tabs as in Windows' own; pictures are
   matched by their pixels only, so the same picture copied from two apps is one item.
 
