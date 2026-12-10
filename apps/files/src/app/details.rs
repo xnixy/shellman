@@ -79,6 +79,9 @@ pub(crate) struct Details {
     asked: Option<(Vec<PathBuf>, u64)>,
     cancel: Option<Arc<AtomicBool>>,
     pub(crate) reading: Reading,
+    /// The last request's number. Unlike `asked` it is never reset, so an answer still on its
+    /// way from before the details were hidden never matches a later request.
+    last_gen: u64,
 }
 
 impl Details {
@@ -92,7 +95,8 @@ impl Details {
         if let Some(c) = self.cancel.take() {
             c.store(true, Ordering::Relaxed);
         }
-        let gen = self.asked.as_ref().map_or(1, |(_, g)| g + 1);
+        self.last_gen += 1;
+        let gen = self.last_gen;
         self.asked = Some((paths, gen));
         self.reading = Reading {
             gen,
@@ -474,5 +478,22 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(d.reading.created.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn an_answer_from_before_the_details_were_hidden_is_dropped() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut d = Details::default();
+        d.want(Vec::new(), &tx);
+        let old = d.reading.gen;
+        d.stop();
+        d.want(vec![(PathBuf::from(r"C:\nowhere\shellman-test"), false)], &tx);
+        assert_ne!(d.reading.gen, old);
+        d.arrived(Reading {
+            gen: old,
+            created: Some("old".into()),
+            ..Default::default()
+        });
+        assert!(d.reading.created.is_none());
     }
 }

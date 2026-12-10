@@ -18,6 +18,12 @@ pub(super) struct Mods {
     pub(super) shift: bool,
 }
 
+/// Whether a press on an item waits for the release before changing the selection: a plain or
+/// Ctrl press on an item already selected, which may be the start of dragging the selection.
+pub(super) fn waits_for_release(selected: bool, mods: Mods) -> bool {
+    selected && !mods.shift
+}
+
 /// The selection as rows of the view.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub(super) struct Sel {

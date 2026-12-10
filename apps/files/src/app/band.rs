@@ -54,6 +54,8 @@ pub(super) enum Place {
     Folder,
     Bin,
     Tag,
+    /// The Network, or a computer's shared folders: places to go to, not files to change.
+    Network,
 }
 
 /// The buttons for `count` selected items in `place`.
@@ -91,6 +93,9 @@ pub(super) fn buttons(place: Place, count: usize, clip: bool, view: ViewMode) ->
         list.push(b("Sort", glyph::SORT_DOWN, Chip::Soft, Does::Sort));
         list.push(b(view_label, view_icon, Chip::Soft, act(Action::SetView(other))));
         return list;
+    }
+    if place == Place::Network {
+        return vec![b("Open", glyph::OPEN_EXTERNAL, Chip::Soft, act(Action::OpenSelected))];
     }
     let mut list = vec![
         b("Open", glyph::OPEN_EXTERNAL, Chip::Soft, act(Action::OpenSelected)),
@@ -182,6 +187,8 @@ impl super::FilesView {
             }
             Loc::Bin => Place::Bin,
             Loc::Tag(_) => Place::Tag,
+            Loc::Net => Place::Network,
+            Loc::Dir(ref d) if crate::net::server_root(d).is_some() => Place::Network,
             Loc::Dir(_) => Place::Folder,
         };
         let (count, bytes) = tab.selection_stats();

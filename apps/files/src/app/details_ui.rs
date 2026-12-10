@@ -4,7 +4,7 @@
 
 use super::actions::Action;
 use super::details::Total;
-use super::rows::file_icon;
+use super::rows::{kind_of, FileKind};
 use super::tab::Loc;
 use super::text;
 use crate::tags::COUNT;
@@ -115,12 +115,16 @@ impl super::FilesView {
 
         let preview_h = ((width - 36.0) * 0.6).clamp(80.0, 190.0).round();
         let preview_el = match sel.as_slice() {
+            [] if matches!(&loc, Loc::Dir(d) if crate::net::server_root(d).is_some()) => {
+                self.kind_well(preview_h, FileKind::Computer, p)
+            }
+            [] if matches!(loc, Loc::Dir(_)) => self.kind_well(preview_h, FileKind::Folder, p),
             [] => {
                 let g = match loc {
                     Loc::Pc => glyph::PC,
                     Loc::Bin => glyph::DELETE,
-                    Loc::Dir(_) => glyph::FOLDER_FILL,
-                    Loc::Tag(_) => glyph::FOLDER,
+                    Loc::Net => super::rail::net_glyph::NETWORK,
+                    _ => glyph::FOLDER,
                 };
                 let col = if matches!(loc, Loc::Dir(_)) { p.accent_text } else { p.muted };
                 div()
@@ -395,19 +399,7 @@ impl super::FilesView {
         p: &Palette,
     ) -> AnyElement {
         if e.is_dir {
-            return div()
-                .w_full()
-                .h(px(preview_h))
-                .rounded(px(shape::TILE))
-                .bg(p.surface0)
-                .flex()
-                .items_center()
-                .justify_center()
-                .font_family("Segoe Fluent Icons")
-                .text_size(px(46.0))
-                .text_color(p.accent_text)
-                .child(glyph::FOLDER_FILL.to_string())
-                .into_any_element();
+            return self.kind_well(preview_h, FileKind::Folder, p);
         }
         let thumb = thumbs::wants_thumb(&e.name)
             .then(|| self.app.thumbs.get(&e.path, true))
@@ -451,30 +443,37 @@ impl super::FilesView {
             }
             return col.into_any_element();
         }
-        let (g, col) = file_icon(e, p);
-        let mut well = col;
-        well.a = 40.0 / 255.0;
-        let inner = if let Some(image) = thumb {
-            let max_s = 64.0_f32.min(preview_h * 0.5);
-            img(image).w(px(max_s)).h(px(max_s)).into_any_element()
-        } else {
-            div()
-                .font_family("Segoe Fluent Icons")
-                .text_size(px(44.0))
-                .text_color(col)
-                .child(g.to_string())
-                .into_any_element()
+        let Some(image) = thumb else {
+            return self.kind_well(preview_h, kind_of(e), p);
         };
+        let max_s = 64.0_f32.min(preview_h * 0.5);
         div()
             .w_full()
             .h(px(preview_h))
             .rounded(px(shape::TILE))
-            .bg(well)
+            .bg(p.surface0)
             .flex()
             .items_center()
             .justify_center()
-            .child(inner)
+            .child(img(image).w(px(max_s)).h(px(max_s)))
             .into_any_element()
+    }
+
+    /// The preview of an item with no picture of its own: its kind's Neon tile, large.
+    fn kind_well(&mut self, preview_h: f32, kind: FileKind, p: &Palette) -> AnyElement {
+        let size = if preview_h >= 140.0 { 88.0 } else { 64.0 };
+        let mut well = div()
+            .w_full()
+            .h(px(preview_h))
+            .rounded(px(shape::TILE))
+            .bg(p.surface0)
+            .flex()
+            .items_center()
+            .justify_center();
+        if let Some(image) = self.app.file_icons.get(kind, size, self.app.scale) {
+            well = well.child(img(image).w(px(size)).h(px(size)));
+        }
+        well.into_any_element()
     }
 
     fn details_tags(&mut self, sel: &[Entry], p: &Palette, cx: &mut Context<Self>) -> AnyElement {

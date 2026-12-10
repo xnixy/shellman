@@ -222,7 +222,11 @@ impl super::FileMan {
 
     /// A double click on item `r`: into a folder, or choose a file.
     pub(super) fn pick_open_row(&mut self, r: usize) {
-        let e = self.tabs[self.active].entry(r).clone();
+        // The row is from the frame that was clicked; a listing that came in since may have fewer.
+        let tab = &self.tabs[self.active];
+        let Some(e) = tab.view.get(r).map(|&i| tab.entries[i].clone()) else {
+            return;
+        };
         if e.is_dir {
             self.apply(Action::Navigate(Loc::Dir(e.path)));
             return;

@@ -98,12 +98,19 @@ impl super::FilesView {
                     .text_color(if is_active { p.accent_text } else { p.muted })
                     .child(glyph::DELETE.to_string())
                     .into_any_element(),
-                Loc::Dir(_) => div()
-                    .font_family("Segoe Fluent Icons")
-                    .text_size(px(12.0))
-                    .text_color(if is_active { p.accent_text } else { p.muted })
-                    .child(glyph::FOLDER.to_string())
-                    .into_any_element(),
+                Loc::Net | Loc::Dir(_) => {
+                    let g = match &loc {
+                        Loc::Net => super::rail::net_glyph::NETWORK,
+                        Loc::Dir(d) if crate::net::server_root(d).is_some() => super::rail::net_glyph::COMPUTER,
+                        _ => glyph::FOLDER,
+                    };
+                    div()
+                        .font_family("Segoe Fluent Icons")
+                        .text_size(px(12.0))
+                        .text_color(if is_active { p.accent_text } else { p.muted })
+                        .child(g.to_string())
+                        .into_any_element()
+                }
             };
 
             let bg = if is_active { p.card } else { p.surface0 };

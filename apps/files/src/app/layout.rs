@@ -19,7 +19,7 @@ use shellman_ui::theme::shape;
 
 impl super::FileMan {
     /// Whether the folder shows as rows rather than cards.
-    fn listed(&self) -> bool {
+    pub(super) fn listed(&self) -> bool {
         let loc = &self.tabs[self.active].loc;
         *loc == Loc::Bin || (*loc != Loc::Pc && self.settings.view == ViewMode::List)
     }
@@ -131,11 +131,17 @@ impl super::FilesView {
         let band_rect = self.active_band_rect;
 
         let p = shellman_gpui::Palette::current();
+        // The backdrop takes what is left of its column, never the column's whole height: under
+        // the list's column header, a full height ran past the bottom bar and the last rows
+        // could not be scrolled out from under it.
         let mut wrap = div()
             .id("folder-backdrop")
             .relative()
             .flex_1()
-            .size_full()
+            .w_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
             .child(
                 canvas(
                     move |bounds, _, _| {

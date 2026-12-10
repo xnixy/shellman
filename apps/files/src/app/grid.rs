@@ -6,18 +6,18 @@ use super::actions::Action;
 use super::dnd::{self, Dest};
 use super::geom::{pos2, vec2, Rect, Vec2};
 use super::interact;
-use super::rows::file_icon;
+use super::rows::{kind_of, FileIcons};
 use super::select;
 use super::tab::Loc;
 use super::text;
 use gpui::{
-    canvas, div, img, point, px, AnyElement, Context, Image, InteractiveElement, IntoElement,
+    canvas, div, img, px, AnyElement, Context, Image, InteractiveElement, IntoElement,
     MouseButton, ParentElement, Rgba, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use shellman_core::fsops::Entry;
 use shellman_core::thumbs;
 use shellman_gpui::Palette;
-use shellman_ui::theme::{glyph, shape};
+use shellman_ui::theme::shape;
 use std::sync::Arc;
 
 const CARD_MIN_W: f32 = 150.0;
@@ -67,31 +67,21 @@ pub(super) fn cover_uv(image: Vec2, target: Vec2) -> Rect {
     }
 }
 
+/// How big a card's file-type icon is, in points, for a preview `preview_h` tall: in steps of
+/// eight, so a few sizes are drawn rather than one for every width of window.
+fn card_icon_pt(preview_h: f32) -> f32 {
+    ((preview_h * 0.56).clamp(32.0, 72.0) / 8.0).round() * 8.0
+}
+
 fn render_preview(
     preview_h: f32,
     e: &Entry,
     thumb: Option<Arc<Image>>,
-    p: &Palette,
+    (p, icons, scale): (&Palette, &mut FileIcons, f32),
     opacity: f32,
 ) -> AnyElement {
     let radius = PREVIEW_RADIUS.round();
-    if e.is_dir {
-        return div()
-            .w_full()
-            .h(px(preview_h))
-            .rounded(px(radius))
-            .bg(p.surface0)
-            .opacity(opacity)
-            .flex()
-            .items_center()
-            .justify_center()
-            .font_family("Segoe Fluent Icons")
-            .text_size(px((preview_h * 0.42).clamp(24.0, 44.0)))
-            .text_color(p.accent_text)
-            .child(glyph::FOLDER_FILL.to_string())
-            .into_any_element();
-    }
-    if let Some(image) = thumb {
+    if let Some(image) = thumb.filter(|_| !e.is_dir) {
         if thumbs::is_program(&e.name) {
             let max_s = 56.0_f32.min(preview_h * 0.6);
             return div()
@@ -115,25 +105,21 @@ fn render_preview(
             .child(img(image).size_full())
             .into_any_element();
     }
-    let (g, mut gcol) = file_icon(e, p);
-    let mut well = gcol;
-    well.a = if p.is_light { 34.0 / 255.0 } else { 40.0 / 255.0 };
-    well.a *= opacity;
-    gcol.a *= opacity;
-    let icon_size = (preview_h * 0.36).clamp(20.0, 40.0);
-    div()
+    let kind = kind_of(e);
+    let size = card_icon_pt(preview_h);
+    let mut well = div()
         .w_full()
         .h(px(preview_h))
         .rounded(px(radius))
-        .bg(well)
+        .bg(p.surface0)
+        .opacity(opacity)
         .flex()
         .items_center()
-        .justify_center()
-        .font_family("Segoe Fluent Icons")
-        .text_size(px(icon_size))
-        .text_color(gcol)
-        .child(g.to_string())
-        .into_any_element()
+        .justify_center();
+    if let Some(image) = icons.get(kind, size, scale) {
+        well = well.child(img(image).w(px(size)).h(px(size)));
+    }
+    well.into_any_element()
 }
 
 impl super::FilesView {
@@ -160,17 +146,17 @@ impl super::FilesView {
         self.app.grid_cols = cols;
         self.app.grid_line_h = line_h;
 
-        let view_h = f32::from(self.list_scroll.bounds().size.height).max(240.0);
-        if let Some(off) = interact::next_scroll_offset(&mut self.app.tabs[self.app.active], line_h, cols) {
-            self.list_scroll.set_offset(point(px(0.0), px(-off)));
-        }
-        let scroll_y = (-f32::from(self.list_scroll.offset().y)).max(0.0);
-        let tab = &mut self.app.tabs[self.app.active];
-        tab.list_offset = scroll_y;
-        tab.list_height = view_h;
-
-        let n = tab.view.len();
+        let guess_h = self.viewport_h();
+        let n = self.app.tabs[self.app.active].view.len();
         let lines = n.div_ceil(cols);
+        let (scroll_y, view_h) = interact::settle_scroll(
+            &self.list_scroll,
+            &mut self.app.tabs[self.app.active],
+            (line_h, cols),
+            lines as f32 * line_h,
+            guess_h,
+        );
+        let tab = &self.app.tabs[self.app.active];
         let first_line = (scroll_y / line_h).floor().max(0.0) as usize;
         let vis_lines = (view_h / line_h).ceil() as usize + 2;
         let last_line = (first_line + vis_lines).min(lines);
@@ -179,7 +165,11 @@ impl super::FilesView {
         let selected_set = tab.selected.clone();
         self.app.row_rects.clear();
 
-        let mut grid_col = div().w_full().flex().flex_col();
+        let mut grid_col = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(interact::scroll_watch(self.list_scroll.clone(), scroll_y, cx.entity()));
         if first_line > 0 {
             grid_col = grid_col.child(div().h(px(first_line as f32 * line_h)));
         }
@@ -200,7 +190,13 @@ impl super::FilesView {
                 let thumb = (!e.is_dir && thumbs::wants_thumb(&e.name))
                     .then(|| self.app.thumbs.get(&e.path, true))
                     .flatten();
-                let preview = render_preview(preview_h, &e, thumb, p, opacity);
+                let preview = render_preview(
+                    preview_h,
+                    &e,
+                    thumb,
+                    (p, &mut self.app.file_icons, self.app.scale),
+                    opacity,
+                );
                 let mask = self.app.tags.mask(&e.path);
                 let dots_el = super::tag_ui::render_dots(mask);
 
@@ -263,13 +259,14 @@ impl super::FilesView {
                     .child({
                         let ent = cx.entity().clone();
                         canvas(
-                            move |bounds, _, cx| {
+                            move |bounds, window, cx| {
                                 let r_box = Rect::from_min_size(
                                     pos2(f32::from(bounds.origin.x), f32::from(bounds.origin.y)),
                                     vec2(f32::from(bounds.size.width), f32::from(bounds.size.height)),
                                 );
                                 if !bin && is_dir {
-                                    dnd::zone(r_box, Dest::Dir(card_path.clone()), CARD_RADIUS);
+                                    let shown = dnd::shown_part(r_box, window);
+                                    dnd::zone(shown, Dest::Dir(card_path.clone()), CARD_RADIUS);
                                 }
                                 ent.update(cx, |this, _| {
                                     this.app.row_rects.insert(r, r_box);
@@ -305,22 +302,7 @@ impl super::FilesView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            window.focus(&this.focus_handle, cx);
-                            let pt = pos2(f32::from(ev.position.x), f32::from(ev.position.y));
-                            this.press_item = Some((r, pt));
-                            if ev.click_count >= 2 {
-                                this.queue_action(Action::OpenRow(r));
-                            } else {
-                                let mods = interact::click_mods(ev.modifiers);
-                                if r < this.app.tabs[this.app.active].view.len() {
-                                    let tab = &mut this.app.tabs[this.app.active];
-                                    let sel = select::click(&tab.sel(), r, mods);
-                                    tab.set_sel(sel);
-                                    this.app.want_tag_check();
-                                }
-                            }
-                            cx.notify();
+                            this.press_row(r, ev, window, cx);
                         }),
                     )
                     .on_mouse_down(

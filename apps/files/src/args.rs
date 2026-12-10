@@ -48,7 +48,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Start {
             }
         }
         let path = PathBuf::from(arg);
-        if path.is_dir() {
+        // A server (`\\nas`) is not a folder Windows can look at, but Files lists its shares.
+        if path.is_dir() || crate::net::server_root(&path).is_some() {
             return Start::Folder(path);
         }
     }

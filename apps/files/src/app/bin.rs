@@ -93,6 +93,9 @@ impl FileMan {
                 t.entries.clear();
                 t.view.clear();
                 t.bin.clear();
+                t.selected.clear();
+                t.cursor = None;
+                t.anchor = None;
             }
         }
     }
