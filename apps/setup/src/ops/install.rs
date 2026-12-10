@@ -240,7 +240,7 @@ pub fn update(o: &Opts, env: &Env) -> Result<(), String> {
 /// this way that is not the user's first click on it (`shellman_core::warm`, whose list and
 /// flag these are).
 fn warm(env: &Env, out: &[(Item, Result<String, String>)]) {
-    const APPS: [&str; 4] = ["shellman-files.exe", "shellman-settings.exe", "shellman-tasks.exe", "shellman-terminal.exe"];
+    const APPS: [&str; 5] = ["shellman-files.exe", "shellman-notepad.exe", "shellman-settings.exe", "shellman-tasks.exe", "shellman-terminal.exe"];
     let written: Vec<&Item> = out
         .iter()
         .filter(|(i, r)| r.is_ok() && i.action != Action::Unchanged && APPS.iter().any(|a| i.rel.eq_ignore_ascii_case(a)))
