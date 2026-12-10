@@ -125,6 +125,13 @@ impl super::TerminalApp {
         rows
     }
 
+    /// Whether the focused pane's cursor is due to blink: its phase now is not the one drawn.
+    pub(super) fn blink_due(&self) -> bool {
+        let Some(slot) = self.slots.get(self.tabs.current().panes.focus()) else { return false };
+        let (on, _) = self.view.blink_phase(slot.frame.borrow().blinking);
+        slot.drawn.as_ref().is_some_and(|d| d.cursor_on != on)
+    }
+
     /// Zoom by `steps` points (Ctrl and the wheel, Ctrl+plus/minus); None goes back to the
     /// configured size.
     pub(super) fn zoom(&mut self, steps: Option<f32>) {

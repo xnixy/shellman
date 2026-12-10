@@ -43,6 +43,15 @@ pub fn extend<T>(term: &mut Term<T>, point: Point, side: Side) {
     }
 }
 
+/// Select everything: the scrollback and the screen.
+pub fn all<T>(term: &mut Term<T>) {
+    let first = Point::new(term.topmost_line(), Column(0));
+    let last = Point::new(term.bottommost_line(), term.last_column());
+    let mut sel = Selection::new(SelectionType::Simple, first, Side::Left);
+    sel.update(last, Side::Right);
+    term.selection = Some(sel);
+}
+
 /// Whether there is a selection with something in it.
 pub fn has<T>(term: &Term<T>) -> bool {
     term.selection.as_ref().is_some_and(|s| !s.is_empty())
@@ -259,6 +268,14 @@ mod tests {
         let mut p: Processor = Processor::new();
         p.advance(&mut t, b"\r\nfour\r\nfive");
         assert_eq!(text(&t).as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn select_all_takes_the_scrollback_too() {
+        // Five lines on a screen of three: "one" and "two" are in the scrollback.
+        let mut t = term(10, 3, "one\ntwo\nthree\nfour\nfive");
+        all(&mut t);
+        assert_eq!(text(&t).as_deref(), Some("one\r\ntwo\r\nthree\r\nfour\r\nfive"));
     }
 
     #[test]

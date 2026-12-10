@@ -3,11 +3,20 @@
 //! Draws backgrounds, fractional/half/full block quads (`U+2580..=U+2593`), shaped monospace
 //! text runs and emoji clusters, underlines / strikethroughs, and the overlay cursor directly
 //! into a GPUI [`Window`] using row-level hash caching.
+//!
+//! Shaping is the costliest part of a row, so a row's shaped runs are kept by what decides them
+//! (its characters, their colours and styles), not by the row's place or its backgrounds: a
+//! selection (a background) shapes nothing again, and rows that move up the screen take their
+//! runs along.
 
 use super::{
     BOLD, COLOR, CursorShape, DOUBLE_UNDERLINE, Frame, ITALIC, Metrics, Renderer, STRIKE,
     UNDERLINE, WIDE,
 };
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
 use gpui::{
     App, BorderStyle, Bounds, Font, FontStyle, FontWeight, Hsla, Pixels, Rgba, ShapedLine,
     SharedString, TextRun, Window, fill, outline, point, px, size,
@@ -16,13 +25,13 @@ use gpui::{
 /// Cached shaped items for one row of cells.
 #[derive(Default)]
 struct CachedRow {
+    /// The whole row's hash (what it shows, backgrounds and the cursor too).
     hash: u64,
-    scale_bits: u32,
-    px_bits: u32,
-    family: String,
+    /// The hash of what its text runs are shaped from (see [`text_hash`]).
+    text: u64,
     bgs: Vec<BgRun>,
     blocks: Vec<BlockQuad>,
-    texts: Vec<TextBatch>,
+    texts: Rc<[TextBatch]>,
     decos: Vec<DecoRun>,
 }
 
@@ -57,10 +66,20 @@ struct DecoRun {
 pub struct PaintCache {
     cols: usize,
     rows: Vec<CachedRow>,
+    /// The scale, font size and family everything here was shaped at.
+    shaped_at: (u32, u32, String),
+    /// The last paint's shaped runs by [`text_hash`]: a row whose text was on screen then
+    /// (in any row) is not shaped again.
+    lines: HashMap<u64, Rc<[TextBatch]>>,
+    /// How long the last paint took, and how many rows it shaped again (for the stats).
+    pub painted: std::time::Duration,
+    pub shaped: usize,
 }
 
 impl PaintCache {
+    /// Everything is drawn and shaped again (the theme or the font changed).
     pub fn invalidate(&mut self) {
+        self.lines.clear();
         for r in &mut self.rows {
             r.hash = 0;
         }
@@ -108,21 +127,29 @@ fn block_element(ch: char) -> Option<([f32; 4], f32)> {
     }
 }
 
-fn build_row(
-    frame: &Frame,
-    row_idx: usize,
-    family: &str,
-    font_size: Pixels,
-    cw_px: Pixels,
-    window: &Window,
-) -> CachedRow {
+/// The hash of what row `row_idx`'s text runs are shaped from: each cell's character, colour
+/// and style (a colour emoji by its text), and nothing else.
+fn text_hash(frame: &Frame, row_idx: usize) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
+    for cell in frame.row(row_idx) {
+        cell.ch.hash(&mut h);
+        cell.fg.hash(&mut h);
+        let flags = cell.flags & (BOLD | ITALIC | WIDE | COLOR);
+        flags.hash(&mut h);
+        if flags & COLOR != 0 {
+            frame.clusters.get(cell.ch).hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// Row `row_idx`'s backgrounds, block quads and decorations: everything but its text.
+fn build_row(frame: &Frame, row_idx: usize, text: u64, texts: Rc<[TextBatch]>) -> CachedRow {
     let cols = frame.cols;
-    let start = row_idx * cols;
-    let cells = &frame.cells[start..start + cols];
+    let cells = frame.row(row_idx);
 
     let mut bgs = Vec::new();
     let mut blocks = Vec::new();
-    let mut texts = Vec::new();
     let mut decos = Vec::new();
 
     // 1. Background runs
@@ -144,8 +171,63 @@ fn build_row(
         });
     }
 
-    // 2. Text & block elements
-    c = 0;
+    // 2. Block elements
+    for (c, cell) in cells.iter().enumerate() {
+        if cell.flags & COLOR != 0 {
+            continue;
+        }
+        if let Some(([rx, ry, rw, rh], alpha_mul)) = block_element(cell.ch) {
+            let mut color = cell.fg;
+            color[3] = ((color[3] as f32) * alpha_mul).round().clamp(0.0, 255.0) as u8;
+            blocks.push(BlockQuad {
+                x_cols: c as f32 + rx,
+                y_rows: ry,
+                w_cols: rw,
+                h_rows: rh,
+                color,
+            });
+        }
+    }
+
+    // 3. Underline & Strike runs
+    const DECO_MASK: u8 = UNDERLINE | DOUBLE_UNDERLINE | STRIKE;
+    let mut c = 0;
+    while c < cols {
+        let flags = cells[c].flags & DECO_MASK;
+        if flags == 0 {
+            c += 1;
+            continue;
+        }
+        let fg = cells[c].fg;
+        let run_start = c;
+        while c < cols && (cells[c].flags & DECO_MASK) == flags && cells[c].fg == fg {
+            c += 1;
+        }
+        decos.push(DecoRun {
+            col_start: run_start,
+            col_end: c,
+            color: fg,
+            flags,
+        });
+    }
+
+    CachedRow {
+        hash: Renderer::row_hash_of(frame, row_idx),
+        text,
+        bgs,
+        blocks,
+        texts,
+        decos,
+    }
+}
+
+/// Row `row_idx`'s text, shaped: runs of plain text at the cell pitch, and single wide or
+/// non-ASCII characters and colour emoji on their own.
+fn shape_row(frame: &Frame, row_idx: usize, family: &str, font_size: Pixels, cw_px: Pixels, window: &Window) -> Rc<[TextBatch]> {
+    let cols = frame.cols;
+    let cells = frame.row(row_idx);
+    let mut texts = Vec::new();
+    let mut c = 0;
     while c < cols {
         let cell = cells[c];
         if cell.ch == ' ' {
@@ -172,17 +254,8 @@ fn build_row(
             continue;
         }
 
-        // Crisp block quads (no gaps between cells)
-        if let Some(([rx, ry, rw, rh], alpha_mul)) = block_element(cell.ch) {
-            let mut color = cell.fg;
-            color[3] = ((color[3] as f32) * alpha_mul).round().clamp(0.0, 255.0) as u8;
-            blocks.push(BlockQuad {
-                x_cols: c as f32 + rx,
-                y_rows: ry,
-                w_cols: rw,
-                h_rows: rh,
-                color,
-            });
+        // Block elements are quads (see `build_row`), not text.
+        if block_element(cell.ch).is_some() {
             c += if cell.flags & WIDE != 0 { 2 } else { 1 };
             continue;
         }
@@ -249,39 +322,7 @@ fn build_row(
         texts.push(TextBatch { col: c, shaped });
         c += if cell.flags & WIDE != 0 { 2 } else { 1 };
     }
-
-    // 3. Underline & Strike runs
-    const DECO_MASK: u8 = UNDERLINE | DOUBLE_UNDERLINE | STRIKE;
-    c = 0;
-    while c < cols {
-        let flags = cells[c].flags & DECO_MASK;
-        if flags == 0 {
-            c += 1;
-            continue;
-        }
-        let fg = cells[c].fg;
-        let run_start = c;
-        while c < cols && (cells[c].flags & DECO_MASK) == flags && cells[c].fg == fg {
-            c += 1;
-        }
-        decos.push(DecoRun {
-            col_start: run_start,
-            col_end: c,
-            color: fg,
-            flags,
-        });
-    }
-
-    CachedRow {
-        hash: Renderer::row_hash_of(frame, row_idx),
-        scale_bits: window.scale_factor().to_bits(),
-        px_bits: f32::from(font_size).to_bits(),
-        family: family.to_owned(),
-        bgs,
-        blocks,
-        texts,
-        decos,
-    }
+    texts.into()
 }
 
 /// Paints `frame` into `bounds` inside the GPUI `window`, reusing row layouts from `cache`.
@@ -296,6 +337,8 @@ pub fn paint_frame(
     window: &mut Window,
     cx: &mut App,
 ) {
+    let started = std::time::Instant::now();
+    let mut shaped = 0;
     let scale = window.scale_factor().max(1.0);
     let cw = metrics.cell_w as f32 / scale;
     let ch = metrics.cell_h as f32 / scale;
@@ -306,10 +349,18 @@ pub fn paint_frame(
     let scale_bits = scale.to_bits();
     let px_bits = f32::from(font_size).to_bits();
 
+    let shaped_at = (scale_bits, px_bits, family.to_owned());
+    if cache.shaped_at != shaped_at {
+        cache.shaped_at = shaped_at;
+        cache.lines.clear();
+        cache.invalidate();
+    }
     if cache.cols != frame.cols || cache.rows.len() != frame.rows {
         cache.cols = frame.cols;
         cache.rows = (0..frame.rows).map(|_| CachedRow::default()).collect();
     }
+    // This paint's runs by text, which the next one looks in.
+    let mut lines = HashMap::with_capacity(frame.rows);
 
     let ox = ((f32::from(bounds.origin.x) * scale).round()) / scale;
     let oy = ((f32::from(bounds.origin.y) * scale).round()) / scale;
@@ -317,13 +368,19 @@ pub fn paint_frame(
     for r in 0..frame.rows {
         let hash = Renderer::row_hash_of(frame, r);
         let row_cache = &mut cache.rows[r];
-        if row_cache.hash != hash
-            || row_cache.scale_bits != scale_bits
-            || row_cache.px_bits != px_bits
-            || row_cache.family != family
-        {
-            *row_cache = build_row(frame, r, family, font_size, cw_px, window);
+        if row_cache.hash != hash || hash == 0 {
+            let text = text_hash(frame, r);
+            let texts = if row_cache.hash != 0 && row_cache.text == text {
+                row_cache.texts.clone()
+            } else if let Some(t) = lines.get(&text).or_else(|| cache.lines.get(&text)) {
+                Rc::clone(t)
+            } else {
+                shaped += 1;
+                shape_row(frame, r, family, font_size, cw_px, window)
+            };
+            *row_cache = build_row(frame, r, text, texts);
         }
+        lines.entry(row_cache.text).or_insert_with(|| row_cache.texts.clone());
 
         let ry = oy + r as f32 * ch;
 
@@ -348,7 +405,7 @@ pub fn paint_frame(
         }
 
         // Shaped text runs
-        for t in &row_cache.texts {
+        for t in row_cache.texts.iter() {
             let tx = ox + t.col as f32 * cw;
             let _ = t.shaped.paint(point(px(tx), px(ry)), ch_px, gpui::TextAlign::Left, None, window, cx);
         }
@@ -416,4 +473,7 @@ pub fn paint_frame(
             }
         }
     }
+    cache.lines = lines;
+    cache.painted = started.elapsed();
+    cache.shaped = shaped;
 }
