@@ -206,6 +206,10 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
         if crate::snipkey::on_key(vk, down, mods) {
             return LRESULT(1);
         }
+        // Win+V: shellman's clipboard history (`clipkey`).
+        if crate::clipkey::on_key(vk, down, mods) {
+            return LRESULT(1);
+        }
         // Win+1 ... Win+9: the dock's pinned apps (`dockkey`).
         if crate::dockkey::on_key(vk, down, mods) {
             return LRESULT(1);

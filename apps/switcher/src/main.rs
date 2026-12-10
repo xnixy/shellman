@@ -7,6 +7,7 @@
 //! (`panel`) only while it is open.
 
 mod activate;
+mod clipkey;
 mod dockkey;
 mod keys;
 mod notifykey;
