@@ -12,6 +12,9 @@
 //! - the Open/Save dialog hook: the per-user CLSIDs `apps/pickhook/register.ps1` writes, done
 //!   here instead (same keys, same rule: never over a registration that is not ours);
 //! - Settings' "shellman font check" Run value, which only uninstall removes;
+//! - shellman Notepad as a program for plain text: a file type, "Open with" entries and the
+//!   capabilities Default apps lists. It never takes a text type over: Windows keeps that choice
+//!   for the user (Settings > Default apps, or "Always" in "Open with");
 //! - a RunOnce value that finishes an uninstall at the next sign-in, when shellman was the running
 //!   shell and its files are still in use.
 
@@ -92,6 +95,84 @@ pub fn unregister_app(reg: &dyn Registry) -> Result<(), String> {
 
 pub fn app_registered(reg: &dyn Registry) -> Option<String> {
     reg.get(UNINSTALL_KEY, "InstallLocation")
+}
+
+// ---- Notepad as a plain-text program ----
+
+pub const NOTEPAD_EXE: &str = "shellman-notepad.exe";
+pub const NOTEPAD_PROGID: &str = "shellman.Notepad.Text";
+const NOTEPAD_APP_NAME: &str = "shellman Notepad";
+const NOTEPAD_KEY: &str = r"Software\shellman\Notepad";
+const NOTEPAD_CAPABILITIES: &str = r"Software\shellman\Notepad\Capabilities";
+const REGISTERED_APPS: &str = r"Software\RegisteredApplications";
+/// The plain-text types Notepad is offered for: the ones Files' "Open in Notepad" knows, less
+/// those that are code in a language of its own (Notepad still opens them, but listing it beside
+/// an editor for that language would only crowd "Open with").
+pub const NOTEPAD_TYPES: [&str; 32] = [
+    ".txt", ".log", ".ini", ".inf", ".cfg", ".conf", ".config", ".csv", ".tsv", ".md", ".markdown", ".json", ".jsonc", ".xml",
+    ".yaml", ".yml", ".toml", ".properties", ".env", ".reg", ".bat", ".cmd", ".ps1", ".psm1", ".sql", ".srt", ".nfo", ".diz",
+    ".gitignore", ".gitattributes", ".editorconfig", ".manifest",
+];
+
+fn notepad_progid_key() -> String {
+    format!(r"Software\Classes\{NOTEPAD_PROGID}")
+}
+
+fn notepad_app_key() -> String {
+    format!(r"Software\Classes\Applications\{NOTEPAD_EXE}")
+}
+
+fn open_with_key(ext: &str) -> String {
+    format!(r"Software\Classes\{ext}\OpenWithProgids")
+}
+
+/// Registers Notepad for plain text: its file type (what "open" and "edit" run), its place in each
+/// text type's "Open with" list, and the capabilities Default apps shows. Nothing here sets a
+/// type's default program, so a type keeps opening where it opened before. Run on every install
+/// and update, so that the paths follow the install folder.
+pub fn register_notepad(reg: &dyn Registry, prefix: &Path) -> Result<(), String> {
+    let exe = prefix.join(NOTEPAD_EXE);
+    let open = format!("{} \"%1\"", quoted(&exe));
+    let icon = format!("{},0", exe.display());
+    let progid = notepad_progid_key();
+    reg.set(&progid, "", "Text Document")?;
+    reg.set(&progid, "FriendlyTypeName", "Text Document")?;
+    reg.set(&format!(r"{progid}\DefaultIcon"), "", &icon)?;
+    reg.set(&format!(r"{progid}\Application"), "ApplicationName", NOTEPAD_APP_NAME)?;
+    reg.set(&format!(r"{progid}\shell\open"), "FriendlyAppName", NOTEPAD_APP_NAME)?;
+    reg.set(&format!(r"{progid}\shell\open\command"), "", &open)?;
+    reg.set(&format!(r"{progid}\shell\edit\command"), "", &open)?;
+    let app = notepad_app_key();
+    reg.set(&app, "FriendlyAppName", NOTEPAD_APP_NAME)?;
+    reg.set(&format!(r"{app}\DefaultIcon"), "", &icon)?;
+    reg.set(&format!(r"{app}\shell\open\command"), "", &open)?;
+    let caps = NOTEPAD_CAPABILITIES;
+    reg.set(caps, "ApplicationName", NOTEPAD_APP_NAME)?;
+    reg.set(caps, "ApplicationDescription", "Edit plain text in tabs, quickly even when the file is large")?;
+    reg.set(caps, "ApplicationIcon", &icon)?;
+    for ext in NOTEPAD_TYPES {
+        reg.set(&format!(r"{app}\SupportedTypes"), ext, "")?;
+        reg.set(&open_with_key(ext), NOTEPAD_PROGID, "")?;
+        reg.set(&format!(r"{caps}\FileAssociations"), ext, NOTEPAD_PROGID)?;
+    }
+    reg.set(REGISTERED_APPS, NOTEPAD_APP_NAME, caps)
+}
+
+/// Undoes [`register_notepad`]. Each text type's other "Open with" entries stay. A type the user
+/// made Notepad the default for keeps that choice in Windows' own records, which setup may not
+/// change; Windows then finds the program gone and asks the user to pick another.
+pub fn unregister_notepad(reg: &dyn Registry) -> Result<(), String> {
+    for ext in NOTEPAD_TYPES {
+        reg.delete_value(&open_with_key(ext), NOTEPAD_PROGID)?;
+    }
+    reg.delete_value(REGISTERED_APPS, NOTEPAD_APP_NAME)?;
+    reg.delete_tree(NOTEPAD_KEY)?;
+    reg.delete_tree(&notepad_app_key())?;
+    reg.delete_tree(&notepad_progid_key())
+}
+
+pub fn notepad_registered(reg: &dyn Registry) -> bool {
+    reg.key_exists(&notepad_progid_key())
 }
 
 // ---- the picker hook ----
@@ -446,5 +527,44 @@ mod tests {
         std::fs::remove_file(p.join(INSTALLER_EXE)).unwrap();
         assert!(uninstall_command(&p, false).contains("shellman-setup.exe\" uninstall --revert"));
         let _ = std::fs::remove_dir_all(p);
+    }
+
+    #[test]
+    fn notepad_goes_in_and_comes_back_out() {
+        let reg = FileReg::memory();
+        let p = PathBuf::from(r"C:\x\shellman");
+        reg.set(&open_with_key(".txt"), "Other.Editor", "").unwrap();
+        reg.set(r"Software\Classes\.txt", "", "Other.Editor").unwrap();
+        register_notepad(&reg, &p).unwrap();
+        assert!(notepad_registered(&reg));
+        let command = reg.get(&format!(r"{}\shell\open\command", notepad_progid_key()), "").unwrap();
+        assert_eq!(command, r#""C:\x\shellman\shellman-notepad.exe" "%1""#);
+        assert_eq!(reg.get(&format!(r"{}\shell\open\command", notepad_app_key()), "").as_deref(), Some(command.as_str()));
+        assert_eq!(reg.get(&format!(r"{}\DefaultIcon", notepad_progid_key()), "").as_deref(), Some(r"C:\x\shellman\shellman-notepad.exe,0"));
+        for ext in [".txt", ".log", ".json", ".yml", ".ps1", ".nfo"] {
+            assert_eq!(reg.get(&open_with_key(ext), NOTEPAD_PROGID).as_deref(), Some(""), "{ext} offers Notepad");
+            assert_eq!(reg.get(&format!(r"{}\SupportedTypes", notepad_app_key()), ext).as_deref(), Some(""));
+            assert_eq!(reg.get(&format!(r"{NOTEPAD_CAPABILITIES}\FileAssociations"), ext).as_deref(), Some(NOTEPAD_PROGID));
+        }
+        assert_eq!(reg.get(REGISTERED_APPS, NOTEPAD_APP_NAME).as_deref(), Some(NOTEPAD_CAPABILITIES));
+        assert_eq!(reg.get(r"Software\Classes\.txt", "").as_deref(), Some("Other.Editor"), "the default program is not taken over");
+        assert_eq!(reg.get(r"Software\Classes\.log", ""), None, "nor is a default set where there was none");
+        register_notepad(&reg, &p).unwrap();
+        unregister_notepad(&reg).unwrap();
+        assert!(!notepad_registered(&reg));
+        assert!(!reg.key_exists(&notepad_app_key()) && !reg.key_exists(NOTEPAD_KEY));
+        assert_eq!(reg.get(&open_with_key(".log"), NOTEPAD_PROGID), None);
+        assert_eq!(reg.get(REGISTERED_APPS, NOTEPAD_APP_NAME), None);
+        assert_eq!(reg.get(&open_with_key(".txt"), "Other.Editor").as_deref(), Some(""), "another program's entry stays");
+        assert_eq!(reg.get(r"Software\Classes\.txt", "").as_deref(), Some("Other.Editor"));
+        unregister_notepad(&reg).unwrap();
+    }
+
+    #[test]
+    fn notepad_types_are_extensions_and_listed_once() {
+        for (i, ext) in NOTEPAD_TYPES.iter().enumerate() {
+            assert!(ext.starts_with('.') && ext.len() > 1 && *ext == ext.to_ascii_lowercase(), "{ext}");
+            assert!(!NOTEPAD_TYPES[..i].contains(ext), "{ext} twice");
+        }
     }
 }

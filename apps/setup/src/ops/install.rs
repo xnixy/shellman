@@ -100,6 +100,24 @@ fn register_entry(env: &Env, rec: &Record) -> Result<(), String> {
     let bytes: u64 = rec.files.iter().filter_map(|f| std::fs::metadata(env.prefix.join(f)).ok()).map(|m| m.len()).sum();
     integrate::register_app(&*env.reg, &env.prefix, &rec.stamp, (bytes / 1024).min(u32::MAX as u64) as u32, &sys::yyyymmdd())?;
     say!("listed in Apps & features (uninstall from there or with `shellman-setup uninstall`).");
+    register_notepad(env)
+}
+
+/// Notepad in plain-text files' "Open with" and in Default apps, when it is part of the install;
+/// taken out again when an update no longer has it. No text type's default program changes.
+fn register_notepad(env: &Env) -> Result<(), String> {
+    let reg = &*env.reg;
+    if env.prefix.join(integrate::NOTEPAD_EXE).is_file() {
+        integrate::register_notepad(reg, &env.prefix).map_err(|e| format!("Notepad's text types: {e}"))?;
+        say!("Notepad is in text files' \"Open with\" (Settings > Default apps makes it the one they open in).");
+    } else if integrate::notepad_registered(reg) {
+        integrate::unregister_notepad(reg).map_err(|e| format!("Notepad's text types: {e}"))?;
+    } else {
+        return Ok(());
+    }
+    if reg.is_real() {
+        sys::file_types_changed();
+    }
     Ok(())
 }
 

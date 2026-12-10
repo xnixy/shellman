@@ -1,5 +1,6 @@
 //! The Win32 side: processes, windows, version resources, registry reads, the lock, local time.
-//! Read-only except for the lock. Nothing here creates a window or sends input.
+//! Read-only except for the lock, and the shell's notice that file types changed. Nothing here
+//! creates a window or sends input.
 
 use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM};
@@ -131,6 +132,13 @@ pub fn file_stamp(path: &std::path::Path) -> Option<String> {
         let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
         Some(String::from_utf16_lossy(&s[..end])).filter(|s| !s.is_empty())
     }
+}
+
+/// Tells Explorer and the shell that file types changed, so that "Open with" and Default apps
+/// show a registration at once rather than after the next sign-in.
+pub fn file_types_changed() {
+    use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
 }
 
 /// `HHmmss` of the local time: the stamp in `name.oldHHmmss.exe`.
