@@ -239,31 +239,35 @@ impl Widgets {
                 backdrop: Backdrop::Transparent,
             };
             let view_widgets = widgets.clone();
-            let made = surface::open_surface(cx, opts, move |window, cx, hwnd| {
+            let title_made = title.clone();
+            let build = move |window: &mut gpui::Window, cx: &mut Context<WidgetView>, hwnd: isize| {
                 if !preview && hwnd != 0 {
                     window::prepare_other(hwnd);
                 }
                 WidgetView::new(view_widgets, hwnd, kind, window, cx)
-            });
-            let slot = match made {
-                Ok(handle) => {
-                    let hwnd = handle.update(cx, |v, _, _| v.hwnd()).unwrap_or(0);
-                    log::line(format!("window for {title}"));
-                    Some(Slot { device: device.clone(), kind, title, hwnd, handle, monitor, placed: None, shown: false })
-                }
-                Err(e) => {
-                    log::line(format!("could not open {title}: {e}"));
-                    None
-                }
             };
-            widgets.update(cx, |w, cx| {
-                w.opening.retain(|o| *o != (device.clone(), kind));
-                if let Some(slot) = slot {
-                    w.slots.push(slot);
-                    // Kept if still wanted, and placed.
-                    let monitors = w.monitors.clone();
-                    w.lay_out(&monitors, cx);
-                }
+            surface::open_surface(cx, opts, build, move |made, cx| {
+                let title = title_made;
+                let slot = match made {
+                    Ok(handle) => {
+                        let hwnd = handle.update(cx, |v, _, _| v.hwnd()).unwrap_or(0);
+                        log::line(format!("window for {title}"));
+                        Some(Slot { device: device.clone(), kind, title, hwnd, handle, monitor, placed: None, shown: false })
+                    }
+                    Err(e) => {
+                        log::line(format!("could not open {title}: {e}"));
+                        None
+                    }
+                };
+                widgets.update(cx, |w, cx| {
+                    w.opening.retain(|o| *o != (device.clone(), kind));
+                    if let Some(slot) = slot {
+                        w.slots.push(slot);
+                        // Kept if still wanted, and placed.
+                        let monitors = w.monitors.clone();
+                        w.lay_out(&monitors, cx);
+                    }
+                });
             });
         });
     }

@@ -42,8 +42,8 @@ fn main() {
     let palette = Palette::current();
     let mut first_slot = Some(first);
 
-    gpui::Application::new().run(move |cx: &mut App| {
-        cx.on_window_closed(|cx| {
+    shellman_gpui::application().run(move |cx: &mut App| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -51,7 +51,7 @@ fn main() {
         .detach();
 
         let instance = first_slot.take().expect("settings instance taken");
-        let handle = shellman_gpui::window::open_window(
+        shellman_gpui::window::open_window(
             cx,
             960.0,
             720.0,
@@ -64,9 +64,11 @@ fn main() {
                 instance.serve(hwnd);
                 app::SettingsView::new(look, instance, page, window, cx)
             },
+            |handle, cx| {
+                if handle.is_err() {
+                    cx.quit();
+                }
+            },
         );
-        if handle.is_err() {
-            cx.quit();
-        }
     });
 }

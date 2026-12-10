@@ -100,3 +100,8 @@ pub fn detect_windows_light_mode() -> bool {
     };
     ok && val != 0
 }
+
+/// A GPUI application on this platform's backend (GPUI 0.3 keeps the backends in `gpui_platform`).
+pub fn application() -> gpui::Application {
+    gpui_platform::application()
+}

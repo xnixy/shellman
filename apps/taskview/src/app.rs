@@ -259,7 +259,7 @@ impl TaskView {
         self.hover = None;
         // Windows' mode, high contrast or transparency may have changed while out of sight.
         self.restyle_now(window);
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         let front = if self.preview { None } else { self.shared.front() };
         let windows = if self.preview { sample_windows() } else { self.list.refresh() };
         let ids: Vec<isize> = windows.iter().map(|w| w.hwnd).collect();

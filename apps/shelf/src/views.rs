@@ -100,7 +100,7 @@ impl ShelfView {
             s.open.is_some() && s.fan_on == Some(hwnd)
         });
         if opened {
-            window.focus(&self.root);
+            window.focus(&self.root, cx);
         }
     }
 
@@ -150,8 +150,8 @@ impl ShelfView {
                     s.refresh_all(cx);
                 });
             }
-            "tab" if e.keystroke.modifiers.shift => window.focus_prev(),
-            "tab" => window.focus_next(),
+            "tab" if e.keystroke.modifiers.shift => window.focus_prev(cx),
+            "tab" => window.focus_next(cx),
             "enter" | "space" => {
                 let Some(frame) = &self.last else { return };
                 let press = if let Some(i) = self.stack_focus.iter().position(|h| h.is_focused(window)) {

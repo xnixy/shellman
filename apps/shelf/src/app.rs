@@ -92,6 +92,8 @@ pub struct Shelf {
     pub widgets: Entity<Widgets>,
     /// Arrange mode's bar (Reset, Cancel, Done), made the first time arrange mode starts.
     bar: Option<WindowHandle<BarView>>,
+    /// Its window is being made (GPUI makes it on its next turn).
+    bar_opening: bool,
     /// Where the desktop last asked for its menu (arrange mode's bar goes on that monitor).
     menu_at: Option<(i32, i32)>,
     /// Start in arrange mode once the windows are laid out (`--arrange`).
@@ -159,6 +161,7 @@ impl Shelf {
             menu: None,
             widgets,
             bar: None,
+            bar_opening: false,
             menu_at: None,
             arrange_at_start,
             fan_at_start: None,
@@ -195,7 +198,7 @@ impl Shelf {
             };
             let shared = drop.clone();
             let view_shelf = shelf.clone();
-            let made = surface::open_surface(cx, opts, move |window, cx, hwnd| {
+            let build = move |window: &mut gpui::Window, cx: &mut Context<ShelfView>, hwnd: isize| {
                 if !preview && hwnd != 0 {
                     if first {
                         window::prepare(hwnd, wake_fn(&waker));
@@ -208,32 +211,36 @@ impl Shelf {
                     }
                 }
                 ShelfView::new(view_shelf, hwnd, window, cx)
-            });
-            let handle = match made {
-                Ok(h) => h,
-                Err(e) => {
-                    log::line(format!("could not open a shelf window: {e}"));
-                    shelf.update(cx, |s, _| s.opening.retain(|d| *d != device));
-                    if first {
-                        log::line("no shelf window: quitting");
-                        cx.quit();
-                    }
-                    return;
-                }
             };
-            let hwnd = handle.update(cx, |v, _, _| v.hwnd()).unwrap_or(0);
-            log::line(format!("window for {title}"));
-            shelf.update(cx, |s, cx| {
-                s.opening.retain(|d| *d != device);
-                let win = Win { device, title, hwnd, handle, drop, monitor: None, placed: None, placed_for: None, shown: false };
-                // The first window first.
-                if first {
-                    s.wins.insert(0, win);
-                } else {
-                    s.wins.push(win);
-                }
-                window::ask_layout();
-                s.on_wake(cx);
+            let title_made = title.clone();
+            surface::open_surface(cx, opts, build, move |made, cx| {
+                let title = title_made;
+                let handle = match made {
+                    Ok(h) => h,
+                    Err(e) => {
+                        log::line(format!("could not open a shelf window: {e}"));
+                        shelf.update(cx, |s, _| s.opening.retain(|d| *d != device));
+                        if first {
+                            log::line("no shelf window: quitting");
+                            cx.quit();
+                        }
+                        return;
+                    }
+                };
+                let hwnd = handle.update(cx, |v, _, _| v.hwnd()).unwrap_or(0);
+                log::line(format!("window for {title}"));
+                shelf.update(cx, |s, cx| {
+                    s.opening.retain(|d| *d != device);
+                    let win = Win { device, title, hwnd, handle, drop, monitor: None, placed: None, placed_for: None, shown: false };
+                    // The first window first.
+                    if first {
+                        s.wins.insert(0, win);
+                    } else {
+                        s.wins.push(win);
+                    }
+                    window::ask_layout();
+                    s.on_wake(cx);
+                });
             });
         });
     }
@@ -567,14 +574,35 @@ impl Shelf {
         log::line(format!("arrange: started, bar on {}", on.device));
         arrange::begin(&self.settings);
         if self.bar.is_none() {
-            self.bar = bar::open(cx.entity(), self.preview, cx);
+            // Shown once made, if arrange mode is still on.
+            if !self.bar_opening {
+                self.bar_opening = true;
+                let shelf = cx.entity().downgrade();
+                bar::open(cx.entity(), self.preview, cx, move |made, cx| {
+                    let Some(shelf) = shelf.upgrade() else { return };
+                    shelf.update(cx, |s, cx| {
+                        s.bar_opening = false;
+                        s.bar = made;
+                        if arrange::active() {
+                            s.show_bar(on, cx);
+                            s.refresh_all(cx);
+                        }
+                    });
+                });
+            }
+        } else {
+            self.show_bar(on, cx);
         }
+        self.refresh_all(cx);
+    }
+
+    /// Shows arrange mode's bar on `on`.
+    fn show_bar(&mut self, on: Monitor, cx: &mut Context<Self>) {
         let shown = self.bar.and_then(|b| b.update(cx, |b, window, cx| b.show(on, window, cx)).ok()).unwrap_or(false);
         if !shown {
             // Without the bar there are no controls and no keyboard: arrange mode does not go on.
             arrange::cancel();
         }
-        self.refresh_all(cx);
     }
 
     /// What the bar asked for.

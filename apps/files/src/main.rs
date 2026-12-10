@@ -58,8 +58,8 @@ fn main() {
     let mut session_slot = session;
     let mut settings_slot = Some(settings);
 
-    gpui::Application::new().run(move |cx: &mut App| {
-        cx.on_window_closed(|cx| {
+    shellman_gpui::application().run(move |cx: &mut App| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -78,7 +78,7 @@ fn main() {
             None => (scaled_size[0], scaled_size[1]),
         };
 
-        let handle = shellman_gpui::window::open_window(
+        shellman_gpui::window::open_window(
             cx,
             win_w.max(scaled_min[0]),
             win_h.max(scaled_min[1]),
@@ -101,11 +101,11 @@ fn main() {
                 });
                 view
             },
-        )
-        .expect("open files window");
-
-        let _ = handle;
-        cx.activate(true);
+            |opened, cx| {
+                opened.expect("open files window");
+                cx.activate(true);
+            },
+        );
     });
 
     if let Some(code) = code {

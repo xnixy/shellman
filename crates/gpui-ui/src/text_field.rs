@@ -7,7 +7,7 @@ use gpui::{
     div, fill, point, px, relative, size, App, Bounds, ClipboardItem, ContentMask, Context,
     DispatchPhase, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, GlobalElementId, Hsla, InteractiveElement, IntoElement, KeyDownEvent, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels, TextAlign,
     Point, Render, ShapedLine, SharedString, Style, Styled, TextRun, UTF16Selection, UnderlineStyle,
     Window,
 };
@@ -277,9 +277,9 @@ impl Render for TextField {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _ev: &MouseDownEvent, window, _cx| {
+                cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
                     if !this.disabled {
-                        this.focus_handle.focus(window);
+                        this.focus_handle.focus(window, cx);
                     }
                 }),
             )
@@ -320,13 +320,6 @@ struct Prepainted {
     line: ShapedLine,
     selection: Option<PaintQuad>,
     caret: Option<PaintQuad>,
-}
-
-impl IntoElement for FieldText {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for FieldText {
@@ -440,7 +433,7 @@ impl Element for FieldText {
             if let Some(selection) = prepainted.selection.take() {
                 window.paint_quad(selection);
             }
-            let _ = prepainted.line.paint(origin, line_height, window, cx);
+            let _ = prepainted.line.paint(origin, line_height, TextAlign::Left, None, window, cx);
             if focus_handle.is_focused(window) {
                 if let Some(caret) = prepainted.caret.take() {
                     window.paint_quad(caret);

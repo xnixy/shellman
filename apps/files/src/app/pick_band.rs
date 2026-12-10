@@ -266,7 +266,7 @@ impl super::FilesView {
         });
         if want_focus {
             let handle = pick_field.read(cx).focus_handle(cx);
-            window.focus(&handle);
+            window.focus(&handle, cx);
         }
         let field_focused = pick_field.read(cx).focus_handle(cx).is_focused(window);
 

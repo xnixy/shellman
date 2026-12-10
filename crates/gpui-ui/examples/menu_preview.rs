@@ -174,17 +174,17 @@ impl Render for Preview {
 fn main() {
     shellman_gpui::init_theme();
     let auto = !std::env::args().any(|a| a == "--no-auto");
-    gpui::Application::new().run(move |cx: &mut App| {
-        cx.on_window_closed(|cx| {
+    shellman_gpui::application().run(move |cx: &mut App| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
         })
         .detach();
         let palette = Palette::current();
-        let handle = shellman_gpui::window::open_window(cx, 640.0, 420.0, None, true, "Menu preview", &palette, |window, cx| {
+        let build = |window: &mut gpui::Window, cx: &mut gpui::Context<Preview>| {
             let focus = cx.focus_handle();
-            focus.focus(window);
+            focus.focus(window, cx);
             Preview {
                 focus,
                 last: String::new(),
@@ -192,23 +192,25 @@ fn main() {
                 swatch: gradient(16, 16, [0x2e, 0xb8, 0x72], [0x1e, 0x88, 0xe5]),
                 menu: None,
             }
-        });
-        let Ok(handle) = handle else {
-            cx.quit();
-            return;
         };
-        if auto {
-            cx.spawn(async move |cx| {
-                cx.background_executor().timer(Duration::from_millis(800)).await;
-                let _ = handle.update(cx, |view, window, cx| {
-                    let at = Anchor::in_window(window, 60.0, 50.0);
-                    view.open_at(at, false, cx);
-                });
-                cx.background_executor().timer(Duration::from_millis(300)).await;
-                // The "New" submenu, then its "More".
-                let _ = cx.update(|cx| menu::debug_open_path(cx, &[5, 3]));
-            })
-            .detach();
-        }
+        shellman_gpui::window::open_window(cx, 640.0, 420.0, None, true, "Menu preview", &palette, build, move |handle, cx| {
+            let Ok(handle) = handle else {
+                cx.quit();
+                return;
+            };
+            if auto {
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(Duration::from_millis(800)).await;
+                    let _ = handle.update(cx, |view, window, cx| {
+                        let at = Anchor::in_window(window, 60.0, 50.0);
+                        view.open_at(at, false, cx);
+                    });
+                    cx.background_executor().timer(Duration::from_millis(300)).await;
+                    // The "New" submenu, then its "More".
+                    let _ = cx.update(|cx| menu::debug_open_path(cx, &[5, 3]));
+                })
+                .detach();
+            }
+        });
     });
 }

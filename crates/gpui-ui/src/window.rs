@@ -311,6 +311,8 @@ fn edge_hit(x: i32, y: i32, rc: &RECT, border: i32) -> Option<isize> {
 }
 
 /// Opens a centered GPUI window using shellman's frameless titlebar and backdrop preference.
+/// GPUI opens it on its next turn, not inside this call: `build` runs then, and `then` gets the
+/// result.
 pub fn open_window<V: Render + 'static>(
     cx: &mut App,
     width: f32,
@@ -319,8 +321,9 @@ pub fn open_window<V: Render + 'static>(
     resizable: bool,
     title: &str,
     palette: &Palette,
-    build: impl FnOnce(&mut Window, &mut Context<V>) -> V,
-) -> gpui::Result<WindowHandle<V>> {
+    build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
+    then: impl FnOnce(gpui::Result<WindowHandle<V>>, &mut App) + 'static,
+) {
     let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
     let title_owned = title.to_owned();
     let options = WindowOptions {
@@ -336,11 +339,16 @@ pub fn open_window<V: Render + 'static>(
         window_min_size: min_size.map(|(w, h)| size(px(w), px(h))),
         ..Default::default()
     };
-    cx.open_window(options, move |window, cx| {
+    let opening = cx.open_window(options, move |window, cx| {
         window.set_window_title(&title_owned);
         if let Some(hwnd) = win32_hwnd(window) {
             install_frame_subclass(hwnd, resizable);
         }
         cx.new(|cx| build(window, cx))
+    });
+    cx.spawn(async move |cx| {
+        let result = opening.await;
+        cx.update(|cx| then(result, cx));
     })
+    .detach();
 }

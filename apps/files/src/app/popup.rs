@@ -5,7 +5,7 @@
 
 use super::geom::{Pos2, Rect, Vec2};
 use gpui::{
-    anchored, deferred, div, img, point, px, AnyElement, Corner, Image, InteractiveElement,
+    anchored, deferred, div, img, point, px, AnyElement, Anchor as Corner, Image, InteractiveElement,
     IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled,
 };
 use shellman_gpui::theme::Palette;

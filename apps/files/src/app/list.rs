@@ -317,7 +317,7 @@ impl super::FilesView {
                     MouseButton::Left,
                     cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                         cx.stop_propagation();
-                        window.focus(&this.focus_handle);
+                        window.focus(&this.focus_handle, cx);
                         let pt = pos2(f32::from(ev.position.x), f32::from(ev.position.y));
                         this.press_item = Some((r, pt));
                         if ev.click_count >= 2 {

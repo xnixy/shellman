@@ -1,4 +1,6 @@
-//! Screen readers for GPUI windows. GPUI 0.2.2 gives Windows no accessibility tree, so each
+//! Screen readers for GPUI windows. GPUI 0.3 has an AccessKit tree of its own, but it starts
+//! only when its window procedure sees `WM_GETOBJECT`, which this adapter (a subclass) answers
+//! first; so a window that keeps an [`Access`] gives readers this tree. Each
 //! window that shows something a person acts on (a bar, the dock, a menu, the switcher) keeps an
 //! [`Access`]: an AccessKit adapter on its `HWND`, fed the items the view drew this frame.
 //!

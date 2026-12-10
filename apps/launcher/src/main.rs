@@ -41,7 +41,7 @@ fn main() {
     let look = shellman_gpui::init_theme();
     let mut slot = Some(instance);
     shellman_core::timing::mark("gpui start");
-    gpui::Application::new().run(move |cx| {
+    shellman_gpui::application().run(move |cx| {
         let Some(instance) = slot.take() else { return };
         let opts = SurfaceOptions {
             title: "shellman launcher",
@@ -53,11 +53,12 @@ fn main() {
             show: false,
             backdrop: Backdrop::Transparent,
         };
-        let opened = surface::open_surface(cx, opts, move |window, cx, hwnd| {
+        surface::open_surface(cx, opts, move |window, cx, hwnd| {
             app::Launcher::new(window, cx, hwnd, look, instance, background, preview, query)
+        }, |opened, cx| {
+            if opened.is_err() {
+                cx.quit();
+            }
         });
-        if opened.is_err() {
-            cx.quit();
-        }
     });
 }

@@ -8,7 +8,9 @@ license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 dirs = "6"
-gpui = { version = "0.2.2", default-features = false, features = ["font-kit"] }
+gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
+# GPUI's platform backends (Windows here), a crate of their own since 0.3.
+gpui_platform = "0.3.0"
 # Pasted pictures are written as PNG, and icons are handed to GPUI as PNG.
 png = "0.18"
 raw-window-handle = "0.6"

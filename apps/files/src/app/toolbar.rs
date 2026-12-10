@@ -231,7 +231,7 @@ impl super::FilesView {
         });
         if std::mem::take(&mut self.app.focus_search) {
             let handle = search_entity.read(cx).focus_handle(cx);
-            window.focus(&handle);
+            window.focus(&handle, cx);
         }
         let focused = search_entity.read(cx).focus_handle(cx).is_focused(window);
         div()
@@ -278,7 +278,7 @@ impl super::FilesView {
                 tf.select_all(cx);
             });
             let handle = self.path_input.read(cx).focus_handle(cx);
-            window.focus(&handle);
+            window.focus(&handle, cx);
             self.path_was_focused = true;
         }
 

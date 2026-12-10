@@ -139,7 +139,7 @@ fn main() {
     };
     let folders = if preview { sample_folders() } else { Folders::resolve() };
     let fan = (preview && has("--fan")).then_some(Stack::Downloads);
-    gpui::Application::new().with_assets(widgets::icons::Assets).run(move |cx| {
+    shellman_gpui::application().with_assets(widgets::icons::Assets).run(move |cx| {
         shellman_gpui::surface::init_later(cx);
         look::current();
         if let Some(at) = menu_at {

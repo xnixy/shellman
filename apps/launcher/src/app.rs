@@ -12,7 +12,7 @@ use crate::usage::Usage;
 use gpui::{
     div, px, AnyElement, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, ScrollWheelEvent, StatefulInteractiveElement, Styled,
+    ParentElement, Pixels, Point, Render, ScrollEvent, StatefulInteractiveElement, Styled,
     Subscription, Window,
 };
 use shellman_core::apps_index::{self, App, AppIndex};
@@ -648,7 +648,7 @@ impl Launcher {
         cx.notify();
     }
 
-    fn scroll_wheel(&mut self, event: &ScrollWheelEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn scroll_wheel(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(inner) = self.layout.inner().filter(|_| self.layout.overflows) else { return };
         if !self.layout.list.is_some_and(|l| l.contains(event.position)) {
             return;
@@ -874,7 +874,7 @@ impl Render for Launcher {
         // The search box owns the keyboard whenever the launcher is showing.
         let focus = self.field.focus_handle(cx);
         if !focus.is_focused(window) {
-            window.focus(&focus);
+            window.focus(&focus, cx);
         }
         // Opening speed (SHELLMAN_TIMING=1): a showing with the apps listed.
         if !self.apps.is_empty() {
@@ -916,7 +916,7 @@ impl Render for Launcher {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::mouse_up))
             .on_mouse_move(cx.listener(Self::mouse_move))
-            .on_scroll_wheel(cx.listener(Self::scroll_wheel))
+            .on_scroll(cx.listener(Self::scroll_wheel))
             .on_hover(cx.listener(|_, _: &bool, _, cx| cx.notify()));
 
         // Without composed glass the islands paint their own solid fills, under all this.

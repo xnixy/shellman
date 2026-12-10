@@ -58,15 +58,15 @@ fn main() {
         shellman_ui::theme::set_glass_amount(g);
     }
     let width = SWATCH_W * SWATCHES.len() as i32;
-    gpui::Application::new().run(move |cx: &mut App| {
+    shellman_gpui::application().run(move |cx: &mut App| {
         let opts = |title, rect, layer, backdrop| SurfaceOptions { title, rect, layer, no_activate: true, show: true, backdrop };
-        let _ = surface::open_surface(cx, opts("glass_match swatches", [left, top, width, 900], Layer::Normal, Backdrop::Opaque), |_, _, _| Swatches);
+        surface::open_surface(cx, opts("glass_match swatches", [left, top, width, 900], Layer::Normal, Backdrop::Opaque), |_, _, _| Swatches, |_, _| {});
         let app_rect = [left, top + 100, width, 200];
         let shell_rect = [left, top + 400, width, 200];
-        let _ = surface::open_surface(cx, opts("glass_match app", app_rect, Layer::Top, Backdrop::Acrylic), |_, _, _| AppGlass);
-        let _ = surface::open_surface(cx, opts("glass_match shell", shell_rect, Layer::Top, Backdrop::Transparent), |_, _, hwnd| ShellGlass {
+        surface::open_surface(cx, opts("glass_match app", app_rect, Layer::Top, Backdrop::Acrylic), |_, _, _| AppGlass, |_, _| {});
+        surface::open_surface(cx, opts("glass_match shell", shell_rect, Layer::Top, Backdrop::Transparent), |_, _, hwnd| ShellGlass {
             _panel: (hwnd != 0).then(|| GlassPanel::attach(hwnd, glass_style(0.0))),
-        });
+        }, |_, _| {});
         println!("swatch {left} {top} {SWATCH_W} {}", SWATCHES.len());
         println!("plain {}", top + 50);
         println!("app {}", app_rect[1] + app_rect[3] / 2);

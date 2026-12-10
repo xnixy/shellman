@@ -237,7 +237,7 @@ impl TasksView {
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.modifiers.control && event.keystroke.key == "f" {
             let focus = self.search_field.read(cx).focus_handle(cx);
-            window.focus(&focus);
+            window.focus(&focus, cx);
             return;
         }
         if self.search_field.read(cx).focus_handle(cx).is_focused(window) {

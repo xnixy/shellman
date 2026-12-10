@@ -12,7 +12,7 @@ use alacritty_terminal::index::Side;
 use alacritty_terminal::term::TermMode;
 use gpui::{
     ClipboardItem, Context, CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ScrollDelta, ScrollWheelEvent,
+    MouseUpEvent, ScrollDelta, ScrollEvent,
 };
 use std::time::{Duration, Instant};
 
@@ -381,7 +381,7 @@ impl super::TerminalApp {
         self.update_hover(pos, mods, ppp)
     }
 
-    pub(super) fn on_scroll_wheel(&mut self, event: &ScrollWheelEvent, ppp: f32) -> bool {
+    pub(super) fn on_scroll_wheel(&mut self, event: &ScrollEvent, ppp: f32) -> bool {
         if self.strip.menu_open || self.grid.width() <= 0.0 {
             return false;
         }

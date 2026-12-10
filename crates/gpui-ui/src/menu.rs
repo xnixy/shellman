@@ -257,7 +257,7 @@ impl<T: Clone + 'static> Menu<T> {
             s.ids = ids;
             s.token
         };
-        if let Some(w) = window(cx, false) {
+        if let Some(w) = window(cx) {
             let _ = w.update(cx, |view, _, cx| view.set_rows(token, rows, cx));
         }
     }
@@ -266,7 +266,7 @@ impl<T: Clone + 'static> Menu<T> {
     pub fn close(&self, cx: &mut App) {
         let token = self.state.borrow().token;
         if self.is_open() {
-            if let Some(w) = window(cx, false) {
+            if let Some(w) = window(cx) {
                 let _ = w.update(cx, |view, _, cx| view.close(Some(token), cx));
             }
         }
@@ -322,24 +322,59 @@ impl<T: Clone + 'static> Caller for Menu<T> {
 static OPEN_TOKEN: AtomicU64 = AtomicU64::new(0);
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
+/// What waits for the menu window while GPUI makes it: the latest menu asked for.
+type Waiting = Box<dyn FnOnce(Option<WindowHandle<MenuView>>, &mut App)>;
+
 thread_local! {
     /// The one menu window of the process, once made.
     static WINDOW: RefCell<Option<WindowHandle<MenuView>>> = const { RefCell::new(None) };
+    /// Set while the menu window is being made, with the menu to open in it then.
+    static MAKING: RefCell<Option<Option<Waiting>>> = const { RefCell::new(None) };
 }
 
-/// The menu window; made now with `make` if there is none yet.
-fn window(cx: &mut App, make: bool) -> Option<WindowHandle<MenuView>> {
-    if let Some(w) = WINDOW.with(|w| *w.borrow()) {
-        return Some(w);
+/// The menu window, if made.
+fn window(_cx: &mut App) -> Option<WindowHandle<MenuView>> {
+    WINDOW.with(|w| *w.borrow())
+}
+
+/// Runs `f` with the menu window: now if it is made, else once GPUI has made it (`None` if it
+/// could not be). A later call while it is being made replaces the one waiting, which then gets
+/// `None`.
+fn with_window(cx: &mut App, f: impl FnOnce(Option<WindowHandle<MenuView>>, &mut App) + 'static) {
+    if let Some(w) = window(cx) {
+        return f(Some(w), cx);
     }
-    if !make {
-        return None;
+    let replaced = MAKING.with(|m| {
+        let mut m = m.borrow_mut();
+        let making = m.is_some();
+        let old = m.replace(Some(Box::new(f))).flatten();
+        (making, old)
+    });
+    match replaced {
+        (true, old) => {
+            if let Some(old) = old {
+                old(None, cx);
+            }
+        }
+        (false, _) => view::create(cx, |made, cx| {
+            let waiting = MAKING.with(|m| m.borrow_mut().take()).flatten();
+            let made = made.ok();
+            if let Some(w) = made {
+                adopt(w, cx);
+            }
+            if let Some(f) = waiting {
+                f(made, cx);
+            }
+        }),
     }
-    let w = view::create(cx)?;
+}
+
+/// Keeps the menu window just made.
+fn adopt(w: WindowHandle<MenuView>, cx: &mut App) {
     WINDOW.with(|slot| *slot.borrow_mut() = Some(w));
     // The menu window never keeps an app alive: when every other window of the app has closed,
     // it goes too (an app that quits on its last window then sees none left).
-    cx.on_window_closed(move |cx| {
+    cx.on_window_closed(move |cx, _| {
         let windows = cx.windows();
         let mine = windows.iter().any(|h| h.window_id() == w.window_id());
         if !mine {
@@ -355,7 +390,6 @@ fn window(cx: &mut App, make: bool) -> Option<WindowHandle<MenuView>> {
         }
     })
     .detach();
-    Some(w)
 }
 
 fn open_with<T: Clone + 'static>(
@@ -370,10 +404,17 @@ fn open_with<T: Clone + 'static>(
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
     let menu = Menu { state: Rc::new(RefCell::new(State { token, ids, on_pick: Some(on_pick), on_submenu: None })) };
     let caller: Rc<dyn Caller> = Rc::new(menu.clone());
-    let shown = window(cx, true).and_then(|w| w.update(cx, |view, _, cx| view.open(token, rows, caller, at, keyboard, cx)).ok());
-    if shown.is_none() {
-        menu.closed();
-    }
+    let waiting = menu.clone();
+    with_window(cx, move |w, cx| {
+        // Closed (or replaced) while its window was being made.
+        if waiting.state.borrow().on_pick.is_none() {
+            return;
+        }
+        let shown = w.and_then(|w| w.update(cx, |view, _, cx| view.open(token, rows, caller, at, keyboard, cx)).ok());
+        if shown.is_none() {
+            waiting.closed();
+        }
+    });
     menu
 }
 
@@ -407,7 +448,7 @@ pub fn any_open() -> bool {
 /// Closes whatever menu of this process is open, without a pick.
 pub fn close_all(cx: &mut App) {
     if any_open() {
-        if let Some(w) = window(cx, false) {
+        if let Some(w) = window(cx) {
             let _ = w.update(cx, |view, _, cx| view.close(None, cx));
         }
     }
@@ -417,7 +458,7 @@ pub fn close_all(cx: &mut App) {
 /// menu, then a row of that submenu, ...), as if the pointer had rested on them.
 #[doc(hidden)]
 pub fn debug_open_path(cx: &mut App, path: &[usize]) {
-    if let Some(w) = window(cx, false) {
+    if let Some(w) = window(cx) {
         let path = path.to_vec();
         let _ = w.update(cx, |view, _, cx| view.open_path(&path, cx));
     }

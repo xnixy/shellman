@@ -159,7 +159,7 @@ impl super::FilesView {
                 MouseButton::Left,
                 cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    window.focus(&this.focus_handle);
+                    window.focus(&this.focus_handle, cx);
                     if this.app.rename.is_some() {
                         this.app.commit_rename();
                     }

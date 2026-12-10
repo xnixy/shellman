@@ -131,7 +131,9 @@ impl Slider {
                     // Active fill
                     let usable = (w - 14.0).max(1.0);
                     let thumb_cx = left + 7.0 + usable * val;
-                    let fill_w = (thumb_cx - left).clamp(track_h, w);
+                    // Not `clamp`: a slider drawn narrower than its track is high (a window not yet
+                    // sized) would panic.
+                    let fill_w = (thumb_cx - left).max(track_h).min(w);
                     let active_bounds = Bounds::new(point(px(left), px(track_top)), size(px(fill_w), px(track_h)));
                     window.paint_quad(fill(active_bounds, fill_color).corner_radii(px(track_h * 0.5)));
 

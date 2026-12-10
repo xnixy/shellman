@@ -96,14 +96,15 @@ pub fn backdrop_for(p: &Palette, wanted: Backdrop) -> Backdrop {
     }
 }
 
-/// Opens a surface. `build` gets the window's handle (`HWND` as `isize`) to attach glass, hooks
-/// or an accessibility adapter to; it runs before the window is placed and shown, which happens
-/// just after this returns (once GPUI is out of its update), not inside it.
+/// Opens a surface. GPUI opens windows on its next turn, not inside this call: `build` runs then,
+/// with the window's handle (`HWND` as `isize`) to attach glass, hooks or an accessibility adapter
+/// to; the window is then placed and shown (out of GPUI's update), and `then` gets the result.
 pub fn open_surface<V: Render + 'static>(
     cx: &mut App,
     opts: SurfaceOptions<'_>,
-    build: impl FnOnce(&mut Window, &mut Context<V>, isize) -> V,
-) -> gpui::Result<WindowHandle<V>> {
+    build: impl FnOnce(&mut Window, &mut Context<V>, isize) -> V + 'static,
+    then: impl FnOnce(gpui::Result<WindowHandle<V>>, &mut App) + 'static,
+) {
     let [_, _, w, h] = opts.rect;
     let title: gpui::SharedString = opts.title.to_owned().into();
     let options = WindowOptions {
@@ -128,7 +129,7 @@ pub fn open_surface<V: Render + 'static>(
     };
     let made = std::rc::Rc::new(std::cell::Cell::new(0isize));
     let made_in = made.clone();
-    let handle = cx.open_window(options, move |window, cx| {
+    let opening = cx.open_window(options, move |window, cx| {
         window.set_window_title(&title);
         let hwnd = crate::window::win32_hwnd(window).unwrap_or(0);
         if hwnd != 0 {
@@ -136,20 +137,22 @@ pub fn open_surface<V: Render + 'static>(
         }
         made_in.set(hwnd);
         cx.new(|cx| build(window, cx, hwnd))
-    })?;
-    // Framed, placed and shown once GPUI is out of `open_window` (see the module's notes).
-    let hwnd = made.get();
+    });
     let (layer, no_activate, rect, shown) = (opts.layer, opts.no_activate, opts.rect, opts.show);
-    if hwnd != 0 {
-        later(cx, move || {
+    cx.spawn(async move |cx| {
+        let result = opening.await;
+        // Framed, placed and shown out of GPUI's update (see the module's notes).
+        let hwnd = made.get();
+        if result.is_ok() && hwnd != 0 {
             dress(hwnd, layer, no_activate);
             place(hwnd, rect);
             if shown {
                 show(hwnd, layer);
             }
-        });
-    }
-    Ok(handle)
+        }
+        cx.update(|cx| then(result, cx));
+    })
+    .detach();
 }
 
 /// Runs `f` on the UI thread once GPUI is out of the current update: for window calls that GPUI

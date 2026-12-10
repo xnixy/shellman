@@ -35,7 +35,7 @@ fn main() {
         }
     };
     let look = app::init_theme();
-    gpui::Application::new().run(move |cx: &mut App| {
+    shellman_gpui::application().run(move |cx: &mut App| {
         let palette = Palette::current();
         let opts = SurfaceOptions {
             title: "shellman task view",
@@ -47,11 +47,12 @@ fn main() {
             show: preview,
             backdrop: backdrop_for(&palette, Backdrop::Acrylic),
         };
-        let opened = surface::open_surface(cx, opts, move |window, cx, hwnd| {
+        surface::open_surface(cx, opts, move |window, cx, hwnd| {
             app::TaskView::new(window, cx, hwnd, instance, background, look)
+        }, |opened, cx| {
+            if opened.is_err() {
+                cx.quit();
+            }
         });
-        if opened.is_err() {
-            cx.quit();
-        }
     });
 }

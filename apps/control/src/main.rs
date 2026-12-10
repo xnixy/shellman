@@ -43,7 +43,7 @@ fn main() {
     let sample = (has("--power"), has("--expanded"), has("--focus"));
     let look = shellman_gpui::init_theme();
     shellman_core::timing::mark("gpui start");
-    gpui::Application::new().run(move |cx: &mut App| {
+    shellman_gpui::application().run(move |cx: &mut App| {
         let opts = SurfaceOptions {
             title: "shellman control centre",
             // Placed and sized at each showing (see `summon`).
@@ -54,8 +54,10 @@ fn main() {
             show: false,
             backdrop: surface::Backdrop::Transparent,
         };
-        let resident = instance.as_ref();
-        let opened = surface::open_surface(cx, opts, move |window, cx, hwnd| {
+        // The instance's mutex and event stay open for as long as the process runs (nothing
+        // closes them), so the next start finds this one.
+        let resident: Option<&'static _> = instance.map(|i| &*Box::leak(Box::new(i)));
+        surface::open_surface(cx, opts, move |window, cx, hwnd| {
             let waker = shellman_gpui::wake::waker(cx, |this: &mut app::Control, cx| this.on_wake(cx));
             let shared = Arc::new(summon::Shared::new(waker.clone(), preview));
             // Rounded glass under the island; without it (not composed), the island paints its
@@ -75,11 +77,10 @@ fn main() {
                 }
             }
             view
+        }, |opened, cx| {
+            if opened.is_err() {
+                cx.quit();
+            }
         });
-        // The instance's mutex and event stay open for as long as the process runs (nothing
-        // closes them), so the next start finds this one.
-        if opened.is_err() {
-            cx.quit();
-        }
     });
 }

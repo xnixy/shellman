@@ -6,7 +6,6 @@ fn main() {
     let mut res = winresource::WindowsResource::new();
     res.set_icon("../../assets/icons/terminal.ico");
     shellman_buildinfo::apply(&mut res);
-    shellman_buildinfo::apply_gpui_manifest(&mut res);
     res.compile().unwrap();
     bundle_conpty();
 }

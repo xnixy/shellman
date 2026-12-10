@@ -52,7 +52,7 @@ fn main() {
     };
     let _ = shellman_gpui::init_theme();
     shellman_core::timing::mark("gpui start");
-    gpui::Application::new().run(move |cx: &mut gpui::App| {
+    shellman_gpui::application().run(move |cx: &mut gpui::App| {
         let opts = SurfaceOptions {
             title: "shellman switcher",
             // Sized and placed on each opening; until then out of sight, one pixel in size.
@@ -62,29 +62,30 @@ fn main() {
             show: false,
             backdrop: Backdrop::Transparent,
         };
-        let opened = surface::open_surface(cx, opts, move |window, cx, hwnd| {
+        surface::open_surface(cx, opts, move |window, cx, hwnd| {
             switcher::Switcher::new(window, cx, hwnd, mode)
-        });
-        let started = opened.is_ok_and(|handle| {
-            handle
-                .update(cx, |view, _, cx| {
-                    view.begin(cx, |sink| match mode {
-                        // A test copy installs no keyboard hook, which would fight the real
-                        // switcher's for Alt+Tab; it opens and closes itself on a timer instead.
-                        switcher::Mode::Demo => {
-                            demo(sink);
-                            true
-                        }
-                        switcher::Mode::Preview => true,
-                        switcher::Mode::Hooked => keys::start(move |key| sink(key)),
+        }, move |opened, cx| {
+            let started = opened.is_ok_and(|handle| {
+                handle
+                    .update(cx, |view, _, cx| {
+                        view.begin(cx, |sink| match mode {
+                            // A test copy installs no keyboard hook, which would fight the real
+                            // switcher's for Alt+Tab; it opens and closes itself on a timer instead.
+                            switcher::Mode::Demo => {
+                                demo(sink);
+                                true
+                            }
+                            switcher::Mode::Preview => true,
+                            switcher::Mode::Hooked => keys::start(move |key| sink(key)),
+                        })
                     })
-                })
-                .unwrap_or(false)
+                    .unwrap_or(false)
+            });
+            // No window, or Windows refused the keyboard hook.
+            if !started {
+                cx.quit();
+            }
         });
-        // No window, or Windows refused the keyboard hook.
-        if !started {
-            cx.quit();
-        }
     });
 }
 

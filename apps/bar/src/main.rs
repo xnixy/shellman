@@ -35,7 +35,7 @@ fn main() {
     shellman_core::timing::init("bar");
     let preview = std::env::args().any(|a| a == "--gpui-preview");
     let test = preview || std::env::args().any(|a| a == "--no-shell");
-    gpui::Application::new().run(move |cx: &mut gpui::App| {
+    shellman_gpui::application().run(move |cx: &mut gpui::App| {
         let look = app::apply_look();
         // The host window: hears monitors, power, the clock and the look change (see `host.rs`).
         host::start();

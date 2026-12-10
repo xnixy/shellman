@@ -26,7 +26,7 @@ use crate::tabs::Tabs;
 use gpui::{
     canvas, deferred, div, px, App, AppContext, Bounds, Context, Entity, FocusHandle,
     Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollWheelEvent, SharedString,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollEvent, SharedString,
     StatefulInteractiveElement, Styled, Window,
 };
 use shellman_gpui::{init_theme, Appearance, Palette, TextField};
@@ -974,7 +974,7 @@ impl TerminalView {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.app.find.close();
                         this.app.tabs.current().pane().session.mark_dirty();
-                        this.focus_handle.focus(window);
+                        this.focus_handle.focus(window, cx);
                         cx.notify();
                     }))
                     .child("\u{E8BB}"),
@@ -1003,7 +1003,7 @@ impl Render for TerminalView {
         }
         if !self.initial_focus_done {
             self.initial_focus_done = true;
-            self.focus_handle.focus(window);
+            self.focus_handle.focus(window, cx);
         }
 
         let ppp = window.scale_factor().max(1.0);
@@ -1037,7 +1037,7 @@ impl Render for TerminalView {
                 }
             }
             if self.app.find.take_focus_request() {
-                self.find_input.focus_handle(cx).focus(window);
+                self.find_input.focus_handle(cx).focus(window, cx);
                 self.find_input.update(cx, |tf, cx| tf.select_all(cx));
             }
             self.find_was_open = true;
@@ -1045,7 +1045,7 @@ impl Render for TerminalView {
             self.find_was_open = false;
             self.last_find_query.clear();
             self.find_input.update(cx, |tf, cx| tf.set_text("", cx));
-            self.focus_handle.focus(window);
+            self.focus_handle.focus(window, cx);
         }
 
         self.app.gate_keys(find_focused);
@@ -1063,7 +1063,7 @@ impl Render for TerminalView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    this.focus_handle.focus(window);
+                    this.focus_handle.focus(window, cx);
                     this.app.chrome_focus = false;
                     let scale = window.scale_factor().max(1.0);
                     if this.app.on_mouse_down(event, scale, cx) {
@@ -1111,7 +1111,7 @@ impl Render for TerminalView {
                     }
                 }),
             )
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                 let scale = window.scale_factor().max(1.0);
                 if this.app.on_scroll_wheel(event, scale) {
                     cx.notify();

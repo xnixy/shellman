@@ -18,7 +18,7 @@ use crate::wake::{self, Waker};
 use gpui::prelude::*;
 use gpui::{
     div, img, px, AnyElement, AnyWindowHandle, App, Context, Div, FocusHandle, FontId, FontWeight, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba, ScrollWheelEvent, Subscription,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba, ScrollEvent, Subscription,
     Task, TextSystem, Window, WindowHandle,
 };
 use shellman_core::outside;
@@ -45,8 +45,8 @@ thread_local! {
     static PANEL: RefCell<Option<GlassPanel>> = const { RefCell::new(None) };
 }
 
-/// Opens the menu window, hidden and cloaked, with its glass.
-pub(super) fn create(cx: &mut App) -> Option<WindowHandle<MenuView>> {
+/// Opens the menu window, hidden and cloaked, with its glass; `then` gets it once GPUI has made it.
+pub(super) fn create(cx: &mut App, then: impl FnOnce(gpui::Result<WindowHandle<MenuView>>, &mut App) + 'static) {
     let opts = SurfaceOptions {
         title: TITLE,
         // A real size from the start, far away: it is only shown once placed and sized.
@@ -57,7 +57,7 @@ pub(super) fn create(cx: &mut App) -> Option<WindowHandle<MenuView>> {
         // Always transparent: the islands are the menu, the window between them is not.
         backdrop: Backdrop::Transparent,
     };
-    surface::open_surface(cx, opts, MenuView::new).ok()
+    surface::open_surface(cx, opts, MenuView::new, then);
 }
 
 /// Drops the glass before its window goes.
@@ -259,7 +259,7 @@ impl MenuView {
         }
         cx.spawn(async move |this, cx| {
             if apply(hwnd, op) {
-                let _ = cx.update_window(handle, |_, window, _| focus.focus(window));
+                let _ = cx.update_window(handle, |_, window, cx| focus.focus(window, cx));
                 let _ = this.update(cx, |_, cx| cx.notify());
             }
         })
@@ -518,7 +518,7 @@ impl MenuView {
         }
     }
 
-    fn wheel(&mut self, ev: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn wheel(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.hit(ev.position, window);
         let Some(open) = self.open.as_mut() else { return };
         let Some((l, _)) = target else { return };
@@ -565,7 +565,7 @@ impl Render for MenuView {
             .on_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, _| this.mouse_down(ev.position, window)))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, window, cx| this.mouse_up(ev.position, window, cx)))
             .on_mouse_up(MouseButton::Right, cx.listener(|this, ev: &MouseUpEvent, window, cx| this.mouse_up(ev.position, window, cx)))
-            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, window, cx| this.wheel(ev, window, cx)));
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| this.wheel(ev, window, cx)));
         let ppp = window.scale_factor();
         let Self { open, access, .. } = self;
         let Some(open) = open.as_mut() else {

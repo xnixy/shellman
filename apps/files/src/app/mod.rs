@@ -841,7 +841,7 @@ impl FilesView {
         })
         .detach();
 
-        window.focus(&focus_handle);
+        window.focus(&focus_handle, cx);
 
         Self {
             app,
@@ -907,7 +907,7 @@ impl FilesView {
                 tf.select_chars(stem, cx);
             });
             let handle = self.rename_input.read(cx).focus_handle(cx);
-            window.focus(&handle);
+            window.focus(&handle, cx);
             self.rename_was_focused = true;
             self.rename_focus_path = Some(path);
         } else if self.rename_was_focused
@@ -1043,7 +1043,7 @@ impl FilesView {
                 let mut actions = Vec::new();
                 self.app.go_to_typed(typed.trim().trim_matches('"'), &mut actions);
                 self.queued_actions.extend(actions);
-                window.focus(&self.focus_handle);
+                window.focus(&self.focus_handle, cx);
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -1051,7 +1051,7 @@ impl FilesView {
             if key == "escape" {
                 self.app.editing_path = None;
                 self.path_was_focused = false;
-                window.focus(&self.focus_handle);
+                window.focus(&self.focus_handle, cx);
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -1062,7 +1062,7 @@ impl FilesView {
             if key == "enter" {
                 self.app.commit_rename();
                 self.rename_was_focused = false;
-                window.focus(&self.focus_handle);
+                window.focus(&self.focus_handle, cx);
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -1070,7 +1070,7 @@ impl FilesView {
             if key == "escape" {
                 self.app.rename = None;
                 self.rename_was_focused = false;
-                window.focus(&self.focus_handle);
+                window.focus(&self.focus_handle, cx);
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -1082,7 +1082,7 @@ impl FilesView {
             let tab = &mut self.app.tabs[self.app.active];
             tab.filter.clear();
             tab.dirty = true;
-            window.focus(&self.focus_handle);
+            window.focus(&self.focus_handle, cx);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -1244,7 +1244,7 @@ impl Render for FilesView {
             move |window, cx| {
                 menu_entity_close.update(cx, |this, cx| {
                     this.app.menu.close();
-                    window.focus(&this.focus_handle);
+                    window.focus(&this.focus_handle, cx);
                     cx.notify();
                 });
             },

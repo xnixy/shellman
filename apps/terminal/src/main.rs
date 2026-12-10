@@ -29,7 +29,6 @@ mod splits;
 mod stats;
 mod tabs;
 
-use gpui::Application;
 use shellman_gpui::{init_theme, Palette};
 
 fn main() {
@@ -128,8 +127,8 @@ fn run_window(launch: cli::Launch, handoff: Option<defterm::server::Arrived>) {
     let mut launch_cell = Some(launch);
     let mut handoff_cell = handoff;
 
-    Application::new().run(move |cx| {
-        cx.on_window_closed(|cx| {
+    shellman_gpui::application().run(move |cx| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -138,7 +137,7 @@ fn run_window(launch: cli::Launch, handoff: Option<defterm::server::Arrived>) {
 
         let launch = launch_cell.take().unwrap_or_default();
         let handoff = handoff_cell.take();
-        if let Err(err) = shellman_gpui::window::open_window(
+        shellman_gpui::window::open_window(
             cx,
             960.0,
             600.0,
@@ -174,10 +173,13 @@ fn run_window(launch: cli::Launch, handoff: Option<defterm::server::Arrived>) {
                     }
                 }
             },
-        ) {
-            eprintln!("shellman-terminal: {err}");
-            std::process::exit(1);
-        }
+            |opened, _| {
+                if let Err(err) = opened {
+                    eprintln!("shellman-terminal: {err}");
+                    std::process::exit(1);
+                }
+            },
+        );
     });
 }
 

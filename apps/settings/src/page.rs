@@ -3,7 +3,7 @@
 
 use crate::app::SettingsView;
 use gpui::{
-    anchored, deferred, div, point, px, relative, AnyElement, App, Corner, Div, ElementId,
+    anchored, deferred, div, point, px, relative, AnyElement, App, Anchor, Div, ElementId,
     Entity, InteractiveElement, IntoElement, ParentElement, Rgba, SharedString, Stateful,
     StatefulInteractiveElement, Styled, Window,
 };
@@ -346,7 +346,7 @@ pub fn dropdown(
         container = container.child(
             deferred(
                 anchored()
-                    .anchor(Corner::TopLeft)
+                    .anchor(Anchor::TopLeft)
                     .offset(point(px(0.), px(36.)))
                     .child(menu_list),
             )

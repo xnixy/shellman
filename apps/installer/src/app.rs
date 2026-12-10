@@ -552,8 +552,8 @@ pub fn run(mode: Mode, prefix: PathBuf) -> Ended {
     let ended_out = ended.clone();
     let mut mode_slot = Some(mode);
 
-    gpui::Application::new().run(move |cx: &mut App| {
-        cx.on_window_closed(|cx| {
+    shellman_gpui::application().run(move |cx: &mut App| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -563,7 +563,7 @@ pub fn run(mode: Mode, prefix: PathBuf) -> Ended {
         let mode = mode_slot.take().expect("installer mode already taken");
         let ended_view = ended.clone();
         let working_guard = working_flag.clone();
-        let handle = shellman_gpui::window::open_window(
+        shellman_gpui::window::open_window(
             cx,
             WIN_W,
             WIN_H,
@@ -576,10 +576,12 @@ pub fn run(mode: Mode, prefix: PathBuf) -> Ended {
                 window.on_window_should_close(cx, move |_, _| !guard.load(Ordering::Relaxed));
                 InstallerView::new(mode, prefix, ended_view, working_guard, palette, cx)
             },
+            |handle, cx| {
+                if handle.is_err() {
+                    cx.quit();
+                }
+            },
         );
-        if handle.is_err() {
-            cx.quit();
-        }
     });
 
     ended_out.lock().map(|g| *g).unwrap_or_default()

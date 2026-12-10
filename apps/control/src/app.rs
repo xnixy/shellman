@@ -528,7 +528,7 @@ impl Focusable for Control {
 impl Render for Control {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.want_focus) {
-            window.focus(&self.focus_handle);
+            window.focus(&self.focus_handle, cx);
         }
         // A screen reader moved to one of the controls: the keyboard focus follows.
         if let Some(id) = self.access.take_focus() {

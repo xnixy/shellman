@@ -7,7 +7,7 @@ use crate::geom::{pos2, Pos2};
 use crate::ui::{self, Button, Memory, Ui};
 use gpui::{
     canvas, div, App, Context, DispatchPhase, InteractiveElement, IntoElement, MouseDownEvent, MouseExitEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent, Styled,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, Styled,
     WeakEntity, Window,
 };
 use shellman_gpui::access::Access;
@@ -128,7 +128,7 @@ impl Render for SurfaceView {
                             }
                         });
                         let v = view.clone();
-                        window.on_mouse_event(move |e: &ScrollWheelEvent, phase, _, cx| {
+                        window.on_mouse_event(move |e: &ScrollEvent, phase, _, cx| {
                             if phase == DispatchPhase::Bubble {
                                 let dy = match e.delta {
                                     ScrollDelta::Lines(l) => l.y * LINE,

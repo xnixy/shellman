@@ -27,7 +27,7 @@ use shellman_gpui::menu::{self, Anchor, Menu};
 use shellman_gpui::surface::{self as gsurface, Backdrop, Layer, SurfaceOptions};
 use shellman_ui::appearance::Appearance;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -111,6 +111,8 @@ pub struct Shell {
     dock_key: Arc<AtomicU8>,
     /// Every window, by what it shows.
     windows: HashMap<Key, Win>,
+    /// Windows asked of GPUI and not made yet (it makes them on its next turn).
+    opening: HashSet<Key>,
     /// A `sync_windows` is on its way.
     syncing: bool,
     /// When the process started (the panels' windows are made ahead 2 s in).
@@ -155,6 +157,7 @@ impl Shell {
             summoned,
             dock_key,
             windows: HashMap::new(),
+            opening: HashSet::new(),
             syncing: false,
             started: Instant::now(),
             ahead: false,
@@ -649,7 +652,8 @@ impl Shell {
     /// Open and close windows to match what is wanted, soon, outside this update.
     fn sync_later(&mut self, cx: &mut Context<Self>) {
         let wanted = self.wanted();
-        let differs = wanted.len() != self.windows.len() || wanted.iter().any(|(k, _)| !self.windows.contains_key(k));
+        let have = |k: &Key| self.windows.contains_key(k) || self.opening.contains(k);
+        let differs = wanted.len() != self.windows.len() + self.opening.len() || wanted.iter().any(|(k, _)| !have(k));
         if !differs || self.syncing {
             return;
         }
@@ -702,7 +706,9 @@ fn sync_windows(shell: Entity<Shell>, cx: &mut App) {
         let wanted = s.wanted();
         let gone: Vec<Key> = s.windows.keys().filter(|k| !wanted.iter().any(|(w, _)| w == *k)).cloned().collect();
         let gone: Vec<Win> = gone.into_iter().filter_map(|k| s.windows.remove(&k)).collect();
-        let missing: Vec<(Key, String)> = wanted.into_iter().filter(|(k, _)| !s.windows.contains_key(k)).collect();
+        let missing: Vec<(Key, String)> =
+            wanted.into_iter().filter(|(k, _)| !s.windows.contains_key(k) && !s.opening.contains(k)).collect();
+        s.opening.extend(missing.iter().map(|(k, _)| k.clone()));
         (missing, gone)
     });
     for win in gone {
@@ -722,16 +728,32 @@ fn sync_windows(shell: Entity<Shell>, cx: &mut App) {
         };
         let weak = shell.downgrade();
         let k = key.clone();
-        let made = gsurface::open_surface(cx, opts, move |window, cx, hwnd| SurfaceView::new(weak, k, hwnd, &title, window, cx));
-        let Ok(handle) = made else { continue };
-        let Ok((view, hwnd)) = handle.update(cx, |v, _, cx| (cx.entity().downgrade(), v.hwnd())) else { continue };
-        shell.update(cx, |s, cx| {
-            s.adopt(key, handle, view, hwnd);
-            // Placed and shown with the rest of its monitor's bars.
-            s.bars.settle();
-            wake::wake(wake::ALL | wake::HOST);
-            let _ = cx;
-        });
+        let shell = shell.clone();
+        gsurface::open_surface(
+            cx,
+            opts,
+            move |window, cx, hwnd| SurfaceView::new(weak, k, hwnd, &title, window, cx),
+            move |made, cx| {
+                let wanted = shell.update(cx, |s, _| s.opening.remove(&key) && s.wanted().iter().any(|(k, _)| *k == key));
+                // Not made: tried again at the next sync.
+                let Ok(handle) = made else { return };
+                let Ok((view, hwnd)) = handle.update(cx, |v, _, cx| (cx.entity().downgrade(), v.hwnd())) else { return };
+                if !wanted {
+                    // No longer wanted by the time it was made.
+                    surface::detach(hwnd);
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    return;
+                }
+                shell.update(cx, |s, cx| {
+                    s.adopt(key, handle, view, hwnd);
+                    // Placed and shown with the rest of its monitor's bars.
+                    s.bars.settle();
+                    wake::wake(wake::ALL | wake::HOST);
+                    // Anything else that changed while it was being made.
+                    s.sync_later(cx);
+                });
+            },
+        );
     }
 }
 

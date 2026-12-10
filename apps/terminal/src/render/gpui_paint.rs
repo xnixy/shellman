@@ -350,7 +350,7 @@ pub fn paint_frame(
         // Shaped text runs
         for t in &row_cache.texts {
             let tx = ox + t.col as f32 * cw;
-            let _ = t.shaped.paint(point(px(tx), px(ry)), ch_px, window, cx);
+            let _ = t.shaped.paint(point(px(tx), px(ry)), ch_px, gpui::TextAlign::Left, None, window, cx);
         }
 
         // Underlines & strikethrough

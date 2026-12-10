@@ -216,7 +216,7 @@ impl Placed {
     pub fn paint(&self, window: &mut Window) {
         let r = self.reach;
         let bounds = Bounds::new(gpui::point(gpui::px(self.center.x - r), gpui::px(self.center.y - r)), gpui::size(gpui::px(2.0 * r), gpui::px(2.0 * r)));
-        let _ = window.paint_image(bounds, Corners::default(), self.image.clone(), 0, false);
+        let _ = window.paint_image(bounds, bounds, Corners::default(), self.image.clone(), 0, false);
     }
 }
 

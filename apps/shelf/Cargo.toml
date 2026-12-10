@@ -21,5 +21,4 @@ windows.workspace = true
 resvg.workspace = true
 
 [build-dependencies]
-shellman-buildinfo.workspace = true
 winresource.workspace = true

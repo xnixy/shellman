@@ -288,7 +288,7 @@ impl SettingsView {
         let ks = &event.keystroke;
         if ks.modifiers.control && ks.key.eq_ignore_ascii_case("f") {
             let fh = self.search_field.read(cx).focus_handle(cx);
-            fh.focus(window);
+            fh.focus(window, cx);
             return;
         }
         if ks.key == "escape" {

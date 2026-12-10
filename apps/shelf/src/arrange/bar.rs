@@ -18,7 +18,7 @@ use crate::geometry::SHADOW;
 use crate::ui::{at, line, measure, FONT};
 use shellman_gpui::surface::solid_islands;
 use gpui::{
-    div, px, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
+    div, px, App, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
     StatefulInteractiveElement, Styled, Subscription, Window, WindowHandle,
 };
 use shellman_core::monitors::Monitor;
@@ -93,8 +93,13 @@ pub struct BarView {
     _subs: Vec<Subscription>,
 }
 
-/// Opens the bar's window (hidden until arrange mode shows it).
-pub fn open(shelf: Entity<Shelf>, preview: bool, cx: &mut Context<Shelf>) -> Option<WindowHandle<BarView>> {
+/// Opens the bar's window (hidden until arrange mode shows it); `then` gets it once made.
+pub fn open(
+    shelf: Entity<Shelf>,
+    preview: bool,
+    cx: &mut Context<Shelf>,
+    then: impl FnOnce(Option<WindowHandle<BarView>>, &mut App) + 'static,
+) {
     let title = format!("{} arrange", shellman_core::desktop_menu::shelf_title());
     let opts = SurfaceOptions {
         title: &title,
@@ -104,22 +109,26 @@ pub fn open(shelf: Entity<Shelf>, preview: bool, cx: &mut Context<Shelf>) -> Opt
         show: false,
         backdrop: Backdrop::Transparent,
     };
-    let made = surface::open_surface(cx, opts, move |window, cx, hwnd| {
+    let build = move |window: &mut Window, cx: &mut Context<BarView>, hwnd: isize| {
         if hwnd != 0 {
             prepare(hwnd);
         }
         BarView::new(shelf, hwnd, preview, window, cx)
+    };
+    let title_made = title.clone();
+    surface::open_surface(cx, opts, build, move |made, cx| {
+        let made = match made {
+            Ok(h) => {
+                crate::log::line(format!("window for {title_made}"));
+                Some(h)
+            }
+            Err(e) => {
+                crate::log::line(format!("could not open the arrange bar: {e}"));
+                None
+            }
+        };
+        then(made, cx);
     });
-    match made {
-        Ok(h) => {
-            crate::log::line(format!("window for {title}"));
-            Some(h)
-        }
-        Err(e) => {
-            crate::log::line(format!("could not open the arrange bar: {e}"));
-            None
-        }
-    }
 }
 
 impl BarView {
@@ -155,7 +164,7 @@ impl BarView {
     /// Show the bar on monitor `m`, on top with the keyboard focus. False when there is no room
     /// for it there: without it there are no controls and no keyboard, so arrange mode must not
     /// go on.
-    pub fn show(&mut self, m: Monitor, window: &mut Window, _cx: &mut Context<Self>) -> bool {
+    pub fn show(&mut self, m: Monitor, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.want = true;
         self.monitor = Some(m);
         self.placed = None;
@@ -170,7 +179,7 @@ impl BarView {
         }
         let (hwnd, preview) = (self.hwnd, self.preview);
         shellman_gpui::surface::later_on_ui_thread(move || show_focused(hwnd, preview));
-        window.focus(&self.root);
+        window.focus(&self.root, cx);
         true
     }
 
@@ -235,8 +244,8 @@ impl BarView {
         let key = e.keystroke.key.as_str();
         match key {
             "escape" => self.ask(Action::Cancel, cx),
-            "tab" if e.keystroke.modifiers.shift => window.focus_prev(),
-            "tab" => window.focus_next(),
+            "tab" if e.keystroke.modifiers.shift => window.focus_prev(cx),
+            "tab" => window.focus_next(cx),
             "enter" | "space" => match (chip, button) {
                 (Some(i), _) => {
                     super::select(&pieces[i].key, pieces[i].item);
@@ -423,7 +432,7 @@ impl Render for BarView {
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                     super::select(&key, item);
                     if let Some(f) = this.chip_focus.get(i) {
-                        window.focus(f);
+                        window.focus(f, cx);
                     }
                     this.changed(cx);
                 }))

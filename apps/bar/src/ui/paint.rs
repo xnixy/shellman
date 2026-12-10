@@ -145,7 +145,7 @@ fn element(op: Op, origin: Pos2) -> AnyElement {
             .into_any_element(),
         Op::Shadow { rect, radius, offset_y, blur, color } => placed(rect, origin)
             .rounded(px(radius))
-            .shadow(vec![BoxShadow { color: hsla(color), offset: point(px(0.0), px(offset_y)), blur_radius: px(blur), spread_radius: px(0.0) }])
+            .shadow(vec![BoxShadow { color: hsla(color), offset: point(px(0.0), px(offset_y)), blur_radius: px(blur), inset: false, spread_radius: px(0.0) }])
             .into_any_element(),
         Op::Path { points, width, color } => {
             let origin_pt = origin;

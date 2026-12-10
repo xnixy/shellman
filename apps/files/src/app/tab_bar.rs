@@ -8,7 +8,7 @@ use super::popup::{Anchor, Entry};
 use super::tab::Loc;
 use gpui::{
     canvas, div, point, px, AnyElement, Context, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Window,
+    ParentElement, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Window,
     WindowControlArea,
 };
 use shellman_gpui::Palette;
@@ -57,7 +57,7 @@ impl super::FilesView {
             .flex()
             .items_center()
             .gap(px(4.0))
-            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, _| {
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, _| {
                 let d = ev.delta.pixel_delta(px(20.0));
                 let step = if f32::from(d.x).abs() > f32::from(d.y).abs() {
                     f32::from(d.x)
