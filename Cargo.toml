@@ -112,3 +112,8 @@ opt-level = 2
 # Icons are redrawn at run time when the accent changes; unoptimized that is ~20x slower.
 [profile.dev.package.shellman-icons]
 opt-level = 2
+
+# GPUI's Windows backend with frame demand: an idle window is no longer painted on every vsync
+# (third_party/gpui_platform_windows/PATCHED.md).
+[patch.crates-io]
+gpui_platform_windows = { path = "third_party/gpui_platform_windows" }
