@@ -7,7 +7,9 @@ use gpui::{
     WindowHandle, WindowOptions,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::time::Duration;
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
@@ -15,13 +17,18 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetClientRect, GetCursorPos, GetWindowRect, IsZoomed, PostMessageW, SC_MAXIMIZE, SC_MINIMIZE,
-    SC_RESTORE, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, WM_CAPTURECHANGED, WM_CLOSE, WM_LBUTTONUP,
-    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-    WM_SYSCOMMAND,
+    DefWindowProcW, GetClientRect, GetCursorPos, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    PostMessageW, SendMessageW, ShowWindow, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXPADDEDBORDER,
+    SM_CXSIZEFRAME, SWP_NOMOVE, SW_MINIMIZE, WINDOWPOS, WM_CAPTURECHANGED, WM_CLOSE, WM_LBUTTONUP, WM_NCDESTROY,
+    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_SYSCOMMAND, WM_WINDOWPOSCHANGED,
+    WM_WINDOWPOSCHANGING,
 };
 
 const SUBCLASS_ID: usize = 0x5348_4D46;
+/// How long a new window waits for its first frame before it rises into place anyway.
+const FIRST_FRAME_WAIT: Duration = Duration::from_millis(400);
+/// How long a closed window that is still there waits before it is taken to have refused.
+const REFUSED_AFTER: Duration = Duration::from_millis(300);
 const CAPTION_W: f32 = 36.0;
 const WM_NCMOUSELEAVE: u32 = 0x02A2;
 
@@ -221,6 +228,42 @@ unsafe extern "system" fn gpui_frame_proc(
         WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if wparam.0 == HTCAPTION as usize => {
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        // Closing, minimising and restoring move (see `motion`): the window leaves first and is
+        // then closed or minimised; a restored one is held out of sight until it is in place.
+        WM_CLOSE if close_moves(hwnd) => {
+            let h = hwnd.0 as isize;
+            crate::motion::conceal(h, motion_for(h, crate::motion::WINDOW), move || close_now(h));
+            LRESULT(0)
+        }
+        WM_SYSCOMMAND if wparam.0 & 0xFFF0 == SC_MINIMIZE as usize && moves(hwnd) => {
+            let h = hwnd.0 as isize;
+            crate::motion::conceal(h, motion_for(h, crate::motion::MINIMISE), move || unsafe {
+                let _ = ShowWindow(HWND(h as *mut _), SW_MINIMIZE);
+            });
+            LRESULT(0)
+        }
+        WM_WINDOWPOSCHANGING => {
+            // SAFETY: Windows passes a WINDOWPOS with this message.
+            let pos = unsafe { &*(lparam.0 as *const WINDOWPOS) };
+            // Restoring: Windows no longer calls it minimised by now, but it still sits where
+            // minimised windows go, and is about to move out of there.
+            let mut now = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut now);
+            if now.left <= -32000 && pos.flags.0 & SWP_NOMOVE.0 == 0 && pos.x > -32000 && crate::motion::enabled() {
+                crate::motion::hold(hwnd.0 as isize);
+                RESTORING.with(|r| r.set(hwnd.0 as isize));
+            }
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+        WM_WINDOWPOSCHANGED => {
+            let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+            let h = hwnd.0 as isize;
+            if RESTORING.with(|r| r.get()) == h && !IsIconic(hwnd).as_bool() {
+                RESTORING.with(|r| r.set(0));
+                crate::motion::release(h, motion_for(h, crate::motion::MINIMISE));
+            }
+            result
+        }
         WM_NCLBUTTONDOWN => {
             let hit = wparam.0;
             if hit == HTMINBUTTON as usize || hit == HTMAXBUTTON as usize || hit == HTCLOSE as usize {
@@ -284,6 +327,54 @@ unsafe extern "system" fn gpui_frame_proc(
     }
 }
 
+thread_local! {
+    /// A window let through to close for real (its leaving is done), so its `WM_CLOSE` passes.
+    static CLOSING: Cell<isize> = const { Cell::new(0) };
+    /// A window being restored from minimised, held out of sight until it is in place.
+    static RESTORING: Cell<isize> = const { Cell::new(0) };
+}
+
+/// Whether the window would move now: motion is on and the window shows.
+fn moves(hwnd: HWND) -> bool {
+    crate::motion::enabled() && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+}
+
+/// Whether a `WM_CLOSE` should first take the window out of sight (not one let through by
+/// [`close_now`]).
+fn close_moves(hwnd: HWND) -> bool {
+    CLOSING.with(|c| c.get()) != hwnd.0 as isize && moves(hwnd)
+}
+
+/// `m`, or a fade alone for a maximised window, which has no room to move in.
+fn motion_for(hwnd: isize, m: crate::motion::Motion) -> crate::motion::Motion {
+    if unsafe { IsZoomed(HWND(hwnd as *mut _)) }.as_bool() {
+        m.from(crate::motion::From::Nowhere)
+    } else {
+        m
+    }
+}
+
+/// Closes a window that has left. GPUI closes it a moment later, or the app refuses (it asks
+/// first, say): the window stays out of sight meanwhile, and comes back if it is still there
+/// after [`REFUSED_AFTER`].
+fn close_now(hwnd: isize) {
+    let h = HWND(hwnd as *mut _);
+    CLOSING.with(|c| c.set(hwnd));
+    unsafe {
+        let _ = SendMessageW(h, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0)));
+    }
+    CLOSING.with(|c| c.set(0));
+    if unsafe { IsWindow(Some(h)) }.as_bool() {
+        crate::motion::hold(hwnd);
+        std::thread::spawn(move || {
+            std::thread::sleep(REFUSED_AFTER);
+            if unsafe { IsWindow(Some(HWND(hwnd as *mut _))) }.as_bool() {
+                crate::motion::release(hwnd, motion_for(hwnd, crate::motion::WINDOW));
+            }
+        });
+    }
+}
+
 /// Which sizing edge or corner a point is on, if any. Corners are twice as forgiving.
 fn edge_hit(x: i32, y: i32, rc: &RECT, border: i32) -> Option<isize> {
     let corner = border * 2;
@@ -324,6 +415,7 @@ pub fn open_window<V: Render + 'static>(
     build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
     then: impl FnOnce(gpui::Result<WindowHandle<V>>, &mut App) + 'static,
 ) {
+    crate::motion::sync_gpui(cx);
     let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
     let title_owned = title.to_owned();
     let options = WindowOptions {
@@ -337,17 +429,39 @@ pub fn open_window<V: Render + 'static>(
         is_resizable: resizable,
         is_minimizable: true,
         window_min_size: min_size.map(|(w, h)| size(px(w), px(h))),
+        // Shown below, once it is layered and out of sight, so it can rise into place.
+        show: false,
         ..Default::default()
     };
+    let made = std::rc::Rc::new(Cell::new(0isize));
+    let made_in = made.clone();
     let opening = cx.open_window(options, move |window, cx| {
         window.set_window_title(&title_owned);
         if let Some(hwnd) = win32_hwnd(window) {
             install_frame_subclass(hwnd, resizable);
+            made_in.set(hwnd);
         }
         cx.new(|cx| build(window, cx))
     });
     cx.spawn(async move |cx| {
         let result = opening.await;
+        let hwnd = made.get();
+        if let Ok(handle) = &result {
+            // Out of GPUI's update: layered, held out of sight, shown and given the focus; it
+            // rises into place once its first frame is drawn (or after a moment, if none comes).
+            crate::motion::prepare(hwnd, true);
+            crate::motion::hold(hwnd);
+            let _ = handle.update(cx, |_, window, _| {
+                window.activate_window();
+                window.on_next_frame(move |_, _| crate::motion::release(hwnd, crate::motion::WINDOW));
+            });
+            let fallback = cx.background_executor().timer(FIRST_FRAME_WAIT);
+            cx.spawn(async move |_| {
+                fallback.await;
+                crate::motion::release(hwnd, crate::motion::WINDOW);
+            })
+            .detach();
+        }
         cx.update(|cx| then(result, cx));
     })
     .detach();

@@ -62,6 +62,8 @@ pub struct Switcher {
     look_watch: Watcher,
     _appearance: Subscription,
     open: Option<Open>,
+    /// The panel just closed, still drawn while it fades away (`motion`).
+    leaving: Option<Open>,
 }
 
 struct Open {
@@ -127,6 +129,7 @@ impl Switcher {
             look_watch,
             _appearance: appearance,
             open: None,
+            leaving: None,
         }
     }
 
@@ -229,6 +232,8 @@ impl Switcher {
             keys::close();
             return;
         }
+        // A panel still fading away goes now, previews and all: this one takes its place.
+        self.leaving = None;
         let generation = OPENED.fetch_add(1, Ordering::Relaxed) + 1;
         let front_is_first = front == Some(windows[0].hwnd);
         let delay = cx.spawn(async move |this, cx| {
@@ -342,13 +347,20 @@ impl Switcher {
         if self.mode == Mode::Preview {
             return;
         }
-        // Cloaked now; its buffers go once the window may be sized again.
-        shape::conceal(self.hwnd);
+        // Faded away (`motion`), then hidden; its buffers go once the window may be sized again.
         let hwnd = self.hwnd;
-        surface::later(cx, move || shape::hide(hwnd));
-        self.open = None;
-        // One frame with nothing drawn, so the next showing never starts from this panel's image.
-        cx.notify();
+        surface::later(cx, move || shellman_gpui::motion::conceal(hwnd, shellman_gpui::motion::SWITCHER, move || shape::hide(hwnd)));
+        // Drawn as it was while it fades; its previews go once it has faded away (unless it
+        // opened again meanwhile), then one frame with nothing drawn, so the next showing never
+        // starts from this panel's image.
+        self.leaving = self.open.take();
+        let Some(generation) = self.leaving.as_ref().map(|o| o.generation) else { return };
+        shellman_gpui::motion::after_leave(cx, shellman_gpui::motion::SWITCHER, move |this, cx| {
+            if this.leaving.as_ref().is_some_and(|o| o.generation == generation) {
+                this.leaving = None;
+                cx.notify();
+            }
+        });
     }
 
     /// A tile was clicked (or a screen reader clicked it).
@@ -391,12 +403,12 @@ impl Render for Switcher {
         let viewport = window.viewport_size();
         let scale = window.scale_factor();
         self.glass.set_style(glass_style(panel::RADIUS));
-        // Out of sight whenever closed.
-        if self.open.is_none() && shape::is_on(self.hwnd) {
+        // Out of sight whenever closed (and faded away).
+        if self.open.is_none() && self.leaving.is_none() && shape::is_on(self.hwnd) {
             shape::conceal(self.hwnd);
         }
         let p = self.palette;
-        let Some(open) = &mut self.open else {
+        let Some(open) = self.open.as_mut().or(self.leaving.as_mut()) else {
             self.access.publish((viewport.width.into(), viewport.height.into()), scale);
             return div().into_any_element();
         };

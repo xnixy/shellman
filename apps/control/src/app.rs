@@ -255,14 +255,20 @@ impl Control {
         self.showing = false;
         summon::hide(self.hwnd, &self.shared);
         outside::stop();
-        self.live = None;
-        self.power = PowerMenu::default();
-        self.power_timer = None;
         self.focus_timer = None;
-        self.sound.collapse();
-        self.focus = None;
-        self.ring = false;
-        cx.notify();
+        // The rest once it has faded away (it shows until then), unless summoned again.
+        shellman_gpui::motion::after_leave(cx, shellman_gpui::motion::FLYOUT, |this, cx| {
+            if this.showing {
+                return;
+            }
+            this.live = None;
+            this.power = PowerMenu::default();
+            this.power_timer = None;
+            this.sound.collapse();
+            this.focus = None;
+            this.ring = false;
+            cx.notify();
+        });
     }
 
     /// The shared look, in the light or dark mode it asks for.

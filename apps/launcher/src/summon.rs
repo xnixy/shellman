@@ -20,6 +20,7 @@ use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject, INFINITE,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use shellman_gpui::motion;
 use shellman_ui::glass;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, GetCursorPos, GetForegroundWindow, GetWindowRect, IsIconic,
@@ -185,16 +186,24 @@ pub fn prepare(hwnd: isize) {
     shellman_ui::park::shrink(hwnd);
 }
 
-/// Put the window out of sight. Called by the window itself.
+/// Put the window out of sight: it fades away (`motion`), then is cloaked, still at its size, so
+/// the window can draw its emptied content there before [`park`]. Called by the window itself.
 ///
 /// Out of sight means cloaked, not hidden: a hidden window gets no paint messages, so a frame
 /// already asked for would only come at the next showing, and the window would show a stale
-/// frame first. Hiding and showing again without activation hands the keyboard back to the window
-/// behind. Like every call that sizes or shows the window, it must run outside a GPUI update
+/// frame first. Like every call that sizes or shows the window, it must run outside a GPUI update
 /// (`shellman_gpui::surface::later`).
 pub fn hide(hwnd: isize) {
+    motion::conceal(hwnd, motion::PANEL, move || glass::cloak(hwnd, true));
+}
+
+/// Out of sight for good, once the window has drawn what it shows when it is next summoned:
+/// cloaked, its buffers gone (`park`; `show` sets the size again). Hiding and showing again
+/// without activation hands the keyboard back to the window behind. Parked with a frame still to
+/// draw, the window would draw it during the next showing's resize, and show later. Outside a
+/// GPUI update, like [`hide`].
+pub fn park(hwnd: isize) {
     glass::cloak(hwnd, true);
-    // Out of sight, its buffers go (`park`); `show` sets the size again.
     shellman_ui::park::shrink(hwnd);
     let hwnd = HWND(hwnd as *mut _);
     unsafe {
@@ -250,7 +259,8 @@ fn place_and_show(hwnd: HWND, take_keyboard: bool) {
         if GetWindowRect(hwnd, &mut now).is_ok() && now != wanted {
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
         }
-        glass::cloak(hwnd.0 as isize, false);
+        // Out from behind the cloak, rising into place.
+        motion::reveal(hwnd.0 as isize, motion::PANEL);
         if take_keyboard {
             take_foreground(hwnd);
         }

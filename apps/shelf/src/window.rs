@@ -126,9 +126,11 @@ pub fn place(hwnd: isize, rect: RECT) {
     });
 }
 
-/// Show the window without activating it, once GPUI is out of its update; a preview's on top.
-pub fn show(hwnd: isize, preview: bool) {
+/// Show the window without activating it, once GPUI is out of its update; a preview's on top. It
+/// comes in with `motion`, once its first frame has had a moment to be drawn.
+pub fn show(hwnd: isize, preview: bool, motion: shellman_gpui::motion::Motion) {
     shellman_gpui::surface::later_on_ui_thread(move || {
+        shellman_gpui::motion::appear(hwnd, motion, std::time::Duration::from_millis(30));
         if preview {
             shellman_gpui::surface::show(hwnd, shellman_gpui::surface::Layer::Top);
         } else {

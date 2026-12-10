@@ -7,6 +7,7 @@ pub mod components;
 pub mod icons;
 pub mod line_edit;
 pub mod menu;
+pub mod motion;
 pub mod setup;
 pub mod sidebar;
 pub mod slider;

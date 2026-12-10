@@ -341,7 +341,7 @@ impl Widgets {
         s.placed = Some(p);
         if !s.shown && s.hwnd != 0 {
             s.shown = true;
-            window::show(s.hwnd, preview);
+            window::show(s.hwnd, preview, shellman_gpui::motion::PANEL);
         }
     }
 

@@ -15,6 +15,7 @@
 
 use crate::place;
 use shellman_core::outside;
+use shellman_gpui::motion;
 use shellman_gpui::wake::Waker;
 use shellman_ui::glass;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -262,7 +263,7 @@ unsafe extern "system" fn window_proc(
     data: usize,
 ) -> LRESULT {
     // SAFETY: `data` is the `Arc<Shared>` leaked in `prepare`, never released.
-    let shared = unsafe { &*(data as *const Shared) };
+    let shared: &'static Shared = unsafe { &*(data as *const Shared) };
     match msg {
         MSG_SHOW => {
             if shared.showing.load(Ordering::Acquire) {
@@ -278,7 +279,13 @@ unsafe extern "system" fn window_proc(
         }
         MSG_PARK => {
             if !shared.showing.load(Ordering::Acquire) {
-                park(hwnd.0 as isize);
+                // Up into the top bar and away (`motion`), then parked, unless summoned again.
+                let h = hwnd.0 as isize;
+                motion::conceal(h, motion::FLYOUT, move || {
+                    if !shared.showing.load(Ordering::Acquire) {
+                        park(h);
+                    }
+                });
             }
             LRESULT(0)
         }
@@ -388,7 +395,9 @@ pub fn fit(hwnd: isize, shared: &Shared, height: f32) {
     let h = HWND(hwnd as *mut _);
     let have = window_rect(h);
     let caption = unsafe { GetWindowLongPtrW(h, GWL_STYLE) as u32 } & (WS_CAPTION.0 | WS_THICKFRAME.0) != 0;
-    if have != Some(want) || caption {
+    // While it slides into place (`motion`) only a wrong size needs fixing.
+    let sliding = motion::moving(hwnd) && have.is_some_and(|r| r.w == want.w && r.h == want.h);
+    if (have != Some(want) && !sliding) || caption {
         post(hwnd, MSG_PLACE);
     }
     outside::set_rect(want.x, want.y, want.w, want.h);
@@ -412,7 +421,8 @@ pub fn reveal(hwnd: isize, shared: &Shared, drawn: (f32, f32), scale: f32) -> bo
         shared.reveal.store(waiting - 1, Ordering::Release);
         if waiting == 1 || waited >= REVEAL_AT_MOST {
             shared.reveal.store(0, Ordering::Release);
-            glass::cloak(hwnd, false);
+            // Out from behind the cloak, dropping from the top bar into place.
+            motion::reveal(hwnd, motion::FLYOUT);
             shellman_core::timing::mark("uncloaked");
             return false;
         }

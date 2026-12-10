@@ -335,7 +335,12 @@ impl Shelf {
         w.placed = Some(placement);
         if !w.shown {
             w.shown = true;
-            window::show(w.hwnd, preview);
+            // In from the edge it sits on.
+            let from = match edge {
+                Edge::Left => shellman_gpui::motion::From::Left,
+                Edge::Right => shellman_gpui::motion::From::Right,
+            };
+            window::show(w.hwnd, preview, shellman_gpui::motion::EDGE.from(from));
         }
     }
 
