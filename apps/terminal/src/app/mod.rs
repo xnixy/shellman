@@ -25,7 +25,7 @@ use crate::splits::{self, Axis, Dir, Panes};
 use crate::stats::Stats;
 use crate::tabs::Tabs;
 use gpui::{
-    canvas, deferred, div, px, App, AppContext, Bounds, Context, Entity, FocusHandle,
+    canvas, deferred, div, px, App, AppContext, Bounds, Context, DispatchPhase, Entity, FocusHandle,
     Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollEvent, SharedString,
     StatefulInteractiveElement, Styled, Window,
@@ -702,6 +702,11 @@ impl TerminalApp {
         true
     }
 
+    /// Where the panes are laid out: the body, less a margin when there are several.
+    fn room(&self) -> Rect {
+        if self.tabs.current().panes.len() > 1 { self.body_rect.shrink(MARGIN) } else { self.body_rect }
+    }
+
     /// The renderers' cell size and font metrics (all alike).
     pub(super) fn metrics(&self) -> crate::render::Metrics {
         self.slots[0].renderer.metrics()
@@ -1094,12 +1099,7 @@ impl Render for TerminalView {
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 let scale = window.scale_factor().max(1.0);
-                let body = this.app.body_rect;
-                let room = if this.app.tabs.current().panes.len() > 1 {
-                    body.shrink(MARGIN)
-                } else {
-                    body
-                };
+                let room = this.app.room();
                 if this.app.on_mouse_move(event, scale, room) {
                     cx.notify();
                 }
@@ -1248,7 +1248,60 @@ impl Render for TerminalView {
         if let Some(menu) = profile_menu {
             root = root.child(menu);
         }
+        // While a button is held on the grid (a selection, a divider), the moves and the release
+        // away from it are the grid's too: past its top or bottom is how a selection reaches the
+        // scrollback. GPUI hands an element's own listeners only what happens over it.
+        if self.app.pointer.pressed() || self.app.dragging.is_some() {
+            let held = cx.entity().downgrade();
+            root = root.child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        let view = held.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble {
+                                let _ = view.update(cx, |this, cx| this.held_move(event, cx));
+                            }
+                        });
+                        let view = held.clone();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble {
+                                let _ = view.update(cx, |this, cx| this.held_up(event, cx));
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_0(),
+            );
+        }
         root
+    }
+}
+
+impl TerminalView {
+    /// A move away from the panes while a button is held on them (over them, the body's own
+    /// listener has it).
+    fn held_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let at = pos2(f32::from(event.position.x), f32::from(event.position.y));
+        if self.app.body_rect.contains(at) {
+            return;
+        }
+        let room = self.app.room();
+        if self.app.on_mouse_move(event, self.last_scale, room) {
+            cx.notify();
+        }
+    }
+
+    /// A release away from the panes, ending a press made on them.
+    fn held_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        let at = pos2(f32::from(event.position.x), f32::from(event.position.y));
+        if self.app.body_rect.contains(at) {
+            return;
+        }
+        if self.app.on_mouse_up(event, self.last_scale, cx) {
+            cx.notify();
+        }
     }
 }
 

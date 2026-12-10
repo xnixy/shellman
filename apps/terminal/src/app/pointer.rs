@@ -62,6 +62,11 @@ impl Pointer {
         self.menu_at = None;
     }
 
+    /// A button went down on the grid and has not come up yet.
+    pub fn pressed(&self) -> bool {
+        self.down.is_some()
+    }
+
     pub fn is_selecting(&self) -> bool {
         matches!(self.down, Some(Down { selecting: true, .. }))
     }
